@@ -59,8 +59,8 @@ Global catalog tables are readable by every organization. The import never write
 | `substitution_policy` | Product identity | CC | CERT | Meaning |
 |---|---|---|---|---|
 | NULL (legacy) | FT alone, or any of P / I / VP / CVP as before | – | – | Read as exact |
-| `exact` | CP alone, **or** any of P / I / VP / CVP | – | – | This product. A listing also fixes the vendor; CP alone leaves the vendor to the buyer. |
-| `vendor_may_vary` | CP alone, **or** P (optionally with I) | – | – | This exact product from any approved vendor |
+| `exact` | CP alone, **or** any of P / I / VP / CVP | – | optional | This product. A listing also fixes the vendor; CP alone leaves the vendor to the buyer. |
+| `vendor_may_vary` | CP alone, **or** P (optionally with I) | – | optional | This exact product from any approved vendor |
 | `approved_alternatives` | CP alone, **or** P (optionally with I) | required | optional | This product is preferred; another in the concept is acceptable |
 | `concept_only` | none | required | optional | Any approved product in the concept |
 
@@ -70,7 +70,13 @@ The writer also checks:
 
 - **Scope:** CP needs an active listing from a catalog vendor the organization uses. CC must be active and contain at least one such product. Concepts outside that scope are refused.
 - **Alternatives:** the preferred product must be linked to the concept in `catalog_product_concepts`. An organization product uses its `catalog_product_id`. Names are never used, so a local product without that link cannot be `approved_alternatives`.
-- **Certifications:** codes must be active `catalog_certification_types` rows; they are stored sorted and distinct, at most 10. A requirement certifies nothing. Fulfilment must later compare it with `catalog_product_certifications`. The preferred product itself is not checked.
+- **Certifications:** codes must be active `catalog_certification_types` rows; they are stored sorted and distinct, at most 10. Requirements are conjunctive: the product must hold every one, never just any one.
+  - **Required certifications constrain the selected exact or preferred product whenever one is present, and must also constrain the eventual fulfilled product.** For `exact`, `vendor_may_vary` and `approved_alternatives`, the writer refuses the line ("The selected product does not meet the required certification requirements.") unless the product holds every required certification.
+  - A certification counts only when its type is active, its `catalog_product_certifications` row is active, the row belongs to that exact catalog product, and it has not expired at validation time (`expires_at IS NULL OR expires_at >= now()`).
+  - The product checked is the catalog product the line resolves to: CP itself, the organization product's `catalog_product_id`, or the listing's catalog product. Every one of these that is present must qualify. A line that resolves to no catalog product (an unlinked local product or inventory item) cannot prove a certification and is refused. For `vendor_may_vary` the exact product is checked, never a vendor listing or a different product.
+  - For `approved_alternatives` the preferred product must qualify. Concept membership only names candidate alternatives and does not make them qualify: fulfilment must verify the product it actually chooses.
+  - `concept_only` names no product, so submission does not check it, and does not require the concept to contain a certified product today. Fulfilment and discovery must apply the requirement to the chosen product.
+  - The row CHECK validates shape only (where a requirement may appear). Whether a product holds a certification is a fact in other tables, so the writer enforces it. A requirement is checked once, at submit or edit: a certification that later expires does not change the stored request, which is another reason fulfilment must check again.
 
 `required_certification_codes` is a `text[]`, not a child table, so a line and its requirement are always replaced together. Array elements cannot have a foreign key, so the writer validates the codes. Retire a certification type with `active = false`; never delete or rename it.
 

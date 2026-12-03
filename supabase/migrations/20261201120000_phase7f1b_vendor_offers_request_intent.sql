@@ -48,9 +48,10 @@
 -- Request intent (supply_request_items_identity_check is the authority):
 --   policy                  identity
 --   NULL (legacy)           exactly the Phase 5A.7 shapes; treated as exact
---   exact                   the Phase 5A.7 structured shapes, or a catalog_product_id alone
+--   exact                   the Phase 5A.7 structured shapes, or a catalog_product_id alone;
+--                           certification requirements optional
 --   vendor_may_vary         an exact product: catalog_product_id, or product_id (optionally
---                           with its inventory item)
+--                           with its inventory item); certification requirements optional
 --   approved_alternatives   the same exact product, as a preference, plus a concept;
 --                           certification requirements optional
 --   concept_only            a concept and no product; certification requirements optional
@@ -60,14 +61,27 @@
 --                             catalog_vendor_product_id, "this vendor's listing".
 --   * catalog_concept_id      search grouping only; never product identity. Nothing
 --                             resolves it to a product or vendor, and no invoice code reads it.
---   * required_certification_codes  a condition on alternatives / concept selection. It
---                             certifies nothing; fulfilment must later compare it with
---                             catalog_product_certifications.
+--   * required_certification_codes  certifications (all of them, never any one) that the
+--                             requested product must have. They constrain the selected
+--                             exact or preferred product whenever one is present, and must
+--                             also constrain the product eventually fulfilled. A concept-only
+--                             line names no product, so only fulfilment can check it.
 -- replace_supply_request_items (still the only line writer) adds the scope rules:
 --   * catalog products and concepts must be reachable through a catalog the organization uses;
 --   * a preferred product must be linked to the concept by catalog_product_concepts (an
 --     organization product through products.catalog_product_id);
---   * certification codes must be active reference rows.
+--   * certification codes must be active reference rows;
+--   * when a line names an exact or preferred product (exact, vendor_may_vary,
+--     approved_alternatives) and requires certifications, that product must hold every one:
+--     an active catalog_product_certifications row for the same catalog product, not expired
+--     at validation time (expires_at IS NULL OR expires_at >= now()). The product is the
+--     catalog product the line resolves to (catalog_product_id, the organization product's
+--     catalog_product_id, or the listing's catalog product); every one of these that is
+--     present must qualify, and a line that resolves to none cannot prove a certification
+--     and is refused. Concept membership is not checked here: a concept only names
+--     candidates, and fulfilment must verify the product it actually chooses.
+-- The row CHECK validates shape only. Whether a product holds a certification is a fact in
+-- other tables, so the writer, not the CHECK, enforces it.
 -- It also refuses an edit that would silently drop intent: when a request already has a
 -- line with a policy, every submitted line must include the substitutionPolicy key (null is
 -- allowed). The deployed app does not send the key, and would otherwise turn a concept-only
@@ -1003,7 +1017,6 @@ ALTER TABLE public.supply_request_items
       WHEN substitution_policy = 'exact' THEN
         free_text_item IS NULL
         AND catalog_concept_id IS NULL
-        AND required_certification_codes IS NULL
         AND (catalog_product_id IS NOT NULL) <> (
           product_id IS NOT NULL
           OR inventory_item_id IS NOT NULL
@@ -1017,7 +1030,6 @@ ALTER TABLE public.supply_request_items
         AND (catalog_product_id IS NOT NULL) <> (product_id IS NOT NULL)
         AND (inventory_item_id IS NULL OR product_id IS NOT NULL)
         AND (catalog_concept_id IS NOT NULL) = (substitution_policy = 'approved_alternatives')
-        AND (required_certification_codes IS NULL OR substitution_policy = 'approved_alternatives')
       WHEN substitution_policy = 'concept_only' THEN
         catalog_concept_id IS NOT NULL
         AND free_text_item IS NULL
@@ -1042,7 +1054,7 @@ COMMENT ON COLUMN public.supply_request_items.catalog_product_id IS
 COMMENT ON COLUMN public.supply_request_items.catalog_concept_id IS
   'Phase 7F.1B concept the requester accepts (concept_only), or that bounds alternatives (approved_alternatives). Never product identity; never read by invoice, price or inventory logic.';
 COMMENT ON COLUMN public.supply_request_items.required_certification_codes IS
-  'Phase 7F.1B certifications (catalog_certification_types codes, sorted and distinct) an alternative or concept choice must have. Certifies nothing; compare with catalog_product_certifications at fulfilment.';
+  'Phase 7F.1B certifications (catalog_certification_types codes, sorted and distinct) the requested product must have, all of them. They constrain the selected exact or preferred product whenever one is present (checked by replace_supply_request_items against catalog_product_certifications) and must also constrain the product eventually fulfilled. Certifies nothing itself.';
 
 -- True when the organization can request this global product: an active listing of an
 -- active catalog vendor the organization uses (the Phase 7F.1A listing rule).
@@ -1110,6 +1122,7 @@ DECLARE
   _catalog_product_id uuid;
   _catalog_concept_id uuid;
   _certification_codes text[];
+  _certified_product_ids uuid[];
   -- Phase 7F.1B: end
 BEGIN
   IF _items IS NULL
@@ -1207,10 +1220,8 @@ BEGIN
       RAISE EXCEPTION 'Unknown substitution policy' USING ERRCODE = '22023';
     ELSIF _free_text IS NOT NULL THEN
       RAISE EXCEPTION 'A custom request line cannot have a substitution policy' USING ERRCODE = '22023';
-    ELSIF _policy IN ('exact', 'vendor_may_vary') AND (
-      _catalog_concept_id IS NOT NULL OR _certification_codes IS NOT NULL
-    ) THEN
-      RAISE EXCEPTION 'A request for one exact product cannot include a concept or certification requirements'
+    ELSIF _policy IN ('exact', 'vendor_may_vary') AND _catalog_concept_id IS NOT NULL THEN
+      RAISE EXCEPTION 'A request for one exact product cannot include a concept'
         USING ERRCODE = '22023';
     ELSIF _policy IN ('approved_alternatives', 'concept_only') AND _catalog_concept_id IS NULL THEN
       RAISE EXCEPTION 'A request that accepts different products needs a concept' USING ERRCODE = '22023';
@@ -1385,6 +1396,35 @@ BEGIN
       RAISE EXCEPTION 'The preferred product is not linked to the selected concept'
         USING ERRCODE = '22023';
     END IF;
+    -- Required certifications constrain the selected exact or preferred product: every
+    -- catalog product the line resolves to must hold every required certification, active
+    -- and unexpired now. A line that resolves to no catalog product cannot prove one.
+    IF _certification_codes IS NOT NULL
+       AND _policy IN ('exact', 'vendor_may_vary', 'approved_alternatives') THEN
+      SELECT array_remove(ARRAY[
+        _catalog_product_id,
+        (SELECT product.catalog_product_id FROM public.products product
+         WHERE product.id = _product_id AND product.organization_id = _organization_id),
+        (SELECT listing.catalog_product_id FROM public.catalog_vendor_products listing
+         WHERE listing.id = _catalog_vendor_product_id)
+      ], NULL)
+      INTO _certified_product_ids;
+      IF cardinality(_certified_product_ids) = 0 OR EXISTS (
+        SELECT 1
+        FROM unnest(_certified_product_ids) selected(catalog_product_id)
+        CROSS JOIN unnest(_certification_codes) required(code)
+        WHERE NOT EXISTS (
+          SELECT 1 FROM public.catalog_product_certifications held
+          WHERE held.catalog_product_id = selected.catalog_product_id
+            AND held.certification_code = required.code
+            AND held.active
+            AND (held.expires_at IS NULL OR held.expires_at >= now())
+        )
+      ) THEN
+        RAISE EXCEPTION 'The selected product does not meet the required certification requirements.'
+          USING ERRCODE = '22023';
+      END IF;
+    END IF;
     -- Phase 7F.1B: end
 
     INSERT INTO public.supply_request_items (
@@ -1446,6 +1486,6 @@ REVOKE ALL ON FUNCTION public.replace_supply_request_items(uuid, uuid, jsonb)
   FROM PUBLIC, anon, authenticated;
 
 COMMENT ON FUNCTION public.replace_supply_request_items(uuid, uuid, jsonb) IS
-  'Phase 6C request-line writer shared by submit and requester edit. Phase 7F.1A: a global catalog listing must belong to a catalog vendor the organization uses. Phase 7F.1B: validates and stores requester intent, and refuses an edit that would drop it.';
+  'Phase 6C request-line writer shared by submit and requester edit. Phase 7F.1A: a global catalog listing must belong to a catalog vendor the organization uses. Phase 7F.1B: validates and stores requester intent (a selected exact or preferred product must hold every required certification), and refuses an edit that would drop it.';
 
 COMMIT;

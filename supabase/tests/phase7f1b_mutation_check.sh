@@ -132,8 +132,25 @@ mutants=(
 |        (
           (
 "
-  "constraint: certifications on one exact product|        AND (required_certification_codes IS NULL OR substitution_policy = 'approved_alternatives')
-|"
+  "certifications: preferred-product check skipped entirely|    IF _certification_codes IS NOT NULL
+       AND _policy IN ('exact', 'vendor_may_vary', 'approved_alternatives') THEN|    IF false AND _certification_codes IS NOT NULL
+       AND _policy IN ('exact', 'vendor_may_vary', 'approved_alternatives') THEN"
+  "certifications: ANY required certification is enough|          WHERE held.catalog_product_id = selected.catalog_product_id
+            AND held.certification_code = required.code|          WHERE held.catalog_product_id = selected.catalog_product_id
+            AND held.certification_code = ANY (_certification_codes)"
+  "certifications: expired certification accepted|            AND held.active
+            AND (held.expires_at IS NULL OR held.expires_at >= now())|            AND held.active"
+  "certifications: inactive product certification accepted|            AND held.active
+            AND (held.expires_at IS NULL OR held.expires_at >= now())|            AND (held.expires_at IS NULL OR held.expires_at >= now())"
+  "certifications: alternatives check concept membership only|       AND _policy IN ('exact', 'vendor_may_vary', 'approved_alternatives') THEN|       AND _policy IN ('exact', 'vendor_may_vary') THEN"
+  "certifications: vendor_may_vary skips the exact product|       AND _policy IN ('exact', 'vendor_may_vary', 'approved_alternatives') THEN|       AND _policy IN ('exact', 'approved_alternatives') THEN"
+  "certifications: a line without a catalog product passes|      IF cardinality(_certified_product_ids) = 0 OR EXISTS (|      IF EXISTS ("
+  "certifications: organization product's catalog link ignored|         WHERE product.id = _product_id AND product.organization_id = _organization_id),
+        (SELECT listing.catalog_product_id|         WHERE false),
+        (SELECT listing.catalog_product_id"
+  "certifications: listing's catalog product ignored|         WHERE listing.id = _catalog_vendor_product_id)
+      ], NULL)|         WHERE false)
+      ], NULL)"
   "constraint: empty certification list|cardinality(required_certification_codes) BETWEEN 1 AND 10|cardinality(required_certification_codes) BETWEEN 0 AND 10|pg_catalog.array_ndims(required_certification_codes) IS NOT DISTINCT FROM 1|true"
   "unlinked listing accepted on request lines|            AND organization_vendor.catalog_vendor_id = catalog_vendor.id
         );|        );"

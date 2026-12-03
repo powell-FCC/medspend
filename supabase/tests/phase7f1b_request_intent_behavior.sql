@@ -29,6 +29,18 @@ LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
   SELECT concat((SELECT r::text FROM supply_requests r WHERE id = _request),
     (SELECT string_agg(i::text, '|' ORDER BY i.id) FROM supply_request_items i WHERE supply_request_id = _request),
     (SELECT count(*) FROM supply_request_updates u WHERE supply_request_id = _request)) $$;
+-- Certification evidence for Checks 11 and 12 (the fixture gives 301 an active NSF row):
+--   301  NSF and second program, active, no expiry; also an active row of the retired type
+--   302  NSF active, expiring tomorrow; no second program
+--   303  NSF expired an hour ago; second program on an inactive row
+INSERT INTO public.catalog_product_certifications
+  (catalog_product_id, certification_code, evidence_reference, verified_at, expires_at, active)
+VALUES
+  (public.t7f1b_id('301'), 'phase7f1b_second', 'suite', now() - interval '2 days', NULL, true),
+  (public.t7f1b_id('301'), 'phase7f1b_retired', 'suite', now() - interval '2 days', NULL, true),
+  (public.t7f1b_id('302'), 'nsf_certified_for_sport', 'suite', now() - interval '2 days', now() + interval '1 day', true),
+  (public.t7f1b_id('303'), 'nsf_certified_for_sport', 'suite', now() - interval '2 days', now() - interval '1 hour', true),
+  (public.t7f1b_id('303'), 'phase7f1b_second', 'suite', now() - interval '2 days', NULL, false);
 SELECT set_config('t7f1b.fingerprint', public.t7f1b_fingerprint(), true);
 
 SET LOCAL ROLE authenticated;
@@ -117,7 +129,6 @@ BEGIN
     '{"substitutionPolicy": "vendor_may_vary", "vendorProductId": "651"}',
     '{"substitutionPolicy": "vendor_may_vary", "catalogProductId": "301", "productId": "601"}',
     '{"substitutionPolicy": "vendor_may_vary", "inventoryItemId": "682"}',
-    '{"substitutionPolicy": "vendor_may_vary", "catalogProductId": "301", "requiredCertificationCodes": ["nsf_certified_for_sport"]}',
     '{"substitutionPolicy": "approved_alternatives", "catalogProductId": "301"}',
     '{"substitutionPolicy": "approved_alternatives", "catalogConceptId": "901"}',
     '{"substitutionPolicy": "approved_alternatives", "catalogConceptId": "901", "catalogVendorProductId": "401"}',
@@ -125,7 +136,6 @@ BEGIN
     '{"substitutionPolicy": "exact", "freeTextItem": "Tape"}',
     '{"substitutionPolicy": "exact", "catalogProductId": "301", "catalogVendorProductId": "401"}',
     '{"substitutionPolicy": "exact", "catalogProductId": "301", "catalogConceptId": "901"}',
-    '{"substitutionPolicy": "exact", "productId": "601", "requiredCertificationCodes": ["nsf_certified_for_sport"]}',
     '{"substitutionPolicy": "anything", "productId": "601"}',
     '{"catalogProductId": "301"}', '{"catalogConceptId": "901"}',
     '{"productId": "601", "catalogConceptId": "901"}',
@@ -246,6 +256,121 @@ BEGIN
   IF _result <> 'ok' THEN RAISE EXCEPTION 'Check 6 failed: a legacy edit gave %', _result; END IF;
 END $$;
 
+-- Check 11: required certifications constrain the selected exact or preferred product. All
+-- are required (never any one); a row counts only if it is active, unexpired and on that
+-- exact catalog product; the certification type must be active. Concept-only lines name no
+-- product and are unchanged. Lines without requirements behave as before.
+DO $$
+DECLARE _line jsonb; _result text; _row public.supply_request_items%ROWTYPE;
+BEGIN
+  FOREACH _line IN ARRAY ARRAY[
+    -- exact: the catalog product, a listing of it, an organization SKU or product linked to it
+    '{"substitutionPolicy": "exact", "catalogProductId": "301", "requiredCertificationCodes": ["nsf_certified_for_sport"]}',
+    '{"substitutionPolicy": "exact", "catalogVendorProductId": "401", "requiredCertificationCodes": ["nsf_certified_for_sport"]}',
+    '{"substitutionPolicy": "exact", "vendorProductId": "651", "requiredCertificationCodes": ["nsf_certified_for_sport"]}',
+    '{"substitutionPolicy": "exact", "productId": "601", "requiredCertificationCodes": ["nsf_certified_for_sport"]}',
+    -- an expiry in the future still counts
+    '{"substitutionPolicy": "exact", "catalogProductId": "302", "requiredCertificationCodes": ["nsf_certified_for_sport"]}',
+    -- multiple requirements, all held
+    '{"substitutionPolicy": "exact", "catalogProductId": "301", "requiredCertificationCodes": ["phase7f1b_second", "nsf_certified_for_sport"]}',
+    '{"substitutionPolicy": "vendor_may_vary", "catalogProductId": "301", "requiredCertificationCodes": ["nsf_certified_for_sport"]}',
+    '{"substitutionPolicy": "vendor_may_vary", "productId": "601", "requiredCertificationCodes": ["nsf_certified_for_sport", "phase7f1b_second"]}',
+    '{"substitutionPolicy": "approved_alternatives", "catalogProductId": "301", "catalogConceptId": "901", "requiredCertificationCodes": ["nsf_certified_for_sport", "phase7f1b_second"]}',
+    '{"substitutionPolicy": "approved_alternatives", "productId": "601", "catalogConceptId": "901", "requiredCertificationCodes": ["nsf_certified_for_sport"]}',
+    '{"substitutionPolicy": "approved_alternatives", "catalogProductId": "302", "catalogConceptId": "901", "requiredCertificationCodes": ["nsf_certified_for_sport"]}',
+    -- concept_only: no product to check, even when no concept member holds the second program
+    '{"substitutionPolicy": "concept_only", "catalogConceptId": "901", "requiredCertificationCodes": ["nsf_certified_for_sport", "phase7f1b_second"]}',
+    -- no requirement: unchanged, including products without certifications
+    '{"substitutionPolicy": "exact", "catalogProductId": "303"}',
+    '{"substitutionPolicy": "vendor_may_vary", "catalogProductId": "302"}',
+    '{"substitutionPolicy": "exact", "productId": "602"}'
+  ]::jsonb[] LOOP
+    _result := public.t7f1b_submit(_line);
+    IF _result !~ '^[0-9a-f-]{36}$' THEN RAISE EXCEPTION 'Check 11 failed: % refused: %', _line, _result; END IF;
+    SELECT * INTO STRICT _row FROM public.supply_request_items WHERE supply_request_id = _result::uuid;
+    IF _row.required_certification_codes IS DISTINCT FROM (
+      SELECT array_agg(DISTINCT code ORDER BY code)
+      FROM jsonb_array_elements_text(COALESCE(_line->'requiredCertificationCodes', '[]')) code
+    ) THEN
+      RAISE EXCEPTION 'Check 11 failed: % stored requirements %', _line, _row.required_certification_codes;
+    END IF;
+  END LOOP;
+
+  FOREACH _line IN ARRAY ARRAY[
+    -- exact: uncertified, expired, inactive product row, one of two missing
+    '{"substitutionPolicy": "exact", "catalogProductId": "302", "requiredCertificationCodes": ["phase7f1b_second"]}',
+    '{"substitutionPolicy": "exact", "catalogVendorProductId": "402", "requiredCertificationCodes": ["phase7f1b_second"]}',
+    '{"substitutionPolicy": "exact", "catalogProductId": "303", "requiredCertificationCodes": ["nsf_certified_for_sport"]}',
+    '{"substitutionPolicy": "exact", "catalogProductId": "303", "requiredCertificationCodes": ["phase7f1b_second"]}',
+    '{"substitutionPolicy": "exact", "catalogProductId": "302", "requiredCertificationCodes": ["nsf_certified_for_sport", "phase7f1b_second"]}',
+    -- exact identities with no catalog product cannot prove a certification
+    '{"substitutionPolicy": "exact", "productId": "602", "requiredCertificationCodes": ["nsf_certified_for_sport"]}',
+    '{"substitutionPolicy": "exact", "vendorProductId": "652", "requiredCertificationCodes": ["nsf_certified_for_sport"]}',
+    '{"substitutionPolicy": "exact", "inventoryItemId": "682", "requiredCertificationCodes": ["nsf_certified_for_sport"]}',
+    -- vendor_may_vary: the exact product itself must qualify
+    '{"substitutionPolicy": "vendor_may_vary", "catalogProductId": "302", "requiredCertificationCodes": ["phase7f1b_second"]}',
+    '{"substitutionPolicy": "vendor_may_vary", "catalogProductId": "303", "requiredCertificationCodes": ["nsf_certified_for_sport"]}',
+    '{"substitutionPolicy": "vendor_may_vary", "productId": "602", "requiredCertificationCodes": ["nsf_certified_for_sport"]}',
+    -- approved_alternatives: linked to the concept, but the preferred product lacks one;
+    -- a certified concept member (301) does not make the preference acceptable
+    '{"substitutionPolicy": "approved_alternatives", "catalogProductId": "302", "catalogConceptId": "901", "requiredCertificationCodes": ["phase7f1b_second"]}',
+    '{"substitutionPolicy": "approved_alternatives", "catalogProductId": "302", "catalogConceptId": "901", "requiredCertificationCodes": ["nsf_certified_for_sport", "phase7f1b_second"]}'
+  ]::jsonb[] LOOP
+    _result := public.t7f1b_submit(_line);
+    IF _result IS DISTINCT FROM '22023 The selected product does not meet the required certification requirements.' THEN
+      RAISE EXCEPTION 'Check 11 failed: % gave %', _line, _result;
+    END IF;
+  END LOOP;
+
+  -- An inactive certification type is refused even though 301 has an active row of it.
+  FOREACH _line IN ARRAY ARRAY[
+    '{"substitutionPolicy": "exact", "catalogProductId": "301", "requiredCertificationCodes": ["phase7f1b_retired"]}',
+    '{"substitutionPolicy": "vendor_may_vary", "catalogProductId": "301", "requiredCertificationCodes": ["nsf_certified_for_sport", "phase7f1b_retired"]}'
+  ]::jsonb[] LOOP
+    _result := public.t7f1b_submit(_line);
+    IF _result IS DISTINCT FROM '22023 A certification requirement is not available' THEN
+      RAISE EXCEPTION 'Check 11 failed: % gave %', _line, _result;
+    END IF;
+  END LOOP;
+END $$;
+
+-- Check 12: an edit with one line whose product does not meet its requirements is refused
+-- as a whole, wherever that line is, and leaves the request byte-for-byte unchanged.
+DO $$
+DECLARE _request uuid; _before text; _result text; _valid jsonb; _invalid jsonb;
+BEGIN
+  _request := public.submit_supply_request(public.t7f1b_id('101'), 'reorder', public.t7f1b_id('c01'),
+    public.t7f1b_id('d01'), 'note', jsonb_build_array(
+      public.t7f1b_expand('{"substitutionPolicy": "approved_alternatives", "catalogProductId": "301", "catalogConceptId": "901", "requiredCertificationCodes": ["nsf_certified_for_sport"]}') || '{"quantity": 2}',
+      public.t7f1b_expand('{"substitutionPolicy": "exact", "catalogProductId": "302"}') || '{"quantity": 1}'));
+  _before := public.t7f1b_snapshot(_request);
+  _valid := public.t7f1b_expand('{"substitutionPolicy": "vendor_may_vary", "catalogProductId": "301", "requiredCertificationCodes": ["phase7f1b_second", "nsf_certified_for_sport"]}') || '{"quantity": 4}';
+  _invalid := public.t7f1b_expand('{"substitutionPolicy": "approved_alternatives", "catalogProductId": "302", "catalogConceptId": "901", "requiredCertificationCodes": ["nsf_certified_for_sport", "phase7f1b_second"]}') || '{"quantity": 3}';
+  FOREACH _result IN ARRAY ARRAY[
+    public.t7f1b_edit(_request, jsonb_build_array(_valid, _invalid)),
+    public.t7f1b_edit(_request, jsonb_build_array(_invalid, _valid)),
+    public.t7f1b_edit(_request, jsonb_build_array(_valid,
+      public.t7f1b_expand('{"substitutionPolicy": "exact", "catalogProductId": "303", "requiredCertificationCodes": ["nsf_certified_for_sport"]}') || '{"quantity": 1}'))
+  ] LOOP
+    IF _result IS DISTINCT FROM '22023 The selected product does not meet the required certification requirements.' THEN
+      RAISE EXCEPTION 'Check 12 failed: a certified-preference edit gave %', _result;
+    END IF;
+    IF public.t7f1b_snapshot(_request) IS DISTINCT FROM _before THEN
+      RAISE EXCEPTION 'Check 12 failed: a refused edit changed the request';
+    END IF;
+  END LOOP;
+
+  _result := public.t7f1b_edit(_request, jsonb_build_array(_valid,
+    public.t7f1b_expand('{"substitutionPolicy": "exact", "catalogProductId": "302", "requiredCertificationCodes": ["nsf_certified_for_sport"]}') || '{"quantity": 1}'));
+  IF _result <> 'ok' OR (
+    SELECT count(*) FROM public.supply_request_items WHERE supply_request_id = _request
+      AND ((substitution_policy = 'vendor_may_vary' AND catalog_product_id = public.t7f1b_id('301') AND quantity = 4
+            AND required_certification_codes = ARRAY['nsf_certified_for_sport', 'phase7f1b_second'])
+        OR (substitution_policy = 'exact' AND catalog_product_id = public.t7f1b_id('302') AND quantity = 1
+            AND required_certification_codes = ARRAY['nsf_certified_for_sport']))
+  ) <> 2 THEN RAISE EXCEPTION 'Check 12 failed: a valid certified edit gave %', _result; END IF;
+END $$;
+
 -- Check 7: who can request and read. The line is visible to its requester and A's admins.
 DO $$
 DECLARE _request uuid; _result text; _user text; _count integer;
@@ -300,13 +425,11 @@ BEGIN
       ('vendor_may_vary', NULL, '682', NULL, NULL, NULL, NULL, NULL),
       ('vendor_may_vary', '601', NULL, NULL, NULL, '301', NULL, NULL),
       ('vendor_may_vary', NULL, NULL, NULL, NULL, '301', '901', NULL),
-      ('vendor_may_vary', NULL, NULL, NULL, NULL, '301', NULL, ARRAY['nsf_certified_for_sport']),
       ('approved_alternatives', NULL, NULL, NULL, NULL, '301', NULL, NULL),
       ('approved_alternatives', NULL, NULL, NULL, NULL, NULL, '901', NULL),
       ('exact', NULL, NULL, NULL, NULL, NULL, NULL, NULL),
       ('exact', NULL, NULL, NULL, '401', '301', NULL, NULL),
       ('exact', '602', NULL, NULL, NULL, NULL, '901', NULL),
-      ('exact', '602', NULL, NULL, NULL, NULL, NULL, ARRAY['nsf_certified_for_sport']),
       ('other', '602', NULL, NULL, NULL, NULL, NULL, NULL),
       (NULL, NULL, NULL, NULL, NULL, '301', NULL, NULL),
       (NULL, NULL, NULL, NULL, NULL, NULL, '901', NULL),
@@ -329,6 +452,18 @@ BEGIN
     EXCEPTION WHEN check_violation THEN NULL;
     END;
   END LOOP;
+  -- The CHECK validates shape only: certification requirements on an exact product are a
+  -- valid shape. Whether the product holds them is the writer's check (Check 11).
+  BEGIN
+    INSERT INTO public.supply_request_items (organization_id, supply_request_id, quantity,
+      substitution_policy, product_id, required_certification_codes)
+    VALUES (public.t7f1b_id('101'), current_setting('t7f1b.request')::uuid, 1, 'exact',
+      public.t7f1b_id('602'), ARRAY['nsf_certified_for_sport']);
+    RAISE EXCEPTION 't7f1b undo';
+  EXCEPTION
+    WHEN check_violation THEN RAISE EXCEPTION 'Check 8 failed: a certified exact shape was refused';
+    WHEN raise_exception THEN NULL;
+  END;
 END $$;
 
 -- Check 9: approving a flexible line commits it as unpriced, and the owner/admin request
@@ -371,5 +506,5 @@ BEGIN
   IF _readers IS NOT NULL THEN RAISE EXCEPTION 'Check 10 failed: intent is also used by %', _readers; END IF;
 END $$;
 
-SELECT 'phase7f1b request intent: 10 checks passed';
+SELECT 'phase7f1b request intent: 12 checks passed';
 ROLLBACK;
