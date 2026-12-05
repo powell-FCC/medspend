@@ -16,6 +16,14 @@ const inventoryItemId = "11111111-1111-4111-8111-111111111111";
 const productId = "22222222-2222-4222-8222-222222222222";
 const vendorProductId = "33333333-3333-4333-8333-333333333333";
 const catalogVendorProductId = "44444444-4444-4444-8444-444444444444";
+// Phase 7F.2: every submitted line names its intent. Legacy and free-text lines name none,
+// so the server keeps its pre-7F.2 behavior; these nulls are not identity inference.
+const NO_LINE_INTENT = {
+  substitutionPolicy: null,
+  catalogProductId: null,
+  catalogConceptId: null,
+  requiredCertificationCodes: null,
+};
 
 const inventoryResult = {
   productName: "Elastic athletic tape",
@@ -57,6 +65,7 @@ test("inventory and organization product selections retain every returned identi
       catalogVendorProductId: result.catalogVendorProductId,
       freeTextItem: null,
       quantity: 2,
+      ...NO_LINE_INTENT,
     });
   }
 });
@@ -88,6 +97,7 @@ test("a global catalog result with no productId remains structured", () => {
     catalogVendorProductId,
     freeTextItem: null,
     quantity: 3,
+    ...NO_LINE_INTENT,
   });
 });
 
@@ -105,6 +115,7 @@ test("custom lines remain free text and mixed carts map without identity inferen
       catalogVendorProductId,
       freeTextItem: null,
       quantity: 1,
+      ...NO_LINE_INTENT,
     },
     {
       productId: null,
@@ -113,6 +124,7 @@ test("custom lines remain free text and mixed carts map without identity inferen
       catalogVendorProductId: null,
       freeTextItem: "Custom ankle wrap",
       quantity: 4,
+      ...NO_LINE_INTENT,
     },
   ]);
 });
@@ -187,11 +199,25 @@ test("staff route uses unified search and represents the mobile search states", 
   const searchHook = await read("../src/components/staff/useStaffProductSearch.ts");
   const picker = await read("../src/components/staff/StaffProductPicker.tsx");
 
-  assert.match(route, /useStaffProductSearch\(active\?\.organizationId, query\)/);
+  const workspace = await read("../src/routes/_authenticated/staff/index.tsx");
+  // Phase 7F.2: the composer searches requestable products (concepts first, grouped exact
+  // products), optionally filtered by certification; the workspace keeps the staff search.
+  assert.match(
+    route,
+    /useRequesterProductSearch\(active\?\.organizationId, query, certificationFilter\)/,
+  );
+  assert.match(searchHook, /useServerFn\(searchRequestableProductsFn\)/);
+  assert.match(workspace, /useStaffProductSearch\(active\?\.organizationId, query\)/);
   // Phase 5A.10: the same ranking through the signals RPC (Saved and history badges).
   assert.match(searchHook, /useServerFn\(searchStaffProductsFn\)/);
-  assert.doesNotMatch(route + searchHook + picker, /\bsearchProductsFn\b/);
-  assert.match(searchHook, /useDebouncedValue\(normalizedQuery, 300\)/);
+  assert.doesNotMatch(route + workspace + searchHook + picker, /\bsearchProductsFn\b/);
+  // Both hooks debounce for 300 ms and fetch only once two characters are typed.
+  assert.equal((searchHook.match(/useDebouncedValue\(normalizedQuery, 300\)/g) ?? []).length, 2);
+  assert.equal(
+    (searchHook.match(/normalizedQuery\.length >= 2 && normalizedQuery === debouncedQuery/g) ?? [])
+      .length,
+    2,
+  );
   assert.match(picker, /Search by product name, size, manufacturer, vendor, or SKU/);
   assert.match(picker, /Searching after you pause/);
   assert.match(picker, /label="Searching supplies"/);

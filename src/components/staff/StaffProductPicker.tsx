@@ -199,6 +199,10 @@ export function StaffProductPicker({
   saved,
   onAddCustom,
   autoFocus,
+  filter,
+  browse,
+  renderConcepts,
+  renderResult,
   ...controls
 }: CartControls & {
   inputId: string;
@@ -211,6 +215,18 @@ export function StaffProductPicker({
   saved?: StaffSavedControls;
   onAddCustom: (name: string) => void;
   autoFocus?: boolean;
+  // Phase 7F.2 (Request Supplies only): a certification filter under the search box, a
+  // concept drill-in that replaces the results, concept cards above them, and a row renderer
+  // that adds certification badges and the options button. The workspace passes none.
+  filter?: React.ReactNode;
+  browse?: React.ReactNode;
+  renderConcepts?: (
+    concepts: NonNullable<Extract<StaffSearchState, { status: "results" }>["concepts"]>,
+  ) => React.ReactNode;
+  renderResult?: (
+    product: Extract<StaffSearchState, { status: "results" }>["results"][number],
+    listed: Extract<StaffSearchState, { status: "results" }>["results"],
+  ) => React.ReactNode;
 }) {
   const [customItem, setCustomItem] = useState("");
   const [customOpen, setCustomOpen] = useState(false);
@@ -258,68 +274,82 @@ export function StaffProductPicker({
           </button>
         )}
       </div>
+      {filter}
 
-      <div className="mt-3" aria-live="polite">
-        {search.status === "idle" && (
-          <>
-            <p className="px-1 pb-3 text-sm text-[#697687]">
-              Search by product name, size, manufacturer, vendor, or SKU.
+      {browse ? (
+        <div className="mt-3">{browse}</div>
+      ) : (
+        <div className="mt-3" aria-live="polite">
+          {search.status === "idle" && (
+            <>
+              <p className="px-1 pb-3 text-sm text-[#697687]">
+                Search by product name, size, manufacturer, vendor, or SKU.
+              </p>
+              {discovery ? (
+                <StaffDiscoverySections state={discovery} saved={saved} controls={controls} />
+              ) : (
+                quickPicks && <StaffQuickPicks state={quickPicks} controls={controls} />
+              )}
+            </>
+          )}
+          {(search.status === "short" || search.status === "typing") && (
+            <p className="px-1 py-2 text-sm text-[#697687]">
+              {search.status === "short"
+                ? "Enter at least 2 characters to search."
+                : "Searching after you pause…"}
             </p>
-            {discovery ? (
-              <StaffDiscoverySections state={discovery} saved={saved} controls={controls} />
-            ) : (
-              quickPicks && <StaffQuickPicks state={quickPicks} controls={controls} />
-            )}
-          </>
-        )}
-        {(search.status === "short" || search.status === "typing") && (
-          <p className="px-1 py-2 text-sm text-[#697687]">
-            {search.status === "short"
-              ? "Enter at least 2 characters to search."
-              : "Searching after you pause…"}
-          </p>
-        )}
-        {search.status === "loading" && <StaffListSkeleton label="Searching supplies" />}
-        {search.status === "error" && (
-          <StaffErrorState
-            message="We couldn't search supplies. Check your connection and try again."
-            onRetry={search.retry}
-          />
-        )}
-        {search.status === "empty" && (
-          <div className="rounded-2xl border border-dashed border-[#cfd6de] bg-white/70 p-4 text-sm text-[#697687]">
-            <p className="font-medium text-[#3d4b5c]">No matching supplies found.</p>
-            <p className="mt-1">Try another word, or request it as a custom item.</p>
-            <button
-              type="button"
-              disabled={controls.cartFull}
-              onClick={() => {
-                onAddCustom(query.trim());
-                onQueryChange("");
-              }}
-              className="mt-3 inline-flex min-h-11 max-w-full items-center gap-2 rounded-xl border border-[#f56600] px-3.5 text-left font-semibold text-[#d95700] active:bg-[#fff3ea] disabled:opacity-50"
-            >
-              <PackagePlus className="size-4 shrink-0" aria-hidden="true" />
-              <span className="min-w-0 [overflow-wrap:anywhere]">
-                Request “{query.trim()}” as a custom item
-              </span>
-            </button>
-          </div>
-        )}
-        {search.status === "results" && (
-          <ProductList label="Search results">
-            {search.results.map((product) => (
-              <StaffDiscoveryRow
-                key={product.resultId}
-                product={product}
-                listed={search.results}
-                saved={saved}
-                {...controls}
-              />
-            ))}
-          </ProductList>
-        )}
-      </div>
+          )}
+          {search.status === "loading" && <StaffListSkeleton label="Searching supplies" />}
+          {search.status === "error" && (
+            <StaffErrorState
+              message="We couldn't search supplies. Check your connection and try again."
+              onRetry={search.retry}
+            />
+          )}
+          {search.status === "empty" && (
+            <div className="rounded-2xl border border-dashed border-[#cfd6de] bg-white/70 p-4 text-sm text-[#697687]">
+              <p className="font-medium text-[#3d4b5c]">No matching supplies found.</p>
+              <p className="mt-1">Try another word, or request it as a custom item.</p>
+              <button
+                type="button"
+                disabled={controls.cartFull}
+                onClick={() => {
+                  onAddCustom(query.trim());
+                  onQueryChange("");
+                }}
+                className="mt-3 inline-flex min-h-11 max-w-full items-center gap-2 rounded-xl border border-[#f56600] px-3.5 text-left font-semibold text-[#d95700] active:bg-[#fff3ea] disabled:opacity-50"
+              >
+                <PackagePlus className="size-4 shrink-0" aria-hidden="true" />
+                <span className="min-w-0 [overflow-wrap:anywhere]">
+                  Request “{query.trim()}” as a custom item
+                </span>
+              </button>
+            </div>
+          )}
+          {search.status === "results" && (
+            <>
+              {renderConcepts && search.concepts && renderConcepts(search.concepts)}
+              {search.results.length > 0 && (
+                <ProductList label="Search results">
+                  {search.results.map((product) =>
+                    renderResult ? (
+                      renderResult(product, search.results)
+                    ) : (
+                      <StaffDiscoveryRow
+                        key={product.resultId}
+                        product={product}
+                        listed={search.results}
+                        saved={saved}
+                        {...controls}
+                      />
+                    ),
+                  )}
+                </ProductList>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       {saved?.error && (
         <p role="alert" className="mt-3 rounded-xl bg-[#fff0f1] p-3 text-sm text-[#a83340]">

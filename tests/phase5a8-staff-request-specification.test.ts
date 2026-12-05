@@ -28,6 +28,10 @@ const discoveryList = await readFile(
   new URL("src/components/staff/StaffDiscoveryList.tsx", root),
   "utf8",
 );
+const requesterDiscovery = await readFile(
+  new URL("src/supply-requests/requester-discovery.ts", root),
+  "utf8",
+);
 const cart = await readFile(
   new URL("src/supply-requests/staff-request-cart.ts", root),
   "utf8",
@@ -121,10 +125,23 @@ test("the unified result gains display metadata without changing structured iden
 test("the route renders name, then specification, then compact vendor metadata", () => {
   // Phase 5A.10: search results render through the discovery row, which keeps the same
   // order (name, then the specification / variant line, then compact vendor metadata).
+  // The picker renders it by default (the workspace)...
   assert.match(
     picker,
-    /search\.results\.map\(\(product\) => \(\s*<StaffDiscoveryRow\s+key=\{product\.resultId\}\s+product=\{product\}/,
+    /search\.results\.map\(\(product\) =>\s*renderResult \? \(\s*renderResult\(product, search\.results\)\s*\) : \(\s*<StaffDiscoveryRow\s+key=\{product\.resultId\}\s+product=\{product\}/,
   );
+  // ...and Phase 7F.2's composer passes a renderer that is the same row plus its badges.
+  assert.match(route, /renderResult=\{renderRequesterRow\}/);
+  assert.match(
+    route,
+    /const renderRequesterRow = \([\s\S]*?\) => \(\s*<StaffDiscoveryRow\s+key=\{product\.resultId\}\s+product=\{product\}/,
+  );
+  // Requester rows carry the same specification line as staff search rows.
+  assert.match(
+    requesterDiscovery,
+    /specification: row\.catalog_vendor_product_id\s*\?\s*\(specifications\.get\(row\.catalog_vendor_product_id\) \?\? null\)/,
+  );
+  assert.match(requesterDiscovery, /rpc\("get_supply_request_product_specifications"/);
   const discoveryRow = discoveryList.slice(
     discoveryList.indexOf("export function StaffDiscoveryRow"),
     discoveryList.indexOf("export function StaffDiscoveryRows"),
@@ -133,6 +150,7 @@ test("the route renders name, then specification, then compact vendor metadata",
   const primaryAt = discoveryRow.indexOf("{variant.primary}");
   const secondaryAt = discoveryRow.indexOf("{variant.secondary}");
   assert.ok(nameAt > 0 && nameAt < primaryAt && primaryAt < secondaryAt);
+  assert.ok(secondaryAt < discoveryRow.indexOf("{extraBadges}"));
   assert.match(discoveryRow.slice(nameAt, secondaryAt), /text-sm font-medium/);
   assert.match(discoveryRow.slice(primaryAt), /text-xs/);
   // Quick picks on the workspace keep the Phase 5A.8 product row.

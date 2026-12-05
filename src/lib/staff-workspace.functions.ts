@@ -169,7 +169,9 @@ export const getStaffRequestAgainFn = createServerFn({ method: "POST" })
     const db = context.supabase as unknown as Db;
     const { data: row, error } = await db
       .from("supply_requests")
-      .select("id,product_id,quantity,free_text_item,created_at,products(name,unit_of_measure)")
+      .select(
+        "id,product_id,quantity,free_text_item,notes,created_at,products(name,unit_of_measure)",
+      )
       .eq("id", data.requestId)
       .eq("organization_id", data.organizationId)
       .eq("requested_by", context.userId)
@@ -181,6 +183,7 @@ export const getStaffRequestAgainFn = createServerFn({ method: "POST" })
     return {
       requestId: row.id as string,
       submittedAt: row.created_at as string,
+      notes: (row.notes as string | null) ?? "",
       lines: buildRequestAgainLines(items, lookups),
     };
   });

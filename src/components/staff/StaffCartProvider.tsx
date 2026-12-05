@@ -24,7 +24,7 @@ import {
 export type RequestAgainSource = {
   requestId: string;
   submittedAt: string;
-  unavailable: Array<{ lineId: string; name: string; quantity: number }>;
+  unavailable: Array<{ lineId: string; name: string; quantity: number; reason?: string }>;
 };
 
 type StaffCart = {
@@ -38,7 +38,11 @@ type StaffCart = {
   addCustom: (name: string, quantity?: number) => void;
   changeQuantity: (key: string, delta: number) => void;
   remove: (key: string) => void;
-  replace: (items: StaffRequestCartItem[], againSource?: RequestAgainSource | null) => void;
+  replace: (
+    items: StaffRequestCartItem[],
+    againSource?: RequestAgainSource | null,
+    notes?: string,
+  ) => void;
   clear: () => void;
 };
 
@@ -68,9 +72,9 @@ export function StaffCartProvider({
     setItems((current) => removeCartItem(current, key));
   }, []);
   const replace = useCallback(
-    (next: StaffRequestCartItem[], source: RequestAgainSource | null = null) => {
+    (next: StaffRequestCartItem[], source: RequestAgainSource | null = null, nextNotes = "") => {
       setItems(next);
-      setNotes("");
+      setNotes(nextNotes);
       setAgainSource(source);
     },
     [],

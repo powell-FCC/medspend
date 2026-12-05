@@ -14,6 +14,7 @@ import {
 import type { SupplyRequestStatus } from "@/supply-requests/lifecycle";
 import { translateAdminRequestStatus, type AdminSupplyRequestViewModel } from "@/supply-requests/admin-dashboard";
 import { requestItemIsCustom, requestTimestamp } from "@/supply-requests/admin-request-inbox";
+import { RequestLineIntent } from "@/components/staff/RequestLineIntent";
 import { formatUSD } from "@/budget/budget";
 import { Link } from "@tanstack/react-router";
 import {
@@ -191,6 +192,7 @@ export function AdminRequestDetail({ request, updates, loadingUpdates, updatesEr
                       {requestItemIsCustom(item) ? <p className="mt-1 text-xs text-[#697687]">Custom item</p> : <>
                         {(item.manufacturer || item.vendorName) && <p className="mt-1 text-xs leading-5 text-[#697687] [overflow-wrap:anywhere]">{[item.manufacturer, item.vendorName].filter((value, index, values) => value && values.indexOf(value) === index).join(" · ")}</p>}
                         {(item.vendorSku || item.packageDisplay) && <p className="text-xs leading-5 text-[#697687] [overflow-wrap:anywhere]">{[item.vendorSku ? "SKU " + item.vendorSku : null, item.packageDisplay].filter(Boolean).join(" · ")}</p>}
+                        <RequestLineIntent item={item} />
                       </>}
                         <RequestItemPriceContext item={priceItem(item.id)} renderLink={priceLink} />
                     </div>

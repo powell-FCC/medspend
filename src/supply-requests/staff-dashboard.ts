@@ -8,6 +8,7 @@ import {
   type CompoundAction,
   type RequestWorkflowProfile,
 } from "./workflow-profiles.ts";
+import type { ConceptRef, RequestAvailability, SubstitutionPolicy } from "./request-intent.ts";
 
 // Staff-facing groupings of the canonical lifecycle. They are presentation only: the
 // database statuses are unchanged. READY is the admin "Ready for Staff" queue
@@ -58,6 +59,19 @@ export type SupplyRequestItemViewModel = {
   vendorName?: string | null;
   vendorSku?: string | null;
   packageDisplay?: string | null;
+  // Phase 7F.2 request intent (null / absent on legacy lines).
+  substitutionPolicy?: SubstitutionPolicy | null;
+  catalogProductId?: string | null;
+  catalogConceptId?: string | null;
+  conceptName?: string | null;
+  requiredCertificationCodes?: string[] | null;
+  // Display names of the required certifications (reference data, never inferred).
+  requiredCertifications?: Array<{ code: string; name: string }>;
+  // Catalog facts for the exact product the line names, when it has one (never prices).
+  exactCatalogProductId?: string | null;
+  concepts?: ConceptRef[];
+  certificationCodes?: string[];
+  catalogAvailability?: RequestAvailability | null;
 };
 
 export type StaffDashboardViewModel = {
