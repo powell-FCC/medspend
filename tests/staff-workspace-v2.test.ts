@@ -430,6 +430,11 @@ test("request again copies available lines with their stored identity and lists 
     catalogVendorProductId: null,
     freeTextItem: null,
     quantity: 4,
+    // Phase 7F.2: a copied legacy line carries no intent; the server keeps its old behavior.
+    substitutionPolicy: null,
+    catalogProductId: null,
+    catalogConceptId: null,
+    requiredCertificationCodes: null,
   });
   // Same identity tuple the Phase 6C edit path resubmits from a stored line.
   assert.deepEqual(toSubmissionItem(cartItemFromRequestItem(items[0])), toSubmissionItem(cartLine));

@@ -5,6 +5,7 @@ import {
   STAFF_DISCOVERY_VISIBLE_ROWS,
   describeProductVariant,
   productBadges,
+  savedIdentityFor,
   type StaffDiscoveryProduct,
 } from "@/supply-requests/product-discovery";
 import {
@@ -38,10 +39,15 @@ export function StaffDiscoveryRow({
   onAddProduct,
   onChangeQuantity,
   onRemove,
+  extraBadges,
+  options,
 }: StaffCartControls & {
   product: StaffDiscoveryProduct;
   listed: ReadonlyArray<StaffDiscoveryProduct>;
   saved?: StaffSavedControls;
+  // Phase 7F.2 requester search: certification / availability badges and the options button.
+  extraBadges?: React.ReactNode;
+  options?: React.ReactNode;
 }) {
   const line = findCartLineForSelection(cartItems, product);
   const variant = describeProductVariant(product, listed);
@@ -63,8 +69,9 @@ export function StaffDiscoveryRow({
             {variant.secondary}
           </span>
         )}
-        {badges.length > 0 && (
+        {(badges.length > 0 || extraBadges) && (
           <span className="mt-1 flex flex-wrap gap-1">
+            {extraBadges}
             {badges.map((badge) => (
               <span
                 key={badge.kind}
@@ -78,7 +85,8 @@ export function StaffDiscoveryRow({
         )}
       </div>
       <div className="flex shrink-0 items-center gap-1">
-        {saved && (
+        {options}
+        {saved && savedIdentityFor(product) && (
           <button
             type="button"
             onClick={() => saved.toggle(product)}

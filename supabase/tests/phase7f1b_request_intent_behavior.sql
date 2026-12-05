@@ -502,7 +502,10 @@ BEGIN
   SELECT string_agg(proname, ', ') INTO _readers FROM pg_proc
   WHERE pronamespace = 'public'::regnamespace AND proname NOT LIKE 't7f1b%'
     AND prosrc ~ '(catalog_concept_id|substitution_policy|required_certification_codes)'
-    AND proname <> 'replace_supply_request_items';
+    AND proname <> 'replace_supply_request_items'
+    -- Phase 7F.2 read-only label and requester-identity readers (they never write or resolve
+    -- a concept to a product; phase7f2_requester_discovery_behavior.sql covers them).
+    AND proname NOT IN ('resolve_request_line_catalog_identities', 'supply_request_item_display_label');
   IF _readers IS NOT NULL THEN RAISE EXCEPTION 'Check 10 failed: intent is also used by %', _readers; END IF;
 END $$;
 

@@ -28,7 +28,15 @@ export const adminWorkflowActionSchema = z.object({
 });
 
 export function requestItemIsCustom(item: SupplyRequestItemViewModel): boolean {
-  return ![item.inventoryItemId, item.vendorProductId, item.productId, item.catalogVendorProductId].some(Boolean);
+  return ![
+    item.inventoryItemId,
+    item.vendorProductId,
+    item.productId,
+    item.catalogVendorProductId,
+    // Phase 7F.2: a catalog product or concept line is never a custom item.
+    item.catalogProductId,
+    item.catalogConceptId,
+  ].some(Boolean);
 }
 
 export function trustedRequestPackage(value: {

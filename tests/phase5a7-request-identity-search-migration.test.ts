@@ -26,6 +26,17 @@ const staffSearchHook = await readFile(
   new URL("src/components/staff/useStaffProductSearch.ts", root),
   "utf8",
 );
+const staffWorkspaceRoute = await readFile(
+  new URL("src/routes/_authenticated/staff/index.tsx", root),
+  "utf8",
+);
+const requesterSearchRpc =
+  (
+    await readFile(
+      new URL("supabase/migrations/20261204180000_phase7f2_requester_discovery.sql", root),
+      "utf8",
+    )
+  ).match(/CREATE FUNCTION public\.search_requestable_products\([\s\S]*?\n\$\$;/)?.[0] ?? "";
 
 const submissionRpc = migration.match(
   /CREATE OR REPLACE FUNCTION public\.submit_supply_request\([\s\S]*?\n\$\$;/,
@@ -284,12 +295,17 @@ test("backend plumbing preserves new IDs and powers the Phase 5A.8 search UI", (
   assert.match(server, /export const searchSupplyRequestProductsFn/);
   assert.match(server, /unifiedSupplyRequestSearchResultSchema\.array\(\)\.parse/);
   assert.match(server, /rpc\(\s*"search_supply_request_products"/);
-  // Staff Workspace v2: the composer and workspace share one search hook.
-  assert.match(staffRoute, /useStaffProductSearch\(/);
-  // Phase 5A.10: the shared hook uses the signals RPC, which returns the same ranked rows
-  // as search_supply_request_products plus Saved and organization-history columns.
+  // Staff Workspace v2 kept the workspace on the shared staff hook. Phase 5A.10: that hook
+  // uses the signals RPC, which returns the same ranked rows as
+  // search_supply_request_products plus Saved and organization-history columns.
+  assert.match(staffWorkspaceRoute, /useStaffProductSearch\(active\?\.organizationId, query\)/);
   assert.match(staffSearchHook, /useServerFn\(searchStaffProductsFn\)/);
-  assert.doesNotMatch(staffRoute + staffSearchHook, /\bsearchProductsFn\b/);
+  // Phase 7F.2: the composer uses the requester search hook, whose RPC wraps the same
+  // signals search, so the composer's ranking, Saved and history still come from it.
+  assert.match(staffRoute, /useRequesterProductSearch\(/);
+  assert.match(staffSearchHook, /useServerFn\(searchRequestableProductsFn\)/);
+  assert.match(requesterSearchRpc, /FROM public\.search_supply_request_products_with_signals\(/);
+  assert.doesNotMatch(staffRoute + staffWorkspaceRoute + staffSearchHook, /\bsearchProductsFn\b/);
 });
 
 test("generated database types expose the added line columns and search RPC", () => {
