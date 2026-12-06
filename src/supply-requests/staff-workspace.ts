@@ -9,7 +9,7 @@
 // offered on the strength of its product and checked for real at submission.
 import { trustedRequestPackage } from "./admin-request-inbox.ts";
 import type { StaffProductSelection, StaffRequestIntent } from "./staff-request-cart.ts";
-import { normalizeCertificationCodes } from "./request-intent.ts";
+import { allowedPoliciesFor, normalizeCertificationCodes } from "./request-intent.ts";
 import type { SupplyRequestItemViewModel } from "./staff-dashboard.ts";
 import type { SupplyRequestStatus } from "./lifecycle.ts";
 
@@ -78,6 +78,10 @@ export type LineAvailability =
 export const UNAVAILABLE_REASON = "No longer available to request";
 export const CERTIFICATION_UNMET_REASON =
   "No longer meets the required certification, so it was not copied";
+// A saved "vendor may vary" line on a product with no catalog link: the saved request keeps
+// it, but it is not carried into a new request (and never converted to another policy).
+export const VENDOR_FLEX_UNLINKED_REASON =
+  "Saved as “Same product, vendor may vary”, which needs a catalog-linked product, so it was not copied. Add it again to request this exact product";
 
 // Bounds: quick picks look at a requester's recent history only, never the whole
 // organization and never an unbounded history.
@@ -270,6 +274,21 @@ function classifyFlexibleLine(
 ): LineAvailability {
   const unavailable = { status: "unavailable", reason: UNAVAILABLE_REASON } as const;
   const catalogOnly = Boolean(item.catalogProductId) && !item.productId;
+  if (
+    item.substitutionPolicy === "vendor_may_vary" &&
+    !allowedPoliciesFor({
+      productId: item.productId,
+      inventoryItemId: item.inventoryItemId,
+      vendorProductId: item.vendorProductId,
+      catalogVendorProductId: item.catalogVendorProductId,
+      catalogProductId: item.catalogProductId ?? null,
+      exactCatalogProductId: item.exactCatalogProductId ?? item.catalogProductId ?? null,
+      concepts: item.concepts ?? [],
+      certificationCodes: item.certificationCodes ?? [],
+    }).includes("vendor_may_vary")
+  ) {
+    return { status: "unavailable", reason: VENDOR_FLEX_UNLINKED_REASON };
+  }
   if (item.substitutionPolicy === "concept_only" || catalogOnly) {
     if (item.catalogAvailability !== "requestable" && item.catalogAvailability !== "limited") {
       return unavailable;

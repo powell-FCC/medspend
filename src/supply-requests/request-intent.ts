@@ -70,6 +70,8 @@ export type IntentProductIdentity = {
 // Which policies the UI may offer for a selected product. Legacy behaviour (null, read as
 // exact) stays the default for an organization product and for a single vendor listing;
 // broader flexibility is opt-in. A catalog product chosen across vendors starts as exact.
+// "Vendor may vary" needs a proven exact catalog product: without one, another vendor's item
+// cannot be shown to be the same product (names, SKUs and manufacturers prove nothing).
 export function allowedPoliciesFor(
   identity: IntentProductIdentity,
 ): Array<SubstitutionPolicy | null> {
@@ -78,12 +80,52 @@ export function allowedPoliciesFor(
   if (identity.productId === null && identity.catalogProductId !== null) {
     return ["exact", "vendor_may_vary", ...alternatives];
   }
-  // An organization product, or one vendor's listing of a proven catalog product.
-  if (identity.productId !== null || identity.exactCatalogProductId !== null) {
+  // A catalog-linked organization product, or one vendor's listing of a proven catalog product.
+  if (identity.exactCatalogProductId !== null) {
     return [null, "vendor_may_vary", ...alternatives];
   }
-  // A product-less inventory item or an unlinked listing has no exact product to vary.
+  // An unlinked organization product, a product-less inventory item or an unlinked listing
+  // has no proven exact product to vary: exact (legacy) only.
   return [null];
+}
+
+// The choice the options sheet starts on for a saved intent. A stored "exact" on an
+// organization product or a single listing (required certifications store it) is the same
+// "Exact product only" choice those products offer as null; effectivePolicy stores "exact"
+// again while certifications are required. Any other saved policy is shown as saved, even
+// when it can no longer be chosen, so it is never rewritten without the requester acting.
+export function sheetPolicyFor(
+  identity: IntentProductIdentity,
+  policy: SubstitutionPolicy | null,
+): SubstitutionPolicy | null {
+  const allowed = allowedPoliciesFor(identity);
+  return policy === "exact" && !allowed.includes("exact") && allowed.includes(null) ? null : policy;
+}
+
+// The policy the sheet saves for its choice. "Exact product only" shown for a saved "exact"
+// stays "exact" (same meaning), so opening and saving the sheet never rewrites the record.
+export function sheetSavePolicy(
+  saved: SubstitutionPolicy | null,
+  chosen: SubstitutionPolicy | null,
+): SubstitutionPolicy | null {
+  return chosen === null && saved === "exact" ? "exact" : chosen;
+}
+
+export const VENDOR_FLEX_UNLINKED_NOTICE =
+  "Saved as “Same product, vendor may vary”. This product is not linked to a catalog product, so another vendor's item cannot be confirmed as the same product and this choice cannot be selected again. The request keeps it until you choose another option and save.";
+
+// Why a saved line's policy cannot be chosen again for its product, or null when it can.
+// The saved intent is left as it is; only an explicit choice changes it.
+export function savedPolicyNotice(
+  identity: IntentProductIdentity,
+  policy: SubstitutionPolicy | null,
+): string | null {
+  const shown = sheetPolicyFor(identity, policy);
+  if (shown === null || allowedPoliciesFor(identity).includes(shown)) return null;
+  if (shown === "vendor_may_vary" && identity.exactCatalogProductId === null) {
+    return VENDOR_FLEX_UNLINKED_NOTICE;
+  }
+  return `Saved as “${INTENT_CHOICE_LABELS[shown]}”, which is not available for this product now. The request keeps it until you choose another option and save.`;
 }
 
 export function defaultPolicyFor(identity: IntentProductIdentity): SubstitutionPolicy | null {

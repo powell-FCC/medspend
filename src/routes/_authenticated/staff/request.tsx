@@ -78,6 +78,7 @@ import { StaffDiscoveryRow } from "@/components/staff/StaffDiscoveryList";
 import type { StaffDiscoveryProduct } from "@/supply-requests/product-discovery";
 import type { RequesterConcept, RequesterProduct } from "@/supply-requests/requester-discovery";
 import { certificationNameMap } from "@/supply-requests/request-intent";
+import { UNAVAILABLE_REASON } from "@/supply-requests/staff-workspace";
 
 const search = z.object({
   type: z.enum(["reorder", "low_stock", "out_of_stock", "new_item"]).optional(),
@@ -648,13 +649,16 @@ function RequestPage() {
                   <div role="alert" className="mt-2 text-[#8d2d39]">
                     <p className="font-semibold">
                       {againSource.unavailable.length === 1
-                        ? "1 item is no longer available and was not added:"
-                        : `${againSource.unavailable.length} items are no longer available and were not added:`}
+                        ? "1 item was not added:"
+                        : `${againSource.unavailable.length} items were not added:`}
                     </p>
                     <ul className="mt-1 list-disc pl-5">
                       {againSource.unavailable.map((line) => (
                         <li key={line.lineId} className="[overflow-wrap:anywhere]">
                           {line.name} × {line.quantity}
+                          <span className="block text-xs text-[#526174]">
+                            {line.reason ?? UNAVAILABLE_REASON}.
+                          </span>
                         </li>
                       ))}
                     </ul>

@@ -1,9 +1,13 @@
 import { Link } from "@tanstack/react-router";
 import { ArrowRight, ShoppingBasket } from "lucide-react";
-import { describeCartCount, type StaffRequestCartItem } from "@/supply-requests/staff-request-cart";
+import {
+  describeCartCount,
+  intentIdentityOf,
+  type StaffRequestCartItem,
+} from "@/supply-requests/staff-request-cart";
 import { ProductDetails } from "@/components/staff/StaffProductPicker";
 import { IntentSummary } from "@/components/staff/RequesterDiscovery";
-import type { CertificationNames } from "@/supply-requests/request-intent";
+import { savedPolicyNotice, type CertificationNames } from "@/supply-requests/request-intent";
 import { QuantityStepper } from "@/components/staff/QuantityStepper";
 
 const NO_NAMES: CertificationNames = new Map();
@@ -50,6 +54,13 @@ export function StaffCartList({
                 names={certificationNames}
               />
             )}
+            {item.kind === "structured" &&
+              (() => {
+                const notice = savedPolicyNotice(intentIdentityOf(item), item.substitutionPolicy);
+                return notice ? (
+                  <p className="mt-1 text-xs leading-5 text-[#7a4b00]">{notice}</p>
+                ) : null;
+              })()}
           </div>
           <div className="mt-2.5 flex items-center justify-between gap-3">
             <span className="-ml-2 flex items-center">

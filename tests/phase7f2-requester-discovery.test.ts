@@ -12,6 +12,10 @@ import {
   intentProblem,
   requestLineFallbackName,
   requirableCertifications,
+  savedPolicyNotice,
+  sheetPolicyFor,
+  sheetSavePolicy,
+  VENDOR_FLEX_UNLINKED_NOTICE,
   type IntentProductIdentity,
 } from "../src/supply-requests/request-intent.ts";
 import {
@@ -29,6 +33,7 @@ import {
 import {
   buildRequestAgainLines,
   CERTIFICATION_UNMET_REASON,
+  VENDOR_FLEX_UNLINKED_REASON,
   type AvailabilityLookups,
 } from "../src/supply-requests/staff-workspace.ts";
 import {
@@ -157,8 +162,9 @@ test("safe defaults: organization products and single listings stay legacy; cata
     "approved_alternatives",
   ]);
 
+  // No proven catalog product: exact (legacy) only (B2).
   const unlinkedOrgProduct = identity({ productId: uuid(602) });
-  assert.deepEqual(allowedPoliciesFor(unlinkedOrgProduct), [null, "vendor_may_vary"]);
+  assert.deepEqual(allowedPoliciesFor(unlinkedOrgProduct), [null]);
 
   const catalogProduct = identity({ catalogProductId: CP, exactCatalogProductId: CP });
   assert.equal(defaultPolicyFor(catalogProduct), "exact");
@@ -184,6 +190,110 @@ test("safe defaults: organization products and single listings stay legacy; cata
     createStructuredCartItem("k", selection({ catalogProductId: CP }), 1).substitutionPolicy,
     "exact",
   );
+});
+
+test("B2: vendor flexibility needs a proven catalog product, never names or vendor facts", () => {
+  // Unlinked organization product, however catalog-like its own facts are.
+  const unlinked = identity({
+    productId: uuid(602),
+    vendorProductId: uuid(652),
+    inventoryItemId: uuid(682),
+  });
+  assert.deepEqual(allowedPoliciesFor(unlinked), [null]);
+  assert.equal(intentProblem(unlinked, "vendor_may_vary", null, []), "policy_not_allowed");
+  assert.equal(intentProblem(unlinked, null, null, []), null, "exact/legacy still works");
+  assert.equal(defaultPolicyFor(unlinked), null);
+  // A product whose name matches a catalog product is still unlinked: the cart has no name path.
+  const sameName = createStructuredCartItem(
+    "k",
+    selection({ productId: uuid(602), productName: "Momentum Creatine 450 g" }),
+    1,
+  );
+  assert.equal(sameName.exactCatalogProductId, null);
+  assert.equal(toSubmissionItem(sameName).substitutionPolicy, null);
+  assert.equal(toSubmissionItem(sameName).productId, uuid(602));
+
+  // Linked organization product and catalog-product-only lines keep flexibility.
+  const linked = identity({ productId: uuid(601), exactCatalogProductId: CP });
+  assert.deepEqual(allowedPoliciesFor(linked), [null, "vendor_may_vary"]);
+  assert.equal(intentProblem(linked, "vendor_may_vary", null, []), null);
+  const catalogOnly = identity({ catalogProductId: CP, exactCatalogProductId: CP });
+  assert.deepEqual(allowedPoliciesFor(catalogOnly), ["exact", "vendor_may_vary"]);
+
+  // Legacy free text is unchanged: custom, no intent.
+  const custom = toSubmissionItem(createCustomCartItem("c", "Athletic tape", 2));
+  assert.equal(custom.freeTextItem, "Athletic tape");
+  assert.equal(custom.substitutionPolicy, null);
+});
+
+test("B2: a saved vendor-may-vary line on an unlinked product is kept, explained and never downgraded", () => {
+  const saved: SupplyRequestItemViewModel = {
+    id: uuid(1201),
+    productId: uuid(602),
+    inventoryItemId: null,
+    vendorProductId: null,
+    catalogVendorProductId: null,
+    name: "House Tape",
+    quantity: 3,
+    unit: null,
+    substitutionPolicy: "vendor_may_vary",
+    catalogProductId: null,
+    catalogConceptId: null,
+    requiredCertificationCodes: [],
+    exactCatalogProductId: null,
+    concepts: [],
+    certificationCodes: [],
+  };
+  // Edit mode: the cart keeps the saved intent; the sheet explains and needs a choice.
+  const item = cartItemFromRequestItem(saved) as StructuredStaffRequestCartItem;
+  assert.equal(item.substitutionPolicy, "vendor_may_vary");
+  const id = identity({ productId: uuid(602) });
+  assert.equal(sheetPolicyFor(id, "vendor_may_vary"), "vendor_may_vary", "not silently changed");
+  assert.equal(savedPolicyNotice(id, "vendor_may_vary"), VENDOR_FLEX_UNLINKED_NOTICE);
+  assert.equal(intentProblem(id, "vendor_may_vary", null, []), "policy_not_allowed");
+  // Untouched, the line submits exactly as saved (no conversion to exact or free text).
+  const submitted = toSubmissionItem(item);
+  assert.equal(submitted.substitutionPolicy, "vendor_may_vary");
+  assert.equal(submitted.productId, uuid(602));
+  assert.equal(submitted.freeTextItem, null);
+  // Request again: not copied, with the reason; nothing converted.
+  const lookups: AvailabilityLookups = {
+    products: new Map([
+      [
+        uuid(602),
+        {
+          id: uuid(602),
+          name: "House Tape",
+          unit_of_measure: null,
+          manufacturer: null,
+          pack_size: null,
+          active: true,
+          staff_requestable: true,
+        },
+      ],
+    ]),
+    inventory: new Map(),
+    catalog: new Map(),
+    specifications: new Map(),
+  };
+  const [line] = buildRequestAgainLines([saved], lookups);
+  assert.deepEqual(line.availability, {
+    status: "unavailable",
+    reason: VENDOR_FLEX_UNLINKED_REASON,
+  });
+  assert.equal(line.selection, null);
+  assert.equal(line.freeTextItem, null);
+  // The same product saved as legacy/exact is still copied.
+  const [legacy] = buildRequestAgainLines([{ ...saved, substitutionPolicy: null }], lookups);
+  assert.deepEqual(legacy.availability, { status: "available" });
+  // Linked products and listings show no notice; a saved "exact" opens as Exact product only
+  // and saves as "exact" again.
+  const listing = identity({ catalogVendorProductId: uuid(401), exactCatalogProductId: CP });
+  assert.equal(savedPolicyNotice(listing, "exact"), null);
+  assert.equal(sheetPolicyFor(listing, "exact"), null);
+  assert.equal(sheetSavePolicy("exact", null), "exact");
+  assert.equal(sheetSavePolicy(null, null), null);
+  assert.equal(sheetSavePolicy("exact", "vendor_may_vary"), "vendor_may_vary");
 });
 
 test("certification requirements must be held by the selected product; contradictions are refused", () => {

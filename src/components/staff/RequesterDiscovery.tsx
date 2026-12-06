@@ -24,6 +24,9 @@ import {
   intentProblem,
   normalizeCertificationCodes,
   requirableCertifications,
+  savedPolicyNotice,
+  sheetPolicyFor,
+  sheetSavePolicy,
   certificationLabel,
   type CertificationNames,
   type IntentProductIdentity,
@@ -339,7 +342,7 @@ export function RequestIntentSheet({
   useEffect(() => {
     if (!target) return;
     if (target.kind === "product") {
-      setPolicy(target.intent.substitutionPolicy);
+      setPolicy(sheetPolicyFor(target.identity, target.intent.substitutionPolicy));
       setConceptId(target.intent.catalogConceptId ?? target.identity.concepts[0]?.id ?? null);
       setRequired(target.intent.requiredCertificationCodes);
     } else {
@@ -361,6 +364,13 @@ export function RequestIntentSheet({
         : certificationTypes.map((type) => type.code),
     [target, certificationTypes],
   );
+  // A saved policy this product can no longer be given (for example "vendor may vary" on an
+  // organization product with no catalog link) is explained and kept until the requester
+  // explicitly picks another option and saves.
+  const savedNotice =
+    target?.kind === "product" && target.cartKey
+      ? savedPolicyNotice(target.identity, target.intent.substitutionPolicy)
+      : null;
   const problem =
     target?.kind === "product"
       ? intentProblem(
@@ -386,7 +396,10 @@ export function RequestIntentSheet({
         ? (concepts.find((concept) => concept.id === conceptId) ?? null)
         : null;
     onSave(target, {
-      substitutionPolicy: policy,
+      substitutionPolicy:
+        target.kind === "product"
+          ? sheetSavePolicy(target.intent.substitutionPolicy, policy)
+          : policy,
       catalogConceptId: chosenConcept?.id ?? null,
       conceptName: chosenConcept?.name ?? null,
       requiredCertificationCodes: normalizeCertificationCodes(required),
@@ -453,7 +466,16 @@ export function RequestIntentSheet({
           </div>
         )}
 
-        {target?.kind === "product" && allowed.length > 1 && (
+        {savedNotice && (
+          <p
+            role="status"
+            className="mt-4 rounded-xl bg-[#fff6e5] p-3 text-sm leading-6 text-[#7a4b00]"
+          >
+            {savedNotice}
+          </p>
+        )}
+
+        {target?.kind === "product" && (allowed.length > 1 || savedNotice) && (
           <fieldset className="mt-5">
             <legend className="text-sm font-semibold text-[#071d38]">
               How flexible is this request?
@@ -560,7 +582,7 @@ export function RequestIntentSheet({
           </fieldset>
         )}
 
-        {problem && (
+        {problem && !(savedNotice && problem === "policy_not_allowed") && (
           <p role="alert" className="mt-4 rounded-xl bg-[#fff0f1] p-3 text-sm text-[#a83340]">
             {INTENT_PROBLEM_MESSAGES[problem]}
           </p>

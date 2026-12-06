@@ -85,6 +85,7 @@ type RequestLineCatalogIdentity = z.infer<typeof requestLineCatalogIdentitySchem
 
 type CatalogRequestIdentityRow = {
   id: string;
+  catalog_product_id: string | null;
   vendor_sku: string;
   package_status: string;
   package_quantity: number | null;
@@ -175,12 +176,49 @@ export async function loadRequestItems(
     const vendorProductIds = Array.from(new Set(
       requestItemRows.flatMap((row) => row.vendor_product_id ? [row.vendor_product_id] : []),
     ));
+    // One read of the selected listings; Promise.resolve makes the query run once even when
+    // it is awaited twice below.
+    const catalogPromise: Promise<{ data: unknown; error: { message: string } | null }> =
+      catalogVendorProductIds.length
+        ? Promise.resolve(db.from("catalog_vendor_products")
+          .select("id,catalog_product_id,vendor_sku,package_status,package_quantity,package_unit,package_description,product:catalog_products!catalog_vendor_products_catalog_product_id_fkey(name,manufacturer),vendor:catalog_vendors!catalog_vendor_products_catalog_vendor_id_fkey(name)")
+          .in("id", catalogVendorProductIds))
+        : Promise.resolve({ data: [], error: null });
     // Only flexible lines (a stored policy) need catalog facts; legacy lines add no call.
     const flexibleRows = requestItemRows.filter((row) => row.substitution_policy !== null);
-    const lineCatalogProductIds = Array.from(new Set(flexibleRows.flatMap((row) => {
-      const linked = (row.products as { catalog_product_id?: string | null } | null)?.catalog_product_id;
-      return [row.catalog_product_id, linked].filter((id): id is string => Boolean(id));
-    })));
+    const linkedCatalogProductId = (row: RequestItemIdentityRow) =>
+      (row.products as { catalog_product_id?: string | null } | null)?.catalog_product_id ?? null;
+    // A flexible line on one vendor's listing (an exact line with required certifications)
+    // stores only the listing; its catalog product is the listing's own catalog_product_id, as
+    // the 7F.1B writer resolves it. Never by name, and the listing itself is kept.
+    const listingCatalogProductById = new Map<string, string>();
+    if (
+      flexibleRows.some(
+        (row) =>
+          row.catalog_vendor_product_id && !row.catalog_product_id && !linkedCatalogProductId(row),
+      )
+    ) {
+      const listings = await catalogPromise;
+      if (listings.error) throw new Error(listings.error.message);
+      for (const listing of (listings.data ?? []) as CatalogRequestIdentityRow[]) {
+        if (listing.catalog_product_id)
+          listingCatalogProductById.set(listing.id, listing.catalog_product_id);
+      }
+    }
+    const lineExactCatalogProductId = (row: RequestItemIdentityRow): string | null =>
+      row.catalog_product_id ??
+      linkedCatalogProductId(row) ??
+      (row.substitution_policy !== null && row.catalog_vendor_product_id
+        ? (listingCatalogProductById.get(row.catalog_vendor_product_id) ?? null)
+        : null);
+    const lineCatalogProductIds = Array.from(
+      new Set(
+        flexibleRows.flatMap((row) => {
+          const id = lineExactCatalogProductId(row);
+          return id ? [id] : [];
+        }),
+      ),
+    );
     const lineConceptIds = Array.from(new Set(
       flexibleRows.flatMap((row) => row.catalog_concept_id ? [row.catalog_concept_id] : []),
     ));
@@ -188,11 +226,7 @@ export async function loadRequestItems(
       flexibleRows.flatMap((row) => row.required_certification_codes ?? []),
     ));
     const [catalogResult, inventoryResult, vendorResult, identityResult, certificationResult] = await Promise.all([
-      catalogVendorProductIds.length
-        ? db.from("catalog_vendor_products")
-          .select("id,vendor_sku,package_status,package_quantity,package_unit,package_description,product:catalog_products!catalog_vendor_products_catalog_product_id_fkey(name,manufacturer),vendor:catalog_vendors!catalog_vendor_products_catalog_vendor_id_fkey(name)")
-          .in("id", catalogVendorProductIds)
-        : Promise.resolve({ data: [], error: null }),
+      catalogPromise,
       // Staff cannot read inventory_items directly; this returns display fields only
       // (active items, plus archived ones for owners), as the table policies did before.
       inventoryItemIds.length
@@ -246,7 +280,7 @@ export async function loadRequestItems(
     for (const row of requestItemRows) {
       const product = row.products as { name: string; unit_of_measure: string | null; manufacturer: string | null; pack_size: string | null; catalog_product_id?: string | null } | null;
       const policy = isSubstitutionPolicy(row.substitution_policy) ? row.substitution_policy : null;
-      const exactCatalogProductId = row.catalog_product_id ?? product?.catalog_product_id ?? null;
+      const exactCatalogProductId = lineExactCatalogProductId(row);
       const exactCatalogProduct = policy && exactCatalogProductId
         ? catalogProductById.get(exactCatalogProductId)
         : undefined;

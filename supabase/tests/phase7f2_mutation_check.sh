@@ -29,7 +29,7 @@ template="${1:-}"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 migration="$root/supabase/migrations/20261204180000_phase7f2_requester_discovery.sql"
 suite="$root/supabase/tests/phase7f2_requester_discovery_behavior.sql"
-unit_tests=(tests/phase7f2-requester-discovery.test.ts)
+unit_tests=(tests/phase7f2-requester-discovery.test.ts tests/phase7f2-request-line-loader.test.ts)
 work="$(mktemp -d)"
 db="phase7f2_mutant_$$"
 cleanup() {
@@ -230,6 +230,19 @@ ts_mutants=(
   })
   .passthrough();"
   "multi-vendor product keeps one vendor's listing|src/supply-requests/requester-discovery.ts|  const catalogOnly = row.result_type === \"catalog_product\" && multiListing;|  const catalogOnly = false;"
+  "B1: loader ignores the listing's catalog product|src/lib/supply-requests.functions.ts|      linkedCatalogProductId(row) ??
+      (row.substitution_policy !== null && row.catalog_vendor_product_id
+        ? (listingCatalogProductById.get(row.catalog_vendor_product_id) ?? null)
+        : null);|      linkedCatalogProductId(row);"
+  "B1: loader does not read the listing's catalog product|src/lib/supply-requests.functions.ts|.select(\"id,catalog_product_id,vendor_sku,|.select(\"id,vendor_sku,"
+  "B1: saved exact on a listing opens as a refused choice|src/supply-requests/request-intent.ts|  return policy === \"exact\" && !allowed.includes(\"exact\") && allowed.includes(null)|  return false"
+  "B1: unchanged sheet save rewrites exact to legacy|src/supply-requests/request-intent.ts|  return chosen === null && saved === \"exact\" ? \"exact\" : chosen;|  return chosen;"
+  "B2: vendor flexibility re-enabled for unlinked products|src/supply-requests/request-intent.ts|  if (identity.exactCatalogProductId !== null) {
+    return [null, \"vendor_may_vary\", ...alternatives];|  if (identity.productId !== null ? true : identity.exactCatalogProductId !== null) {
+    return [null, \"vendor_may_vary\", ...alternatives];"
+  "B2: saved unlinked flexible line silently downgraded to exact|src/supply-requests/request-intent.ts|  return policy === \"exact\" && !allowed.includes(\"exact\") && allowed.includes(null)|  return (policy === \"exact\" ? true : !allowed.includes(policy)) && !allowed.includes(\"exact\") && allowed.includes(null)"
+  "B2: saved unlinked flexible line not explained|src/supply-requests/request-intent.ts|    return VENDOR_FLEX_UNLINKED_NOTICE;|    return null;"
+  "B2: Request Again copies an unlinked flexible line|src/supply-requests/staff-workspace.ts|    return { status: \"unavailable\", reason: VENDOR_FLEX_UNLINKED_REASON };|    void VENDOR_FLEX_UNLINKED_REASON;"
 )
 
 apply_mutation() { # source target spec-without-name
@@ -253,7 +266,7 @@ survived=0
 # ---- Client mutants ---------------------------------------------------------------------
 # A copy of the client sources; each mutant edits one file in the copy and runs the unit tests.
 mkdir -p "$work/client"
-cp -R "$root/src" "$root/tests" "$root/package.json" "$work/client/"
+cp -R "$root/src" "$root/tests" "$root/package.json" "$root/tsconfig.json" "$work/client/"
 ln -s "$root/node_modules" "$work/client/node_modules"
 
 run_unit_tests() {
