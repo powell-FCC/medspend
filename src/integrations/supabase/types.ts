@@ -3443,12 +3443,75 @@ export type Database = {
         }
         Returns: undefined
       }
-      submit_inventory_count: {
+      submit_inventory_count:
+        | {
+            Args: {
+              _idempotency_key: string
+              _inventory_location_id: string
+              _lines: Json
+              _organization_id: string
+            }
+            Returns: Json
+          }
+        | {
+            Args: {
+              _idempotency_key: string
+              _inventory_location_id: string
+              _line_notes: Json
+              _lines: Json
+              _organization_id: string
+            }
+            Returns: Json
+          }
+      preview_inventory_count: {
         Args: {
-          _idempotency_key: string
           _inventory_location_id: string
           _lines: Json
           _organization_id: string
+        }
+        Returns: Json
+      }
+      list_inventory_count_review_queue: {
+        Args: {
+          _after_count_line_id?: string
+          _after_submitted_at?: string
+          _inventory_location_id?: string
+          _limit?: number
+          _organization_id: string
+        }
+        Returns: Json
+      }
+      get_inventory_count_review_summary: {
+        Args: { _organization_id: string }
+        Returns: Json
+      }
+      get_inventory_count_review_summaries: {
+        Args: { _count_session_ids: string[]; _organization_id: string }
+        Returns: Json
+      }
+      list_inventory_count_review_history: {
+        Args: {
+          _after_decided_at?: string
+          _after_decision_id?: string
+          _exceptional_only?: boolean
+          _limit?: number
+          _organization_id: string
+        }
+        Returns: Json
+      }
+      list_my_inventory_count_reviews: {
+        Args: { _limit?: number; _organization_id: string }
+        Returns: Json
+      }
+      decide_inventory_count_lines: {
+        Args: {
+          _count_line_ids: string[]
+          _decision: string
+          _exceptional: boolean
+          _expected_versions?: Json
+          _organization_id: string
+          _reason: string
+          _request_key: string
         }
         Returns: Json
       }

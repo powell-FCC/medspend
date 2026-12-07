@@ -726,10 +726,7 @@ test("count form: changed lines summarized; blank fields are errors, not zero", 
     },
   });
   assert.match(confirming, /Save this count\?/);
-  assert.match(
-    confirming,
-    /You checked all 4 items here\. 2 quantities will change; 2 stay the same\./,
-  );
+  assert.match(confirming, /You checked all 4 items here\. 2 quantities differ; 2 stay the same\./);
   const changedList = confirming.slice(confirming.indexOf('data-testid="changed-items"'));
   assert.match(changedList, /Athletic Tape/);
   assert.match(changedList, /Ice Packs/);
@@ -786,7 +783,9 @@ test("count form: stale, empty and saved states", () => {
   assert.match(saved, /Inventory count saved/);
   assert.match(saved, /Training Room Cabinet A/);
   assert.match(saved, /Items counted<\/dt><dd[^>]*>10</);
-  assert.match(saved, /Adjusted<\/dt><dd[^>]*>3</);
+  // Phase 7G.4: "Adjusted" became "Updated" beside "Sent for review".
+  assert.match(saved, /Updated<\/dt><dd[^>]*>3</);
+  assert.match(saved, /Sent for review<\/dt><dd[^>]*>0</);
   assert.match(saved, />Done</);
   assert.match(saved, /Back to Staff Workspace/);
   const admin = render(ui.CountSuccess, {

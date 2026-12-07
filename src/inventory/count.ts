@@ -11,12 +11,20 @@ export interface CountItem {
   quantity: string;
   version: number;
   archived: boolean;
+  // Phase 7G.4: the review state of this item's latest count here. "pending" while an
+  // administrator has not decided; "recount_requested" once they rejected it.
+  reviewState?: CountReviewState | null;
+  underReview?: boolean;
+  reviewSince?: string | null;
 }
+
+export type CountReviewState = "pending" | "recount_requested";
 
 export interface CountLocation {
   id: string;
   name: string;
   lastCountedAt: string | null;
+  pendingReviewCount?: number;
 }
 
 export interface CountPage {
@@ -36,8 +44,80 @@ export interface CountSummary {
   locationName: string;
   submittedAt: string;
   lineCount: number;
+  // Lines whose difference was applied when the count was saved.
   changedCount: number;
+  // Phase 7G.4. appliedCount = changedCount; heldCount lines wait for an administrator;
+  // differenceCount is every line that differed from the system.
+  appliedCount?: number;
+  heldCount?: number;
+  differenceCount?: number;
+  heldItems?: CountHeldItem[];
   replayed: boolean;
+}
+
+export interface CountHeldItem {
+  inventoryItemId: string;
+  name: string;
+  unit: string;
+  systemQuantity: string;
+  countedQuantity: string;
+  difference: string;
+  ruleCodes: CountReviewRuleCode[];
+}
+
+export type CountReviewRuleCode = "L1" | "L2" | "Z" | "G" | "O" | "CL" | "CG";
+
+// A prediction from the same rule the save applies; the save is the authority.
+export interface CountPreview {
+  ruleVersion: string;
+  stale: boolean;
+  heldCount: number;
+  items: Array<{
+    inventoryItemId: string;
+    predictedOutcome: "held" | "auto_applied";
+    ruleCodes: CountReviewRuleCode[];
+  }>;
+}
+
+// A member's own held count lines and what happened to them.
+export interface MyCountReview {
+  countLineId: string;
+  state: "pending" | "approved" | "rejected" | "superseded";
+  itemName: string;
+  unit: string;
+  locationId: string;
+  locationName: string;
+  systemQuantity: string;
+  countedQuantity: string;
+  difference: string;
+  submittedAt: string;
+  decidedAt: string | null;
+  reviewNote: string | null;
+}
+
+export const MAX_COUNT_NOTE = 500;
+
+// Counter notes for the save: trimmed, blanks dropped, only for items in this count.
+export function buildCountNotes(
+  items: CountItem[],
+  notes: Record<string, string>,
+): Record<string, string> {
+  const ids = new Set(items.map((item) => item.inventoryItemId));
+  const result: Record<string, string> = {};
+  for (const [id, note] of Object.entries(notes)) {
+    const text = note.trim();
+    if (ids.has(id) && text) result[id] = text.slice(0, MAX_COUNT_NOTE);
+  }
+  return result;
+}
+
+// Which changed lines the rule predicts will be held, by item id.
+export function predictedHolds(preview: CountPreview | null | undefined): Set<string> {
+  return new Set(
+    (preview?.items ?? [])
+      .filter((item) => item.predictedOutcome === "held")
+      .map((item) => item.inventoryItemId),
+  );
 }
 
 export type LabelResolution =

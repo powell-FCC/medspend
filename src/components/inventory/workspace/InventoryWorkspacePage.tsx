@@ -1,10 +1,18 @@
+import { useQuery } from "@tanstack/react-query";
+import { useServerFn } from "@tanstack/react-start";
 import { AlertCircle } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useActiveOrg } from "@/hooks/use-active-org";
-import { inventoryWorkspaceAccess, type WorkspaceTab } from "@/inventory/workspace";
+import {
+  inventoryWorkspaceAccess,
+  workspaceQueryKey,
+  type WorkspaceTab,
+} from "@/inventory/workspace";
+import { getCountReviewSummaryFn } from "@/lib/inventory-review.functions";
 import { ActivityPanel } from "./ActivityPanel";
 import { CountHistoryPanel } from "./CountHistoryPanel";
+import { CountReviewTab } from "./CountReviewTab";
 import { InventoryOverviewTab } from "./InventoryOverviewTab";
 import { ItemsTab } from "./ItemsTab";
 import { LocationsTab } from "./LocationsTab";
@@ -14,7 +22,8 @@ import { ReplenishmentTab } from "./ReplenishmentTab";
 // Phase 7B.1 Inventory workspace. Owners manage inventory; admins see the same information
 // read-only. Overview (7B.4), Counts (7B.2) and Activity (7B.3: transfers and manual
 // adjustments) are read-only for both. Replenishment (7D): owners manage rules and open a
-// prefilled Move Stock; admins read. /inventory opens on Overview.
+// prefilled Move Stock; admins read. Review (7G.4): owners and admins approve or send back
+// large count differences. /inventory opens on Overview.
 export function InventoryWorkspacePage({
   tab,
   onTabChange,
@@ -24,6 +33,13 @@ export function InventoryWorkspacePage({
 }) {
   const { active, loading } = useActiveOrg();
   const access = inventoryWorkspaceAccess(active?.role);
+  const getReviewSummary = useServerFn(getCountReviewSummaryFn);
+  const reviewSummary = useQuery({
+    queryKey: [...workspaceQueryKey(active?.organizationId ?? ""), "count-review", "summary"],
+    queryFn: () => getReviewSummary({ data: { organizationId: active!.organizationId } }),
+    enabled: Boolean(active && access.canRead),
+  });
+  const pendingReviews = reviewSummary.data?.pending ?? 0;
   if (loading)
     return (
       <div className="mx-auto max-w-7xl px-5 py-12 text-center text-sm text-muted-foreground sm:px-8">
@@ -54,14 +70,14 @@ export function InventoryWorkspacePage({
       <p className="mt-2 text-sm text-muted-foreground">
         {access.canManage
           ? "Manage supplies and where they are kept."
-          : "See supplies and where they are kept. Only owners can change inventory."}
+          : "See supplies and where they are kept. Only owners change stock directly; admins review counts."}
       </p>
       <Tabs
         value={tab}
         onValueChange={(value) => onTabChange(value as WorkspaceTab)}
         className="mt-6"
       >
-        {/* Six tabs are wider than a phone. The strip scrolls inside its own box so the page
+        {/* Seven tabs are wider than a phone. The strip scrolls inside its own box so the page
             never does; where it fits, nothing changes. */}
         <div className="max-w-full overflow-x-auto" data-testid="inventory-tabs-scroller">
           <TabsList>
@@ -70,6 +86,18 @@ export function InventoryWorkspacePage({
             <TabsTrigger value="locations">Locations</TabsTrigger>
             <TabsTrigger value="replenishment">Replenishment</TabsTrigger>
             <TabsTrigger value="counts">Counts</TabsTrigger>
+            <TabsTrigger value="review">
+              Review
+              {pendingReviews > 0 && (
+                <span
+                  className="ml-1.5 rounded-full bg-primary px-1.5 text-xs tabular-nums text-primary-foreground"
+                  data-testid="review-tab-count"
+                  aria-label={`${pendingReviews} awaiting review`}
+                >
+                  {pendingReviews}
+                </span>
+              )}
+            </TabsTrigger>
             <TabsTrigger value="activity">Activity</TabsTrigger>
           </TabsList>
         </div>
@@ -87,6 +115,9 @@ export function InventoryWorkspacePage({
         </TabsContent>
         <TabsContent value="counts" className="mt-4">
           <CountHistoryPanel organizationId={active.organizationId} />
+        </TabsContent>
+        <TabsContent value="review" className="mt-4">
+          <CountReviewTab organizationId={active.organizationId} />
         </TabsContent>
         <TabsContent value="activity" className="mt-4">
           <ActivityPanel organizationId={active.organizationId} />

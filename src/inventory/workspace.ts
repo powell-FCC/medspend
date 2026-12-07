@@ -9,6 +9,7 @@ export type WorkspaceTab =
   | "locations"
   | "replenishment"
   | "counts"
+  | "review"
   | "activity";
 export const workspaceTabs: WorkspaceTab[] = [
   "overview",
@@ -16,6 +17,7 @@ export const workspaceTabs: WorkspaceTab[] = [
   "locations",
   "replenishment",
   "counts",
+  "review",
   "activity",
 ];
 export type LocationDetailTab = "stock" | "labels" | "counts" | "activity";

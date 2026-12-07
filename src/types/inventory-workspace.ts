@@ -112,10 +112,27 @@ export interface CountSessionLine {
   unit: string;
   previousQuantity: number;
   countedQuantity: number;
+  // The difference that reached stock (0 while waiting for review, or when sent back).
   delta: number;
   // The item's state today; whether it was archived when counted is not recorded.
   itemArchivedNow: boolean;
+  // Phase 7G.4: what was observed, and what review made of it. "legacy" for counts saved
+  // before count review existed (always applied).
+  observedDelta?: number;
+  reviewState?: CountLineReviewState;
+  reviewRuleCodes?: string[];
+  reviewDecidedByName?: string | null;
+  reviewReason?: string | null;
+  reviewExceptional?: boolean;
 }
+
+export type CountLineReviewState =
+  | "legacy"
+  | "auto_applied"
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "superseded";
 
 export interface CountSessionDetail extends CountHistoryRow {
   lines: CountSessionLine[];
