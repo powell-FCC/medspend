@@ -176,11 +176,42 @@ Do not create, import, post or edit anything for acceptance.
 
 ## Rollback
 
-The migration stores nothing, so rollback is safe at any time:
+The migration stores nothing, so rollback is safe at any time. Order matters: the four label functions call `supply_request_item_display_label`, and PostgreSQL records no dependency for a function called inside a function body. Dropping the helper first succeeds silently, and `notification_request_items` and the three budget reads then fail ("function public.supply_request_item_display_label(supply_request_items) does not exist") until they are restored.
 
-1. Revert the application.
-2. Drop the 14 new functions.
-3. Re-run the four previous definitions: Phase 7E for the three budget functions, Phase 6C.3 for `notification_request_items`.
+1. **Revert the application** (redeploy main without 7F.2). The old app never calls the 14 functions.
+2. **Restore the four previous label functions**, before dropping anything. Copy each function's last definition and run it as `CREATE OR REPLACE FUNCTION`:
+   - `list_financial_commitments`, `get_budget_purchasing_overview` and `get_budget_lineage` from `20261117120000_phase7e_budget_analytics.sql` (the last definition of each in that file);
+   - `notification_request_items` from `20261110120000_phase6c3_request_notifications.sql`.
+
+   `list_financial_commitments` and `notification_request_items` are written there as plain `CREATE FUNCTION`; change that to `CREATE OR REPLACE FUNCTION`, or the statement fails with "already exists". `CREATE OR REPLACE` keeps each function's owner and grants, so do not re-run their `REVOKE`/`GRANT` lines. No later migration before 7F.2 redefines any of the four.
+3. **Drop the 14 new functions**, the signed-in reads first:
+
+   ```sql
+   DROP FUNCTION public.search_requestable_products(uuid, text, text[], integer);
+   DROP FUNCTION public.list_requestable_concept_products(uuid, uuid, text[], integer);
+   DROP FUNCTION public.list_requestable_certification_types(uuid);
+   DROP FUNCTION public.resolve_request_line_catalog_identities(uuid, uuid[], uuid[]);
+   DROP FUNCTION public.requester_concept_member_rows(uuid, uuid, text[], integer);
+   DROP FUNCTION public.requester_product_rows(uuid, jsonb, text[]);
+   DROP FUNCTION public.requester_concept_members(uuid, uuid[], text[]);
+   DROP FUNCTION public.requester_product_concepts(uuid, uuid);
+   DROP FUNCTION public.requester_product_availability(uuid, uuid);
+   DROP FUNCTION public.requester_certification_filter(text[]);
+   DROP FUNCTION public.requester_product_certifications(uuid);
+   DROP FUNCTION public.requester_product_attributes(jsonb);
+   DROP FUNCTION public.requester_assert_member(uuid);
+   DROP FUNCTION public.supply_request_item_display_label(public.supply_request_items);
+   ```
+
+   The Editor shows its "destructive operations" prompt for these; that is expected.
+4. **Verify:** run `precheck.sql`. It must pass, which proves every definition, grant, `SECURITY DEFINER` flag and count (functions 235) is back to the reviewed pre-7F.2 state. The migration can then be applied again later if needed.
+
+This order was validated on 2026-12-07 on a disposable database built from every migration:
+- precheck passed, then 7F.2 was applied and postcheck passed;
+- the rollback above was run, with `notification_request_items` working between steps 2 and 3;
+- precheck passed again at 235 functions;
+- 7F.2 was re-applied and postcheck passed;
+- the old order (drop first) broke `notification_request_items` as described.
 
 Lines already saved with intent are 7F.1B data and are unaffected either way.
 
@@ -206,8 +237,9 @@ Lines already saved with intent are 7F.1B data and are unaffected either way.
   - edit and Request Again round-trips;
   - strict row parsing;
   - static checks that the requester UI never reaches offers or prices.
+- `tests/phase7f2-request-line-loader.test.ts`: the real request-line loader and Request Again handler on an in-memory database, for every line type, through Request Again and edit-mode options (certified single listings, linked and unlinked organization products, every policy, legacy free text).
 - `tests/phase7f2-release-files.test.ts`: migration and release-file static checks.
-- `supabase/tests/phase7f2_mutation_check.sh [<template_db>]`: 19 client mutants and 41 SQL mutants. All must be killed. They cover:
+- `supabase/tests/phase7f2_mutation_check.sh [<template_db>]`: 27 client mutants and 46 SQL mutants (73 in total). All must be killed. They cover:
   - organization-scope removal;
   - price leaks;
   - duplicate exact-product rows;
@@ -215,7 +247,9 @@ Lines already saved with intent are 7F.1B data and are unaffected either way.
   - a dropped policy on edit;
   - dropped certifications;
   - Request Again → free text;
-  - a concept treated as a chosen or approved product.
+  - a concept treated as a chosen or approved product;
+  - a single-listing line losing its catalog product (B1 correction);
+  - vendor flexibility offered or kept for an unlinked organization product (B2 correction).
 - `supabase/tests/phase7f2_release_check.sh`: the SQL Editor flow on a seeded copy.
 - `supabase/tests/phase7f2_benchmark.sh <henry-schein-v28-dir>`: see below.
 
