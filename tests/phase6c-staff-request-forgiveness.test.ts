@@ -175,11 +175,19 @@ test("edit mode preloads stored lines with their exact identities and quantities
       [storedLines[3].id, "custom", "Ankle brace", 3],
     ],
   );
+  // Phase 7F.2: stored lines without an intent resubmit with none (all four keys null), so
+  // the server keeps their pre-7F.2 behavior.
+  const noIntent = {
+    substitutionPolicy: null,
+    catalogProductId: null,
+    catalogConceptId: null,
+    requiredCertificationCodes: null,
+  };
   assert.deepEqual(cart.map(toSubmissionItem), [
-    { productId, inventoryItemId, vendorProductId, catalogVendorProductId, freeTextItem: null, quantity: 4 },
-    { productId, inventoryItemId: null, vendorProductId: null, catalogVendorProductId: null, freeTextItem: null, quantity: 2 },
-    { productId: null, inventoryItemId: null, vendorProductId: null, catalogVendorProductId, freeTextItem: null, quantity: 1 },
-    { productId: null, inventoryItemId: null, vendorProductId: null, catalogVendorProductId: null, freeTextItem: "Ankle brace", quantity: 3 },
+    { productId, inventoryItemId, vendorProductId, catalogVendorProductId, freeTextItem: null, quantity: 4, ...noIntent },
+    { productId, inventoryItemId: null, vendorProductId: null, catalogVendorProductId: null, freeTextItem: null, quantity: 2, ...noIntent },
+    { productId: null, inventoryItemId: null, vendorProductId: null, catalogVendorProductId, freeTextItem: null, quantity: 1, ...noIntent },
+    { productId: null, inventoryItemId: null, vendorProductId: null, catalogVendorProductId: null, freeTextItem: "Ankle brace", quantity: 3, ...noIntent },
   ]);
   const structured = cart[0];
   assert.equal(structured.kind, "structured");

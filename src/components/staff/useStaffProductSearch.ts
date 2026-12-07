@@ -3,9 +3,17 @@ import { useServerFn } from "@tanstack/react-start";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   getStaffProductDiscoveryFn,
+  listRequestableCertificationTypesFn,
+  listRequestableConceptProductsFn,
+  searchRequestableProductsFn,
   searchStaffProductsFn,
   setStaffProductSavedFn,
 } from "@/lib/product-discovery.functions";
+import type {
+  RequesterCertificationType,
+  RequesterConcept,
+  RequesterProduct,
+} from "@/supply-requests/requester-discovery";
 import { getStaffQuickPicksFn } from "@/lib/staff-workspace.functions";
 import {
   effectiveSaved,
@@ -33,7 +41,12 @@ export type StaffSearchState =
   | { status: "loading" }
   | { status: "error"; retry: () => void }
   | { status: "empty" }
-  | { status: "results"; results: StaffDiscoveryProduct[] };
+  | {
+      status: "results";
+      results: StaffDiscoveryProduct[];
+      // Phase 7F.2 requester search only: concepts that match the words, shown first.
+      concepts?: RequesterConcept[];
+    };
 
 // The canonical staff search path (Phase 5A.10: search_supply_request_products_with_signals,
 // the same ranking as search_supply_request_products plus Saved and organization history),
@@ -60,6 +73,87 @@ export function useStaffProductSearch(
   if (products.isError) return { status: "error", retry: () => void products.refetch() };
   if (!products.data || products.data.length === 0) return { status: "empty" };
   return { status: "results", results: products.data };
+}
+
+// Phase 7F.2 requester search (search_requestable_products): matching concepts, then one row
+// per exact product. Same debounce, minimum length and bound as the staff search. An
+// optional certification filter keeps only products holding every selected certification.
+export function useRequesterProductSearch(
+  organizationId: string | undefined,
+  query: string,
+  certificationCodes: string[] = [],
+): StaffSearchState {
+  const searchFn = useServerFn(searchRequestableProductsFn);
+  const normalizedQuery = query.trim();
+  const debouncedQuery = useDebouncedValue(normalizedQuery, 300);
+  const isDebouncedQueryReady = normalizedQuery.length >= 2 && normalizedQuery === debouncedQuery;
+  const filterKey = [...certificationCodes].sort();
+  const results = useQuery({
+    queryKey: ["requestable-products", organizationId, debouncedQuery, filterKey],
+    queryFn: () =>
+      searchFn({
+        data: {
+          organizationId: organizationId!,
+          q: debouncedQuery,
+          certificationCodes: filterKey,
+          limit: 20,
+        },
+      }),
+    enabled: !!organizationId && isDebouncedQueryReady,
+  });
+
+  if (!normalizedQuery) return { status: "idle" };
+  if (normalizedQuery.length < 2) return { status: "short" };
+  if (!isDebouncedQueryReady) return { status: "typing" };
+  if (results.isFetching) return { status: "loading" };
+  if (results.isError) return { status: "error", retry: () => void results.refetch() };
+  if (!results.data || (results.data.products.length === 0 && results.data.concepts.length === 0))
+    return { status: "empty" };
+  return { status: "results", results: results.data.products, concepts: results.data.concepts };
+}
+
+export type RequesterConceptProductsState =
+  | { status: "loading" }
+  | { status: "error"; retry: () => void }
+  | { status: "ready"; products: RequesterProduct[] };
+
+export function useRequesterConceptProducts(
+  organizationId: string | undefined,
+  conceptId: string | null,
+  certificationCodes: string[] = [],
+): RequesterConceptProductsState {
+  const listFn = useServerFn(listRequestableConceptProductsFn);
+  const filterKey = [...certificationCodes].sort();
+  const products = useQuery({
+    queryKey: ["requestable-concept-products", organizationId, conceptId, filterKey],
+    queryFn: () =>
+      listFn({
+        data: {
+          organizationId: organizationId!,
+          conceptId: conceptId!,
+          certificationCodes: filterKey,
+        },
+      }),
+    enabled: !!organizationId && !!conceptId,
+  });
+  if (products.isError) return { status: "error", retry: () => void products.refetch() };
+  if (!products.data) return { status: "loading" };
+  return { status: "ready", products: products.data };
+}
+
+// Certification types held by at least one product the organization can request. Empty
+// when the catalog has none, so the UI shows no certification controls at all.
+export function useRequestableCertificationTypes(
+  organizationId: string | undefined,
+): RequesterCertificationType[] {
+  const listFn = useServerFn(listRequestableCertificationTypesFn);
+  const types = useQuery({
+    queryKey: ["requestable-certification-types", organizationId],
+    queryFn: () => listFn({ data: { organizationId: organizationId! } }),
+    enabled: !!organizationId,
+    staleTime: 5 * 60_000,
+  });
+  return types.data ?? [];
 }
 
 export type StaffQuickPicksState =

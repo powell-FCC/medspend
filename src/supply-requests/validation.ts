@@ -2,6 +2,15 @@ import { z } from 'zod';
 
 export const supplyRequestTypeSchema = z.enum(['reorder', 'low_stock', 'out_of_stock', 'new_item']);
 
+// Phase 7F.2: lines may carry request intent. The database is the authority on every shape
+// (replace_supply_request_items); this schema only rejects malformed input early.
+export const substitutionPolicySchema = z.enum([
+  'exact',
+  'vendor_may_vary',
+  'approved_alternatives',
+  'concept_only',
+]);
+
 export const supplyRequestItemSchema = z.object({
   productId: z.string().uuid().optional().nullable(),
   inventoryItemId: z.string().uuid().optional().nullable(),
@@ -9,16 +18,37 @@ export const supplyRequestItemSchema = z.object({
   catalogVendorProductId: z.string().uuid().optional().nullable(),
   freeTextItem: z.string().trim().min(1).max(200).optional().nullable(),
   quantity: z.number().int().positive(),
+  substitutionPolicy: substitutionPolicySchema.optional().nullable(),
+  catalogProductId: z.string().uuid().optional().nullable(),
+  catalogConceptId: z.string().uuid().optional().nullable(),
+  requiredCertificationCodes: z.array(z.string().trim().min(1).max(100)).max(10).optional().nullable(),
 }).refine((item) => {
   const hasStructuredIdentity = Boolean(
     item.productId
       || item.inventoryItemId
       || item.vendorProductId
-      || item.catalogVendorProductId,
+      || item.catalogVendorProductId
+      || item.catalogProductId
+      || item.catalogConceptId,
   );
   return hasStructuredIdentity !== Boolean(item.freeTextItem);
 }, {
   message: 'Each item must contain one structured identity or one custom item',
+}).refine((item) => {
+  const policy = item.substitutionPolicy ?? null;
+  if (policy === null) {
+    return !item.catalogProductId && !item.catalogConceptId && !item.requiredCertificationCodes?.length;
+  }
+  if (policy === 'concept_only') {
+    return Boolean(item.catalogConceptId) && !item.productId && !item.inventoryItemId
+      && !item.vendorProductId && !item.catalogVendorProductId && !item.catalogProductId;
+  }
+  if (policy === 'approved_alternatives' && !item.catalogConceptId) return false;
+  if ((policy === 'exact' || policy === 'vendor_may_vary') && item.catalogConceptId) return false;
+  if (policy !== 'exact' && (item.vendorProductId || item.catalogVendorProductId)) return false;
+  return true;
+}, {
+  message: 'This item\'s flexibility does not match the product it names',
 });
 
 export const supplyRequestInputSchema = z.object({

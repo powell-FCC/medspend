@@ -21,6 +21,7 @@ import { RequestDetailTimeline } from "@/components/staff/RequestDetailTimeline"
 import { useStaffCart } from "@/components/staff/StaffCartProvider";
 import { StaffErrorState, StaffListSkeleton } from "@/components/staff/StaffStates";
 import { requestItemIsCustom } from "@/supply-requests/admin-request-inbox";
+import { RequestLineIntent } from "@/components/staff/RequestLineIntent";
 import { describeCartCount } from "@/supply-requests/staff-request-cart";
 
 export const Route = createFileRoute("/_authenticated/staff/requests/$id")({
@@ -95,11 +96,14 @@ function StaffRequestDetail() {
                     {requestItemIsCustom(item) ? (
                       <span className="block text-xs text-[#7b8693]">Custom item</span>
                     ) : (
-                      item.packageDisplay && (
-                        <span className="block text-xs text-[#697687] [overflow-wrap:anywhere]">
-                          {item.packageDisplay}
-                        </span>
-                      )
+                      <>
+                        {item.packageDisplay && (
+                          <span className="block text-xs text-[#697687] [overflow-wrap:anywhere]">
+                            {item.packageDisplay}
+                          </span>
+                        )}
+                        <RequestLineIntent item={item} />
+                      </>
                     )}
                   </span>
                   <span className="shrink-0 text-sm font-semibold tabular-nums text-[#344256]">

@@ -1,17 +1,30 @@
 import { Link } from "@tanstack/react-router";
 import { ArrowRight, ShoppingBasket } from "lucide-react";
-import { describeCartCount, type StaffRequestCartItem } from "@/supply-requests/staff-request-cart";
+import {
+  describeCartCount,
+  intentIdentityOf,
+  type StaffRequestCartItem,
+} from "@/supply-requests/staff-request-cart";
 import { ProductDetails } from "@/components/staff/StaffProductPicker";
+import { IntentSummary } from "@/components/staff/RequesterDiscovery";
+import { savedPolicyNotice, type CertificationNames } from "@/supply-requests/request-intent";
 import { QuantityStepper } from "@/components/staff/QuantityStepper";
+
+const NO_NAMES: CertificationNames = new Map();
 
 export function StaffCartList({
   items,
   onChangeQuantity,
   onRemove,
+  onEditIntent,
+  certificationNames = NO_NAMES,
 }: {
   items: StaffRequestCartItem[];
   onChangeQuantity: (key: string, delta: number) => void;
   onRemove: (key: string) => void;
+  // Phase 7F.2: change how flexible a line is (Request Supplies only).
+  onEditIntent?: (item: StaffRequestCartItem) => void;
+  certificationNames?: CertificationNames;
 }) {
   return (
     <ul
@@ -28,16 +41,48 @@ export function StaffCartList({
             {item.kind === "custom" && (
               <div className="mt-0.5 text-xs text-[#7b8693]">Custom item</div>
             )}
+            {item.kind === "concept" && (
+              <div className="mt-0.5 text-xs text-[#697687]">
+                Product group · the reviewer chooses an approved product
+              </div>
+            )}
+            {item.kind !== "custom" && (
+              <IntentSummary
+                policy={item.substitutionPolicy}
+                conceptName={item.kind === "structured" ? item.conceptName : null}
+                requiredCertificationCodes={item.requiredCertificationCodes}
+                names={certificationNames}
+              />
+            )}
+            {item.kind === "structured" &&
+              (() => {
+                const notice = savedPolicyNotice(intentIdentityOf(item), item.substitutionPolicy);
+                return notice ? (
+                  <p className="mt-1 text-xs leading-5 text-[#7a4b00]">{notice}</p>
+                ) : null;
+              })()}
           </div>
           <div className="mt-2.5 flex items-center justify-between gap-3">
-            <button
-              type="button"
-              onClick={() => onRemove(item.key)}
-              aria-label={`Remove ${item.name}`}
-              className="-ml-2 min-h-11 rounded-lg px-2 text-sm font-medium text-[#a83340] active:bg-[#fff0f1]"
-            >
-              Remove
-            </button>
+            <span className="-ml-2 flex items-center">
+              <button
+                type="button"
+                onClick={() => onRemove(item.key)}
+                aria-label={`Remove ${item.name}`}
+                className="min-h-11 rounded-lg px-2 text-sm font-medium text-[#a83340] active:bg-[#fff0f1]"
+              >
+                Remove
+              </button>
+              {onEditIntent && item.kind !== "custom" && (
+                <button
+                  type="button"
+                  onClick={() => onEditIntent(item)}
+                  aria-label={`Change options for ${item.name}`}
+                  className="min-h-11 rounded-lg px-2 text-sm font-medium text-[#34445a] active:bg-[#eef1f4]"
+                >
+                  Options
+                </button>
+              )}
+            </span>
             <QuantityStepper
               name={item.name}
               quantity={item.quantity}

@@ -24,12 +24,19 @@ import {
 import { getStaffRequestAgainFn } from "@/lib/staff-workspace.functions";
 import {
   STAFF_CART_MAX_LINES,
+  addConceptToCart,
   addCustomItemToCart,
   addProductToCart,
+  changeCartItemIntent,
+  findCartLineForSelection,
+  intentForNewSelection,
+  intentIdentityOf,
   cartItemFromRequestItem,
   changeCartItemQuantity,
   createCustomCartItem,
+  createConceptCartItem,
   createStructuredCartItem,
+  LEGACY_INTENT,
   describeCartCount,
   describeItemCount,
   EMPTY_EDIT_STATE,
@@ -43,6 +50,7 @@ import {
   toSubmissionItem,
   type StaffProductSelection,
   type StaffRequestCartItem,
+  type StaffRequestIntent,
 } from "@/supply-requests/staff-request-cart";
 import { CancelRequestAction } from "@/components/staff/CancelRequestAction";
 import { StaffCartList } from "@/components/staff/StaffCartList";
@@ -50,10 +58,27 @@ import { useStaffCart } from "@/components/staff/StaffCartProvider";
 import { StaffProductPicker } from "@/components/staff/StaffProductPicker";
 import { StaffErrorState, StaffListSkeleton } from "@/components/staff/StaffStates";
 import {
+  useRequestableCertificationTypes,
+  useRequesterConceptProducts,
+  useRequesterProductSearch,
   useStaffProductDiscovery,
-  useStaffProductSearch,
   useStaffSavedProducts,
 } from "@/components/staff/useStaffProductSearch";
+import {
+  AvailabilityBadge,
+  CertificationBadges,
+  CertificationFilter,
+  ConceptBrowser,
+  ConceptResults,
+  OptionsButton,
+  RequestIntentSheet,
+  type IntentSheetTarget,
+} from "@/components/staff/RequesterDiscovery";
+import { StaffDiscoveryRow } from "@/components/staff/StaffDiscoveryList";
+import type { StaffDiscoveryProduct } from "@/supply-requests/product-discovery";
+import type { RequesterConcept, RequesterProduct } from "@/supply-requests/requester-discovery";
+import { certificationNameMap } from "@/supply-requests/request-intent";
+import { UNAVAILABLE_REASON } from "@/supply-requests/staff-workspace";
 
 const search = z.object({
   type: z.enum(["reorder", "low_stock", "out_of_stock", "new_item"]).optional(),
@@ -107,7 +132,19 @@ function RequestPage() {
   const setItems = isEditMode ? setEditItems : cart.setItems;
   const notes = isEditMode ? editNotes : cart.notes;
   const setNotes = isEditMode ? setEditNotes : cart.setNotes;
-  const searchState = useStaffProductSearch(active?.organizationId, query);
+  // Phase 7F.2: requester search (concepts, then one row per exact product), an optional
+  // certification filter, a concept drill-in and the options sheet.
+  const [certificationFilter, setCertificationFilter] = useState<string[]>([]);
+  const [openConcept, setOpenConcept] = useState<RequesterConcept | null>(null);
+  const [sheetTarget, setSheetTarget] = useState<IntentSheetTarget | null>(null);
+  const searchState = useRequesterProductSearch(active?.organizationId, query, certificationFilter);
+  const conceptProducts = useRequesterConceptProducts(
+    active?.organizationId,
+    openConcept?.conceptId ?? null,
+    certificationFilter,
+  );
+  const certificationTypes = useRequestableCertificationTypes(active?.organizationId);
+  const certificationNames = certificationNameMap(certificationTypes);
   // Phase 5A.10: Saved items, Frequently requested and Purchased before open the composer.
   const discovery = useStaffProductDiscovery(active?.organizationId);
   const savedProducts = useStaffSavedProducts(active?.organizationId);
@@ -150,19 +187,45 @@ function RequestPage() {
   useEffect(() => {
     if (!again.data || again.data.requestId !== againRequestId) return;
     const copied = again.data.lines.flatMap((line): StaffRequestCartItem[] => {
+      if (line.concept)
+        return [
+          createConceptCartItem(
+            crypto.randomUUID(),
+            line.concept,
+            line.quantity,
+            line.intent?.requiredCertificationCodes ?? [],
+          ),
+        ];
       if (line.selection)
-        return [createStructuredCartItem(crypto.randomUUID(), line.selection, line.quantity)];
+        return [
+          createStructuredCartItem(
+            crypto.randomUUID(),
+            line.selection,
+            line.quantity,
+            line.intent ?? LEGACY_INTENT,
+          ),
+        ];
       if (line.freeTextItem)
         return [createCustomCartItem(crypto.randomUUID(), line.freeTextItem, line.quantity)];
       return [];
     });
-    replaceCart(copied, {
-      requestId: again.data.requestId,
-      submittedAt: again.data.submittedAt,
-      unavailable: again.data.lines
-        .filter((line) => line.availability.status === "unavailable")
-        .map((line) => ({ lineId: line.lineId, name: line.name, quantity: line.quantity })),
-    });
+    replaceCart(
+      copied,
+      {
+        requestId: again.data.requestId,
+        submittedAt: again.data.submittedAt,
+        unavailable: again.data.lines
+          .filter((line) => line.availability.status === "unavailable")
+          .map((line) => ({
+            lineId: line.lineId,
+            name: line.name,
+            quantity: line.quantity,
+            reason:
+              line.availability.status === "unavailable" ? line.availability.reason : undefined,
+          })),
+      },
+      again.data.notes,
+    );
     void navigate({ to: "/staff/request", search: {}, replace: true });
   }, [again.data, againRequestId, replaceCart, navigate]);
 
@@ -205,6 +268,143 @@ function RequestPage() {
   };
   const addCustom = (name: string) =>
     setItems((current) => addCustomItemToCart(current, crypto.randomUUID(), name));
+
+  function openProductOptions(product: StaffDiscoveryProduct | RequesterProduct) {
+    const line = findCartLineForSelection(items, product);
+    const requester = "groupKey" in product ? product : null;
+    setSheetTarget({
+      kind: "product",
+      product: {
+        ...product,
+        brandName: requester?.brandName ?? null,
+        attributes: requester?.attributes,
+        availability: requester?.availability,
+        purchaseRestriction: requester?.purchaseRestriction ?? null,
+      },
+      identity: {
+        productId: product.productId,
+        inventoryItemId: product.inventoryItemId,
+        vendorProductId: product.vendorProductId,
+        catalogVendorProductId: product.catalogVendorProductId,
+        catalogProductId: product.catalogProductId ?? null,
+        exactCatalogProductId: product.exactCatalogProductId ?? product.catalogProductId ?? null,
+        concepts: product.concepts ?? [],
+        certificationCodes: product.certificationCodes ?? [],
+      },
+      intent: line
+        ? {
+            substitutionPolicy: line.substitutionPolicy,
+            catalogConceptId: line.catalogConceptId,
+            conceptName: line.conceptName,
+            requiredCertificationCodes: line.requiredCertificationCodes,
+          }
+        : intentForNewSelection(product),
+      cartKey: line?.key ?? null,
+      selection: product,
+    });
+  }
+
+  function openConceptOptions(concept: { id: string; name: string }) {
+    const line = items.find(
+      (item): item is Extract<StaffRequestCartItem, { kind: "concept" }> =>
+        item.kind === "concept" && item.catalogConceptId === concept.id,
+    );
+    setSheetTarget({
+      kind: "concept",
+      concept,
+      requiredCertificationCodes: line?.requiredCertificationCodes ?? [],
+      cartKey: line?.key ?? null,
+    });
+  }
+
+  function requestAnyInConcept(concept: RequesterConcept) {
+    const ref = { id: concept.conceptId, name: concept.name };
+    // With certification data, ask first so a requirement can be added; otherwise one tap.
+    if (certificationTypes.length > 0) openConceptOptions(ref);
+    else setItems((current) => addConceptToCart(current, crypto.randomUUID(), ref));
+  }
+
+  function editLineOptions(item: StaffRequestCartItem) {
+    if (item.kind === "concept") {
+      openConceptOptions({ id: item.catalogConceptId, name: item.conceptName });
+      return;
+    }
+    if (item.kind !== "structured") return;
+    setSheetTarget({
+      kind: "product",
+      product: { ...item, variantDetail: null },
+      identity: intentIdentityOf(item),
+      intent: {
+        substitutionPolicy: item.substitutionPolicy,
+        catalogConceptId: item.catalogConceptId,
+        conceptName: item.conceptName,
+        requiredCertificationCodes: item.requiredCertificationCodes,
+      },
+      cartKey: item.key,
+      selection: null,
+    });
+  }
+
+  function saveOptions(target: IntentSheetTarget, intent: StaffRequestIntent) {
+    if (target.cartKey) {
+      const key = target.cartKey;
+      setItems((current) => changeCartItemIntent(current, key, intent));
+    } else if (target.kind === "product" && target.selection) {
+      const selection = target.selection;
+      setItems((current) =>
+        current.length >= STAFF_CART_MAX_LINES
+          ? current
+          : [
+              ...current,
+              createStructuredCartItem(crypto.randomUUID(), selection, 1, {
+                ...intent,
+              }),
+            ],
+      );
+    } else if (target.kind === "concept") {
+      setItems((current) =>
+        current.length >= STAFF_CART_MAX_LINES
+          ? current
+          : [
+              ...current,
+              createConceptCartItem(
+                crypto.randomUUID(),
+                target.concept,
+                1,
+                intent.requiredCertificationCodes,
+              ),
+            ],
+      );
+    }
+    setSheetTarget(null);
+  }
+
+  const renderRequesterRow = (
+    product: StaffDiscoveryProduct,
+    listed: ReadonlyArray<StaffDiscoveryProduct>,
+  ) => (
+    <StaffDiscoveryRow
+      key={product.resultId}
+      product={product}
+      listed={listed}
+      saved={savedProducts}
+      {...cartControls}
+      extraBadges={
+        "groupKey" in product ? (
+          <>
+            <CertificationBadges
+              codes={(product as RequesterProduct).certificationCodes ?? []}
+              names={certificationNames}
+            />
+            <AvailabilityBadge availability={(product as RequesterProduct).availability} />
+          </>
+        ) : undefined
+      }
+      options={
+        <OptionsButton name={product.productName} onClick={() => openProductOptions(product)} />
+      }
+    />
+  );
 
   // The form's submit (button or implicit Enter) never mutates directly. Create mode
   // asks for confirmation first; edit mode saves the existing request in place.
@@ -449,13 +649,16 @@ function RequestPage() {
                   <div role="alert" className="mt-2 text-[#8d2d39]">
                     <p className="font-semibold">
                       {againSource.unavailable.length === 1
-                        ? "1 item is no longer available and was not added:"
-                        : `${againSource.unavailable.length} items are no longer available and were not added:`}
+                        ? "1 item was not added:"
+                        : `${againSource.unavailable.length} items were not added:`}
                     </p>
                     <ul className="mt-1 list-disc pl-5">
                       {againSource.unavailable.map((line) => (
                         <li key={line.lineId} className="[overflow-wrap:anywhere]">
                           {line.name} × {line.quantity}
+                          <span className="block text-xs text-[#526174]">
+                            {line.reason ?? UNAVAILABLE_REASON}.
+                          </span>
                         </li>
                       ))}
                     </ul>
@@ -506,6 +709,8 @@ function RequestPage() {
               items={items}
               onChangeQuantity={cartControls.onChangeQuantity}
               onRemove={cartControls.onRemove}
+              onEditIntent={editLineOptions}
+              certificationNames={certificationNames}
             />
           </section>
         )}
@@ -521,12 +726,48 @@ function RequestPage() {
             inputId="supply-search"
             label="Search supplies"
             query={query}
-            onQueryChange={setQuery}
+            onQueryChange={(next) => {
+              setQuery(next);
+              setOpenConcept(null);
+            }}
             search={searchState}
             discovery={discovery}
             saved={savedProducts}
             onAddCustom={addCustom}
+            filter={
+              query.trim().length >= 2 || openConcept ? (
+                <CertificationFilter
+                  types={certificationTypes}
+                  selected={certificationFilter}
+                  onChange={setCertificationFilter}
+                />
+              ) : undefined
+            }
+            browse={
+              openConcept ? (
+                <ConceptBrowser
+                  concept={openConcept}
+                  state={conceptProducts}
+                  onBack={() => setOpenConcept(null)}
+                  onRequestAny={() => requestAnyInConcept(openConcept)}
+                  cartFull={cartControls.cartFull}
+                  renderProduct={renderRequesterRow}
+                />
+              ) : undefined
+            }
+            renderConcepts={(concepts) => (
+              <ConceptResults concepts={concepts} onOpen={setOpenConcept} />
+            )}
+            renderResult={renderRequesterRow}
             {...cartControls}
+          />
+          <RequestIntentSheet
+            target={sheetTarget}
+            certificationTypes={certificationTypes}
+            names={certificationNames}
+            cartFull={cartControls.cartFull}
+            onClose={() => setSheetTarget(null)}
+            onSave={saveOptions}
           />
         </section>
 

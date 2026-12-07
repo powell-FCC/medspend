@@ -17,6 +17,7 @@ import {
 } from "@/supply-requests/validation";
 import { adminRequestDecisionSchema, adminWorkflowActionSchema, trustedRequestPackage } from "@/supply-requests/admin-request-inbox";
 import { parseReceiptSummaries, parseReceivingDestinations, type ReceiptSummary } from "@/supply-requests/receiving";
+import { isSubstitutionPolicy, parseAvailability, requestLineFallbackName } from "@/supply-requests/request-intent";
 import {
   adminQueueCardAction,
   parseCompoundAction,
@@ -61,11 +62,30 @@ type RequestItemIdentityRow = {
   free_text_item: string | null;
   quantity: number;
   unit: string | null;
+  substitution_policy: string | null;
+  catalog_product_id: string | null;
+  catalog_concept_id: string | null;
+  required_certification_codes: string[] | null;
   products: unknown;
 };
 
+// Phase 7F.2: names, certifications and availability of the catalog products and concepts
+// that request lines point at (resolve_request_line_catalog_identities). Never prices.
+const requestLineCatalogIdentitySchema = z.object({
+  identity_type: z.enum(["catalog_product", "concept"]),
+  id: z.string().uuid(),
+  display_name: z.string(),
+  brand_name: z.string().nullable(),
+  manufacturer: z.string().nullable(),
+  certification_codes: z.array(z.string()).nullable(),
+  availability: z.string().nullable(),
+  concepts: z.array(z.object({ id: z.string().uuid(), name: z.string() })).nullable(),
+});
+type RequestLineCatalogIdentity = z.infer<typeof requestLineCatalogIdentitySchema>;
+
 type CatalogRequestIdentityRow = {
   id: string;
+  catalog_product_id: string | null;
   vendor_sku: string;
   package_status: string;
   package_quantity: number | null;
@@ -141,7 +161,7 @@ export async function loadRequestItems(
   const byRequest = new Map<string, SupplyRequestItemViewModel[]>();
   if (requestIds.length) {
     const { data, error } = await db.from("supply_request_items")
-      .select("id,supply_request_id,product_id,inventory_item_id,vendor_product_id,catalog_vendor_product_id,free_text_item,quantity,unit,products(name,unit_of_measure,manufacturer,pack_size)")
+      .select("id,supply_request_id,product_id,inventory_item_id,vendor_product_id,catalog_vendor_product_id,free_text_item,quantity,unit,substitution_policy,catalog_product_id,catalog_concept_id,required_certification_codes,products(name,unit_of_measure,manufacturer,pack_size,catalog_product_id)")
       .eq("organization_id", organizationId).in("supply_request_id", requestIds)
       .order("created_at", { ascending: true });
     if (error) throw new Error(error.message);
@@ -156,12 +176,57 @@ export async function loadRequestItems(
     const vendorProductIds = Array.from(new Set(
       requestItemRows.flatMap((row) => row.vendor_product_id ? [row.vendor_product_id] : []),
     ));
-    const [catalogResult, inventoryResult, vendorResult] = await Promise.all([
+    // One read of the selected listings; Promise.resolve makes the query run once even when
+    // it is awaited twice below.
+    const catalogPromise: Promise<{ data: unknown; error: { message: string } | null }> =
       catalogVendorProductIds.length
-        ? db.from("catalog_vendor_products")
-          .select("id,vendor_sku,package_status,package_quantity,package_unit,package_description,product:catalog_products!catalog_vendor_products_catalog_product_id_fkey(name,manufacturer),vendor:catalog_vendors!catalog_vendor_products_catalog_vendor_id_fkey(name)")
-          .in("id", catalogVendorProductIds)
-        : Promise.resolve({ data: [], error: null }),
+        ? Promise.resolve(db.from("catalog_vendor_products")
+          .select("id,catalog_product_id,vendor_sku,package_status,package_quantity,package_unit,package_description,product:catalog_products!catalog_vendor_products_catalog_product_id_fkey(name,manufacturer),vendor:catalog_vendors!catalog_vendor_products_catalog_vendor_id_fkey(name)")
+          .in("id", catalogVendorProductIds))
+        : Promise.resolve({ data: [], error: null });
+    // Only flexible lines (a stored policy) need catalog facts; legacy lines add no call.
+    const flexibleRows = requestItemRows.filter((row) => row.substitution_policy !== null);
+    const linkedCatalogProductId = (row: RequestItemIdentityRow) =>
+      (row.products as { catalog_product_id?: string | null } | null)?.catalog_product_id ?? null;
+    // A flexible line on one vendor's listing (an exact line with required certifications)
+    // stores only the listing; its catalog product is the listing's own catalog_product_id, as
+    // the 7F.1B writer resolves it. Never by name, and the listing itself is kept.
+    const listingCatalogProductById = new Map<string, string>();
+    if (
+      flexibleRows.some(
+        (row) =>
+          row.catalog_vendor_product_id && !row.catalog_product_id && !linkedCatalogProductId(row),
+      )
+    ) {
+      const listings = await catalogPromise;
+      if (listings.error) throw new Error(listings.error.message);
+      for (const listing of (listings.data ?? []) as CatalogRequestIdentityRow[]) {
+        if (listing.catalog_product_id)
+          listingCatalogProductById.set(listing.id, listing.catalog_product_id);
+      }
+    }
+    const lineExactCatalogProductId = (row: RequestItemIdentityRow): string | null =>
+      row.catalog_product_id ??
+      linkedCatalogProductId(row) ??
+      (row.substitution_policy !== null && row.catalog_vendor_product_id
+        ? (listingCatalogProductById.get(row.catalog_vendor_product_id) ?? null)
+        : null);
+    const lineCatalogProductIds = Array.from(
+      new Set(
+        flexibleRows.flatMap((row) => {
+          const id = lineExactCatalogProductId(row);
+          return id ? [id] : [];
+        }),
+      ),
+    );
+    const lineConceptIds = Array.from(new Set(
+      flexibleRows.flatMap((row) => row.catalog_concept_id ? [row.catalog_concept_id] : []),
+    ));
+    const requiredCodes = Array.from(new Set(
+      flexibleRows.flatMap((row) => row.required_certification_codes ?? []),
+    ));
+    const [catalogResult, inventoryResult, vendorResult, identityResult, certificationResult] = await Promise.all([
+      catalogPromise,
       // Staff cannot read inventory_items directly; this returns display fields only
       // (active items, plus archived ones for owners), as the table policies did before.
       inventoryItemIds.length
@@ -176,7 +241,29 @@ export async function loadRequestItems(
           .eq("organization_id", organizationId)
           .in("id", vendorProductIds)
         : Promise.resolve({ data: [], error: null }),
+      lineCatalogProductIds.length || lineConceptIds.length
+        ? db.rpc("resolve_request_line_catalog_identities", {
+            _organization_id: organizationId,
+            _catalog_product_ids: lineCatalogProductIds,
+            _concept_ids: lineConceptIds,
+          })
+        : Promise.resolve({ data: [], error: null }),
+      requiredCodes.length
+        ? db.from("catalog_certification_types").select("code,name").in("code", requiredCodes)
+        : Promise.resolve({ data: [], error: null }),
     ]);
+    if (certificationResult.error) throw new Error(certificationResult.error.message);
+    const certificationNameByCode = new Map<string, string>(
+      ((certificationResult.data ?? []) as Array<{ code: string; name: string }>).map((row) => [row.code, row.name]),
+    );
+    if (identityResult.error) throw new Error(identityResult.error.message);
+    const lineIdentities = requestLineCatalogIdentitySchema.array().parse(identityResult.data ?? []);
+    const catalogProductById = new Map<string, RequestLineCatalogIdentity>(
+      lineIdentities.filter((row) => row.identity_type === "catalog_product").map((row) => [row.id, row]),
+    );
+    const conceptById = new Map<string, RequestLineCatalogIdentity>(
+      lineIdentities.filter((row) => row.identity_type === "concept").map((row) => [row.id, row]),
+    );
     if (catalogResult.error) throw new Error(catalogResult.error.message);
     if (inventoryResult.error) throw new Error(inventoryResult.error.message);
     if (vendorResult.error) throw new Error(vendorResult.error.message);
@@ -191,7 +278,13 @@ export async function loadRequestItems(
     );
 
     for (const row of requestItemRows) {
-      const product = row.products as { name: string; unit_of_measure: string | null; manufacturer: string | null; pack_size: string | null } | null;
+      const product = row.products as { name: string; unit_of_measure: string | null; manufacturer: string | null; pack_size: string | null; catalog_product_id?: string | null } | null;
+      const policy = isSubstitutionPolicy(row.substitution_policy) ? row.substitution_policy : null;
+      const exactCatalogProductId = lineExactCatalogProductId(row);
+      const exactCatalogProduct = policy && exactCatalogProductId
+        ? catalogProductById.get(exactCatalogProductId)
+        : undefined;
+      const concept = row.catalog_concept_id ? conceptById.get(row.catalog_concept_id) : undefined;
       const catalogIdentity = row.catalog_vendor_product_id
         ? catalogById.get(row.catalog_vendor_product_id)
         : undefined;
@@ -211,11 +304,34 @@ export async function loadRequestItems(
         inventoryItemId: row.inventory_item_id,
         vendorProductId: row.vendor_product_id,
         catalogVendorProductId: row.catalog_vendor_product_id,
-        name: product?.name ?? catalogProduct?.name ?? inventory?.name ?? row.free_text_item ?? "Requested item",
+        name: product?.name
+          ?? (row.catalog_product_id ? exactCatalogProduct?.display_name : undefined)
+          ?? catalogProduct?.name
+          ?? inventory?.name
+          ?? row.free_text_item
+          ?? (concept ? concept.display_name : undefined)
+          ?? requestLineFallbackName(policy),
         quantity: row.quantity,
         unit: row.unit ?? product?.unit_of_measure ?? inventory?.unit ?? null,
         freeTextItem: row.free_text_item,
-        manufacturer: product?.manufacturer ?? catalogProduct?.manufacturer ?? inventory?.manufacturer ?? null,
+        substitutionPolicy: policy,
+        catalogProductId: row.catalog_product_id,
+        catalogConceptId: row.catalog_concept_id,
+        conceptName: concept?.display_name ?? null,
+        requiredCertificationCodes: row.required_certification_codes ?? [],
+        requiredCertifications: (row.required_certification_codes ?? []).map((code) => ({
+          code,
+          name: certificationNameByCode.get(code) ?? code,
+        })),
+        exactCatalogProductId: policy ? exactCatalogProductId : null,
+        concepts: exactCatalogProduct?.concepts ?? [],
+        certificationCodes: exactCatalogProduct?.certification_codes ?? [],
+        catalogAvailability: row.catalog_concept_id && policy === "concept_only"
+          ? (concept ? parseAvailability(concept.availability) : "unavailable")
+          : row.catalog_product_id
+            ? (exactCatalogProduct ? parseAvailability(exactCatalogProduct.availability) : "unavailable")
+            : null,
+        manufacturer: product?.manufacturer ?? exactCatalogProduct?.manufacturer ?? catalogProduct?.manufacturer ?? inventory?.manufacturer ?? null,
         vendorName: vendor?.name ?? catalogVendor?.name ?? inventory?.vendor_name ?? null,
         vendorSku: vendorProduct?.vendor_sku ?? catalogIdentity?.vendor_sku ?? inventory?.sku ?? null,
         packageDisplay: catalogIdentity
@@ -245,14 +361,21 @@ export async function loadRequestItems(
   return byRequest;
 }
 
-function toRequestLinePayload(items: z.infer<typeof multiItemSupplyRequestInputSchema>["items"]) {
+// Every line carries the substitutionPolicy key (null for legacy lines): the database refuses
+// an edit of a request with flexible lines from a client that omits it (Phase 7F.1B guard).
+export function toRequestLinePayload(items: z.infer<typeof multiItemSupplyRequestInputSchema>["items"]) {
   return items.map((item) => {
     const hasStructuredIdentity = Boolean(
       item.productId
         || item.inventoryItemId
         || item.vendorProductId
-        || item.catalogVendorProductId,
+        || item.catalogVendorProductId
+        || item.catalogProductId
+        || item.catalogConceptId,
     );
+    const certifications = item.requiredCertificationCodes?.length
+      ? [...new Set(item.requiredCertificationCodes)].sort()
+      : null;
     return {
       productId: item.productId ?? null,
       inventoryItemId: item.inventoryItemId ?? null,
@@ -260,6 +383,10 @@ function toRequestLinePayload(items: z.infer<typeof multiItemSupplyRequestInputS
       catalogVendorProductId: item.catalogVendorProductId ?? null,
       freeTextItem: hasStructuredIdentity ? null : item.freeTextItem?.trim(),
       quantity: item.quantity,
+      substitutionPolicy: item.substitutionPolicy ?? null,
+      catalogProductId: item.catalogProductId ?? null,
+      catalogConceptId: item.catalogConceptId ?? null,
+      requiredCertificationCodes: certifications,
     };
   });
 }

@@ -8,7 +8,8 @@
 // Organization vendor products are admin-only under RLS, so a vendor-product line is
 // offered on the strength of its product and checked for real at submission.
 import { trustedRequestPackage } from "./admin-request-inbox.ts";
-import type { StaffProductSelection } from "./staff-request-cart.ts";
+import type { StaffProductSelection, StaffRequestIntent } from "./staff-request-cart.ts";
+import { allowedPoliciesFor, normalizeCertificationCodes } from "./request-intent.ts";
 import type { SupplyRequestItemViewModel } from "./staff-dashboard.ts";
 import type { SupplyRequestStatus } from "./lifecycle.ts";
 
@@ -75,6 +76,12 @@ export type LineAvailability =
   | { status: "unavailable"; reason: string };
 
 export const UNAVAILABLE_REASON = "No longer available to request";
+export const CERTIFICATION_UNMET_REASON =
+  "No longer meets the required certification, so it was not copied";
+// A saved "vendor may vary" line on a product with no catalog link: the saved request keeps
+// it, but it is not carried into a new request (and never converted to another policy).
+export const VENDOR_FLEX_UNLINKED_REASON =
+  "Saved as “Same product, vendor may vary”, which needs a catalog-linked product, so it was not copied. Add it again to request this exact product";
 
 // Bounds: quick picks look at a requester's recent history only, never the whole
 // organization and never an unbounded history.
@@ -251,23 +258,128 @@ export type RequestAgainLine = {
   // as-is and re-validated by the canonical submission RPC.
   selection: (StaffProductSelection & { unit: string | null }) | null;
   freeTextItem: string | null;
+  // Phase 7F.2: the stored intent, copied unchanged with the line (never broadened, never
+  // dropped, never turned into free text). Null on legacy lines.
+  intent: StaffRequestIntent | null;
+  // Present only for an available concept-only line.
+  concept: { id: string; name: string } | null;
 };
+
+// A flexible line (stored policy) is judged on its catalog facts, read fresh from the
+// server: the exact catalog product or concept must still be requestable, and a product
+// that must hold certifications must still hold every one. Nothing is substituted.
+function classifyFlexibleLine(
+  item: SupplyRequestItemViewModel,
+  lookups: AvailabilityLookups,
+): LineAvailability {
+  const unavailable = { status: "unavailable", reason: UNAVAILABLE_REASON } as const;
+  const catalogOnly = Boolean(item.catalogProductId) && !item.productId;
+  if (
+    item.substitutionPolicy === "vendor_may_vary" &&
+    !allowedPoliciesFor({
+      productId: item.productId,
+      inventoryItemId: item.inventoryItemId,
+      vendorProductId: item.vendorProductId,
+      catalogVendorProductId: item.catalogVendorProductId,
+      catalogProductId: item.catalogProductId ?? null,
+      exactCatalogProductId: item.exactCatalogProductId ?? item.catalogProductId ?? null,
+      concepts: item.concepts ?? [],
+      certificationCodes: item.certificationCodes ?? [],
+    }).includes("vendor_may_vary")
+  ) {
+    return { status: "unavailable", reason: VENDOR_FLEX_UNLINKED_REASON };
+  }
+  if (item.substitutionPolicy === "concept_only" || catalogOnly) {
+    if (item.catalogAvailability !== "requestable" && item.catalogAvailability !== "limited") {
+      return unavailable;
+    }
+  } else {
+    const legacy = classifyLineAvailability(item, lookups);
+    if (legacy.status !== "available") return legacy;
+  }
+  const required = normalizeCertificationCodes(item.requiredCertificationCodes);
+  if (item.substitutionPolicy !== "concept_only" && required.length > 0) {
+    const held = item.certificationCodes ?? [];
+    if (!required.every((code) => held.includes(code))) {
+      return { status: "unavailable", reason: CERTIFICATION_UNMET_REASON };
+    }
+  }
+  if (
+    item.substitutionPolicy === "approved_alternatives" &&
+    !(item.concepts ?? []).some((concept) => concept.id === item.catalogConceptId)
+  ) {
+    return unavailable;
+  }
+  return { status: "available" };
+}
 
 export function buildRequestAgainLines(
   items: SupplyRequestItemViewModel[],
   lookups: AvailabilityLookups,
 ): RequestAgainLine[] {
   return items.map((item) => {
-    const availability = classifyLineAvailability(item, lookups);
+    const policy = item.substitutionPolicy ?? null;
+    if (policy === null) {
+      const availability = classifyLineAvailability(item, lookups);
+      return {
+        lineId: item.id,
+        name: item.name,
+        quantity: item.quantity,
+        availability,
+        selection:
+          availability.status === "available"
+            ? describeRequestLine(item, lookups, item.name)
+            : null,
+        freeTextItem:
+          availability.status === "custom" ? (item.freeTextItem ?? item.name).trim() : null,
+        intent: null,
+        concept: null,
+      };
+    }
+    const availability = classifyFlexibleLine(item, lookups);
+    const available = availability.status === "available";
+    const intent: StaffRequestIntent = {
+      substitutionPolicy: policy,
+      catalogConceptId: item.catalogConceptId ?? null,
+      conceptName: item.conceptName ?? null,
+      requiredCertificationCodes: normalizeCertificationCodes(item.requiredCertificationCodes),
+    };
+    const catalogOnly = Boolean(item.catalogProductId) && !item.productId;
     return {
       lineId: item.id,
       name: item.name,
       quantity: item.quantity,
       availability,
       selection:
-        availability.status === "available" ? describeRequestLine(item, lookups, item.name) : null,
-      freeTextItem:
-        availability.status === "custom" ? (item.freeTextItem ?? item.name).trim() : null,
+        available && policy !== "concept_only"
+          ? {
+              ...(catalogOnly
+                ? {
+                    productName: item.name,
+                    manufacturer: item.manufacturer ?? null,
+                    vendorName: null,
+                    vendorSku: null,
+                    packageDisplay: "",
+                    specification: null,
+                    unit: item.unit,
+                    productId: null,
+                    inventoryItemId: null,
+                    vendorProductId: null,
+                    catalogVendorProductId: null,
+                  }
+                : describeRequestLine(item, lookups, item.name)),
+              catalogProductId: item.catalogProductId ?? null,
+              exactCatalogProductId: item.exactCatalogProductId ?? item.catalogProductId ?? null,
+              concepts: item.concepts ?? [],
+              certificationCodes: item.certificationCodes ?? [],
+            }
+          : null,
+      freeTextItem: null,
+      intent,
+      concept:
+        available && policy === "concept_only" && item.catalogConceptId
+          ? { id: item.catalogConceptId, name: item.conceptName ?? item.name }
+          : null,
     };
   });
 }

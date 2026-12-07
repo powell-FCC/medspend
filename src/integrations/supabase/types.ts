@@ -2105,6 +2105,8 @@ export type Database = {
       }
       supply_request_items: {
         Row: {
+          catalog_concept_id: string | null
+          catalog_product_id: string | null
           catalog_vendor_product_id: string | null
           created_at: string
           free_text_item: string | null
@@ -2113,12 +2115,16 @@ export type Database = {
           organization_id: string
           product_id: string | null
           quantity: number
+          required_certification_codes: string[] | null
+          substitution_policy: string | null
           supply_request_id: string
           unit: string | null
           updated_at: string
           vendor_product_id: string | null
         }
         Insert: {
+          catalog_concept_id?: string | null
+          catalog_product_id?: string | null
           catalog_vendor_product_id?: string | null
           created_at?: string
           free_text_item?: string | null
@@ -2127,12 +2133,16 @@ export type Database = {
           organization_id: string
           product_id?: string | null
           quantity: number
+          required_certification_codes?: string[] | null
+          substitution_policy?: string | null
           supply_request_id: string
           unit?: string | null
           updated_at?: string
           vendor_product_id?: string | null
         }
         Update: {
+          catalog_concept_id?: string | null
+          catalog_product_id?: string | null
           catalog_vendor_product_id?: string | null
           created_at?: string
           free_text_item?: string | null
@@ -2141,6 +2151,8 @@ export type Database = {
           organization_id?: string
           product_id?: string | null
           quantity?: number
+          required_certification_codes?: string[] | null
+          substitution_policy?: string | null
           supply_request_id?: string
           unit?: string | null
           updated_at?: string
@@ -3597,6 +3609,122 @@ export type Database = {
           purchase_count: number
           last_purchased_at: string
           match_tier: number
+        }[]
+      }
+      list_requestable_certification_types: {
+        Args: { _organization_id: string }
+        Returns: {
+          code: string
+          description: string
+          issuing_body: string
+          name: string
+        }[]
+      }
+      list_requestable_concept_products: {
+        Args: {
+          _certification_codes?: string[]
+          _concept_id: string
+          _limit?: number
+          _organization_id: string
+        }
+        Returns: {
+          approved_request_count: number
+          attributes: Json
+          availability: string
+          brand_name: string
+          catalog_concept_id: string
+          catalog_product_id: string
+          catalog_vendor_product_id: string
+          certification_codes: string[]
+          concepts: Json
+          display_name: string
+          eligible_listing_count: number
+          group_key: string
+          identity_source: string
+          inventory_item_id: string
+          is_saved: boolean
+          last_approved_at: string
+          last_purchased_at: string
+          manufacturer: string
+          match_tier: number
+          member_product_count: number
+          pack_size: string
+          package_display: string
+          package_status: string
+          product_id: string
+          purchase_count: number
+          purchase_restriction: string
+          rank: number
+          reference_code: string
+          result_key: string
+          result_type: string
+          unit: string
+          variant_detail: string
+          vendor_name: string
+          vendor_product_id: string
+        }[]
+      }
+      resolve_request_line_catalog_identities: {
+        Args: {
+          _catalog_product_ids?: string[]
+          _concept_ids?: string[]
+          _organization_id: string
+        }
+        Returns: {
+          attributes: Json
+          availability: string
+          brand_name: string
+          certification_codes: string[]
+          concepts: Json
+          display_name: string
+          id: string
+          identity_type: string
+          manufacturer: string
+          member_product_count: number
+        }[]
+      }
+      search_requestable_products: {
+        Args: {
+          _certification_codes?: string[]
+          _limit?: number
+          _organization_id: string
+          _query: string
+        }
+        Returns: {
+          approved_request_count: number
+          attributes: Json
+          availability: string
+          brand_name: string
+          catalog_concept_id: string
+          catalog_product_id: string
+          catalog_vendor_product_id: string
+          certification_codes: string[]
+          concepts: Json
+          display_name: string
+          eligible_listing_count: number
+          group_key: string
+          identity_source: string
+          inventory_item_id: string
+          is_saved: boolean
+          last_approved_at: string
+          last_purchased_at: string
+          manufacturer: string
+          match_tier: number
+          member_product_count: number
+          pack_size: string
+          package_display: string
+          package_status: string
+          product_id: string
+          purchase_count: number
+          purchase_restriction: string
+          rank: number
+          reference_code: string
+          result_key: string
+          result_type: string
+          unit: string
+          variant_detail: string
+          vendor_name: string
+          vendor_product_id: string
         }[]
       }
       seed_product_categories: {
