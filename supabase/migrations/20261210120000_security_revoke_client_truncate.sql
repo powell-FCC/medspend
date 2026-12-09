@@ -15,8 +15,10 @@
 --   2. TRUNCATE in the default privileges `postgres` gives `anon` and `authenticated` for tables
 --      it creates in `public` from now on.
 -- Every other table privilege (SELECT, INSERT, UPDATE, DELETE, REFERENCES, TRIGGER, MAINTAIN),
--- every policy and RLS flag, `service_role`, `postgres` and every other default privilege are
--- unchanged, and the transaction proves it before it commits. Writes no row. Safe to run again.
+-- every column and function privilege in `public`, the schema privileges, every policy and RLS
+-- flag, `service_role`, `postgres` and every other default privilege are unchanged, and the
+-- transaction proves it before it commits (a hash taken before and after). Writes no row.
+-- Safe to run again.
 --
 -- Scope: the default-privilege change covers tables `postgres` creates. Tables created in
 -- `public` by `supabase_admin` (platform tooling, never this project's migrations) still get
@@ -37,8 +39,9 @@ BEGIN
 END
 $preflight$;
 
--- Everything this migration must not change: every public table privilege except client
--- TRUNCATE, every policy, every RLS flag, every default privilege except client TRUNCATE.
+-- Everything this migration must not change: every table, column and function privilege in
+-- public except client TRUNCATE, the schema privileges, every policy, every RLS flag, every
+-- default privilege except client TRUNCATE.
 -- Kept for the transaction in a transaction-local setting (no temporary table).
 DO $capture$
 BEGIN
@@ -51,6 +54,22 @@ BEGIN
     CROSS JOIN LATERAL aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
     WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
       AND NOT (a.privilege_type = 'TRUNCATE' AND a.grantee IN ('anon'::regrole, 'authenticated'::regrole))
+    UNION ALL
+    SELECT 'column ' || c.relname || '.' || att.attname || ' ' || a.grantee::regrole::text || ' ' || a.privilege_type
+             || ' ' || a.grantor::regrole::text || ' ' || a.is_grantable
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_attribute att ON att.attrelid = c.oid AND att.attacl IS NOT NULL
+    CROSS JOIN LATERAL aclexplode(att.attacl) a
+    WHERE n.nspname = 'public'
+    UNION ALL
+    SELECT 'function ' || p.oid::regprocedure::text || ' ' || a.grantee::regrole::text || ' ' || a.privilege_type
+             || ' ' || a.grantor::regrole::text || ' ' || a.is_grantable
+    FROM pg_proc p CROSS JOIN LATERAL aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+    WHERE p.pronamespace = 'public'::regnamespace
+    UNION ALL
+    SELECT 'schema ' || a.grantee::regrole::text || ' ' || a.privilege_type || ' ' || a.is_grantable
+    FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a WHERE n.nspname = 'public'
     UNION ALL
     SELECT 'rls ' || c.relname || ' ' || c.relrowsecurity || ' ' || c.relforcerowsecurity
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -132,6 +151,22 @@ BEGIN
     CROSS JOIN LATERAL aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a
     WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
       AND NOT (a.privilege_type = 'TRUNCATE' AND a.grantee IN ('anon'::regrole, 'authenticated'::regrole))
+    UNION ALL
+    SELECT 'column ' || c.relname || '.' || att.attname || ' ' || a.grantee::regrole::text || ' ' || a.privilege_type
+             || ' ' || a.grantor::regrole::text || ' ' || a.is_grantable
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_attribute att ON att.attrelid = c.oid AND att.attacl IS NOT NULL
+    CROSS JOIN LATERAL aclexplode(att.attacl) a
+    WHERE n.nspname = 'public'
+    UNION ALL
+    SELECT 'function ' || p.oid::regprocedure::text || ' ' || a.grantee::regrole::text || ' ' || a.privilege_type
+             || ' ' || a.grantor::regrole::text || ' ' || a.is_grantable
+    FROM pg_proc p CROSS JOIN LATERAL aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+    WHERE p.pronamespace = 'public'::regnamespace
+    UNION ALL
+    SELECT 'schema ' || a.grantee::regrole::text || ' ' || a.privilege_type || ' ' || a.is_grantable
+    FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a WHERE n.nspname = 'public'
     UNION ALL
     SELECT 'rls ' || c.relname || ' ' || c.relrowsecurity || ' ' || c.relforcerowsecurity
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace

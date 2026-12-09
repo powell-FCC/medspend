@@ -141,7 +141,9 @@ fingerprint | cmp -s - "$work/pre.txt" || fail "the failed migration left a chan
 echo "ok - the failed migration rolled back completely"
 
 [ -z "$(editor "supabase/migrations/$migration")" ] || fail "the migration returned rows"
+fingerprint > "$work/after_first.txt"
 [ -z "$(editor "supabase/migrations/$migration")" ] || fail "the second run returned rows"
+fingerprint | cmp -s - "$work/after_first.txt" || fail "the second run changed something"
 echo "ok - migration applied; a second run succeeds and changes nothing more"
 readonly_editor "$release/postcheck.sql" > "$work/post.txt"
 cmp -s "$work/post.txt" <(fingerprint) || fail "postcheck output is not exactly the fingerprint"
@@ -183,10 +185,10 @@ for table in $TABLES; do
 done
 echo "ok - anon and authenticated refused TRUNCATE on all 29 tables (116 attempts, with and without CASCADE)"
 [ "$(try_truncate service_role inventory_price_history)" = ok ] || fail "service_role lost TRUNCATE"
-[ "$(psql -X -U postgres -d postgres -Atc "SELECT has_table_privilege('service_role', 'public.vendors', 'TRUNCATE') AND has_table_privilege('authenticated', 'public.vendors', 'SELECT,INSERT,UPDATE,DELETE') AND has_table_privilege('anon', 'public.vendors', 'SELECT')")" = t ] \
+[ "$(psql -X -U postgres -d postgres -Atc "SELECT has_table_privilege('service_role', 'public.vendors', 'TRUNCATE') AND has_table_privilege('authenticated', 'public.vendors', 'SELECT') AND has_table_privilege('authenticated', 'public.vendors', 'INSERT') AND has_table_privilege('authenticated', 'public.vendors', 'UPDATE') AND has_table_privilege('authenticated', 'public.vendors', 'DELETE') AND has_table_privilege('anon', 'public.vendors', 'SELECT')")" = t ] \
   || fail "service_role or a client SELECT/INSERT/UPDATE/DELETE grant changed"
 new="$(psql -X -U postgres -d postgres -At -c "BEGIN" -c "CREATE TABLE public.zz_new_table_probe (id int)" \
-  -c "SELECT has_table_privilege('anon', 'public.zz_new_table_probe', 'TRUNCATE') || ',' || has_table_privilege('authenticated', 'public.zz_new_table_probe', 'TRUNCATE') || ',' || has_table_privilege('authenticated', 'public.zz_new_table_probe', 'SELECT,INSERT,UPDATE,DELETE') || ',' || has_table_privilege('service_role', 'public.zz_new_table_probe', 'TRUNCATE')" -c "ROLLBACK" | grep ',')"
+  -c "SELECT has_table_privilege('anon', 'public.zz_new_table_probe', 'TRUNCATE') || ',' || has_table_privilege('authenticated', 'public.zz_new_table_probe', 'TRUNCATE') || ',' || (has_table_privilege('authenticated', 'public.zz_new_table_probe', 'SELECT') AND has_table_privilege('authenticated', 'public.zz_new_table_probe', 'INSERT') AND has_table_privilege('authenticated', 'public.zz_new_table_probe', 'UPDATE') AND has_table_privilege('authenticated', 'public.zz_new_table_probe', 'DELETE')) || ',' || has_table_privilege('service_role', 'public.zz_new_table_probe', 'TRUNCATE')" -c "ROLLBACK" | grep ',')"
 [ "$new" = "false,false,true,true" ] || fail "default privileges for a new postgres table: $new"
 echo "ok - service_role still truncates; a new postgres table gives clients every privilege but TRUNCATE"
 expect_failure "Phase 7G.4 postcheck after the security release (documented)" "differs from the reviewed state" readonly_editor "$g4_release/postcheck.sql"

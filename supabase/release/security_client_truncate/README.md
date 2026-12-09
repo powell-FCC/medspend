@@ -25,9 +25,12 @@ Exactly two things, both for `anon` and `authenticated` only:
 
 Unchanged, and proven by the migration before it commits (a hash of everything except client TRUNCATE, taken before and after):
 
-- every other privilege (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `REFERENCES`, `TRIGGER`, `MAINTAIN`);
+- every other table privilege (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `REFERENCES`, `TRIGGER`, `MAINTAIN`) on every public table;
+- every column privilege and every function privilege in `public`, and the schema's own privileges;
 - every RLS flag and policy;
 - `service_role`, `postgres` and every other default privilege.
+
+Sequence and view privileges are not hashed: `public` has no sequences or views, and the migration's statements cannot reach them.
 
 It writes no row. It is one transaction: any error rolls it back whole. A second run succeeds and changes nothing. It refuses to run unless Phase 7G.4 is applied (`Phase 7G.4 is not applied; release Phase 7G.4 first`).
 
@@ -39,6 +42,8 @@ It writes no row. It is one transaction: any error rolls it back whole. A second
 | `postgres` default ACL in `public` grants client `TRUNCATE` | Changed by this migration |
 | `supabase_admin` default ACL in `public` also grants client `TRUNCATE` | **Not changed.** `postgres` cannot alter it (`permission denied to change default privileges`). It applies only to tables `supabase_admin` creates in `public`; no migration of this project does |
 | `postgres` default ACLs in `storage`, `supabase_admin` in `graphql`/`graphql_public` | Out of scope; no client-TRUNCATE table exists outside `public` (fingerprint row `client truncate tables outside public`) |
+| Database-wide (all-schema) default ACL of `postgres` | None exists; the precheck, postcheck and rollback refuse if one gives a client role `TRUNCATE` |
+| Who can create tables in `public` | Only the database owner (`postgres`) and superusers such as `supabase_admin`. So the one default-privilege change covers every non-superuser creator |
 
 `supabase/tests/security_client_truncate_behavior.sql` (SQL suite) fails if any public table lets a client role truncate, whoever owns it. Every future migration that creates a table must keep revoking client grants, as the existing ones do.
 
@@ -53,8 +58,8 @@ It writes no row. It is one transaction: any error rolls it back whole. A second
 
 | File | Purpose |
 |---|---|
-| `precheck.sql` | Read-only. Requires Phase 7G.4; 67 public tables, all owned by `postgres`; exactly the 29 tables truncatable by a client role; the API roles' exact privileges on each (order-independent); the `postgres` default ACL. Then the fingerprint. Refuses with `already applied` after the migration |
-| `postcheck.sql` | Read-only. No public table truncatable by a client role; the 29 tables with exactly their previous privileges minus `TRUNCATE`; the new default ACL. Then the fingerprint. Can be run again at any time |
+| `precheck.sql` | Read-only, valid only until the next schema migration. Requires Phase 7G.4; 67 public tables, all owned by `postgres`; exactly the 29 tables truncatable by a client role; the API roles' exact privileges on each (order-independent); the `postgres` default ACL. Then the fingerprint. Refuses with `already applied` after the migration |
+| `postcheck.sql` | Read-only. No public table truncatable by a client role; the 29 tables with exactly their previous privileges minus `TRUNCATE`; the new default ACL. Then the fingerprint. Can be run again later, including after migrations that add tables. It stops if one of those tables gives clients `TRUNCATE`, or if a later migration changes the API roles' privileges on the 29 tables |
 | `fingerprint.sql` | Read-only SELECT. Every public table's owner, RLS and full ACL; every default ACL; the schema ACL; policies per table; row count and hash of every public table; summary counts |
 | `rollback.sql` | Re-grants client `TRUNCATE` exactly as before (re-opens the exposure). Checks the restored state before it commits |
 | `audit/` | The 2026-12-09 read-only production audit queries and record |
@@ -77,10 +82,10 @@ The Phase 7G.4 precheck and postcheck pin the table grants, `TRUNCATE` included.
 
 ## Rollback
 
-Privileges only, so always possible and data-neutral, but it **re-opens the exposure**. Use it only if the revoke itself breaks something.
+Privileges only and data-neutral, but it **re-opens the exposure**. Use it only if the revoke itself breaks something. It stays possible as long as the 29 tables exist with the API-role privileges the postcheck pins. If a later migration changes those privileges, its check stops and it rolls back: regenerate it then.
 
 1. Run `rollback.sql`. One transaction; it checks that the 29 tables and the default ACL are exactly as in the precheck before it commits. It is idempotent.
-2. Run `precheck.sql`. It must pass, and its rows must equal `security_truncate_pre.csv` (`rows` lines may differ by real use).
+2. Run `precheck.sql`. It must pass, and its rows must equal `security_truncate_pre.csv` (`rows` lines may differ by real use). This applies only before any later schema migration: the precheck pins 67 tables.
 
 `rollback.sql` refuses if Phase 7G.4 is not applied. If Phase 7G.4's own database rollback is ever needed (possible only while its `review | evaluations` row is 0), run this `rollback.sql` **first**. The 7G.4 rollback is verified by the 7G.4 precheck, which expects client `TRUNCATE`.
 
@@ -109,3 +114,8 @@ If an operator ever runs `supabase db push`, this migration is safe to apply aga
 - **`supabase/tests/security_client_truncate_behavior.sql`**: the SQL-suite regression.
 - **`tests/security-client-truncate-release-files.test.ts`**: static checks.
 - The full SQL suite, the PostgREST integration runners and `npm test` ran with the revoke applied. Results are in the pull request.
+
+## Follow-ups (not in this release)
+
+- `anon` and `authenticated` keep `MAINTAIN`, `TRIGGER` and `REFERENCES` on the same 29 tables, also from the default privileges. `MAINTAIN` allows `LOCK TABLE … ACCESS EXCLUSIVE`, `VACUUM FULL`, `CLUSTER` and `REINDEX`. Like `TRUNCATE`, no API path reaches them. Revoke them in a later release of the same shape.
+- `postgres`'s default privileges in `storage` still give clients `TRUNCATE` on tables `postgres` would create there. None exists.

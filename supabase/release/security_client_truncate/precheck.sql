@@ -77,6 +77,12 @@ BEGIN
     RAISE EXCEPTION 'precheck: client TRUNCATE differs from the reviewed state: %', coalesce(_truncate, 'none');
   END IF;
 
+  IF EXISTS (SELECT 1 FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a
+             WHERE d.defaclrole = 'postgres'::regrole AND d.defaclnamespace = 0 AND d.defaclobjtype = 'r'
+               AND a.privilege_type = 'TRUNCATE' AND a.grantee IN ('anon'::regrole, 'authenticated'::regrole)) THEN
+    RAISE EXCEPTION 'precheck: a database-wide default privilege of postgres gives a client role TRUNCATE';
+  END IF;
+
   IF (SELECT coalesce(string_agg(g, ';' ORDER BY g), '') FROM (SELECT r.rolname || '=' || string_agg(a.privilege_type, ',' ORDER BY a.privilege_type) AS g FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a JOIN pg_roles r ON r.oid = a.grantee WHERE d.defaclrole = 'postgres'::regrole AND d.defaclnamespace = 'public'::regnamespace AND d.defaclobjtype = 'r' AND r.rolname IN ('anon', 'authenticated', 'service_role') GROUP BY r.rolname) s) IS DISTINCT FROM 'anon=DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE;authenticated=DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE;service_role=DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE' THEN
     RAISE EXCEPTION 'precheck: default privileges of postgres in public differ from the reviewed state: %', (SELECT coalesce(string_agg(g, ';' ORDER BY g), '') FROM (SELECT r.rolname || '=' || string_agg(a.privilege_type, ',' ORDER BY a.privilege_type) AS g FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a JOIN pg_roles r ON r.oid = a.grantee WHERE d.defaclrole = 'postgres'::regrole AND d.defaclnamespace = 'public'::regnamespace AND d.defaclobjtype = 'r' AND r.rolname IN ('anon', 'authenticated', 'service_role') GROUP BY r.rolname) s);
   END IF;

@@ -27,7 +27,10 @@ BEGIN
 
   -- The service role and the table owner keep TRUNCATE; clients keep their row privileges.
   IF NOT has_table_privilege('service_role', 'public.inventory_items', 'TRUNCATE')
-     OR NOT has_table_privilege('authenticated', 'public.inventory_items', 'SELECT,INSERT,UPDATE,DELETE') THEN
+     OR NOT (has_table_privilege('authenticated', 'public.inventory_items', 'SELECT')
+             AND has_table_privilege('authenticated', 'public.inventory_items', 'INSERT')
+             AND has_table_privilege('authenticated', 'public.inventory_items', 'UPDATE')
+             AND has_table_privilege('authenticated', 'public.inventory_items', 'DELETE')) THEN
     RAISE EXCEPTION 'The client-TRUNCATE revoke removed more than TRUNCATE';
   END IF;
 END

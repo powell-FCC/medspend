@@ -37,6 +37,22 @@ fingerprint="$(sed -n '/^SELECT section, key, value FROM (/,$p' "$release/finger
 revoke_list="$(echo "$tables" | sed 's/.*/  public.&/' | sed '$!s/$/,/')"
 
 # check <label> <rows> <default> <expected client-truncate count>: the read-only DO block body.
+# The schema shape the grants were reviewed on: the precheck only, so the postcheck and
+# rollback stay valid after later migrations add public tables.
+scope_checks() {
+  [ "$1" = precheck ] || return 0
+  cat <<SQL
+  IF (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')) <> $public_tables THEN
+    RAISE EXCEPTION '$1: expected $public_tables public tables; differs from the reviewed state';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND c.relowner <> 'postgres'::regrole) THEN
+    RAISE EXCEPTION '$1: a public table is not owned by postgres; differs from the reviewed state';
+  END IF;
+SQL
+}
+
 check() {
   cat <<SQL
 DO \$$1\$
@@ -48,14 +64,7 @@ BEGIN
      OR to_regclass('public.inventory_count_line_decisions') IS NULL THEN
     RAISE EXCEPTION '$1: Phase 7G.4 is not applied; release Phase 7G.4 first';
   END IF;
-  IF (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-      WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')) <> $public_tables THEN
-    RAISE EXCEPTION '$1: expected $public_tables public tables; differs from the reviewed state';
-  END IF;
-  IF EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND c.relowner <> 'postgres'::regrole) THEN
-    RAISE EXCEPTION '$1: a public table is not owned by postgres; differs from the reviewed state';
-  END IF;
+$(scope_checks "$1")
   SELECT string_agg(relname, ', ' ORDER BY relname) INTO _truncate FROM ($AFFECTED) t;
 $5
   -- The API roles' privileges on the 29 tables (grantee=privileges, order-independent).
@@ -75,6 +84,12 @@ $2
 
   IF $4 THEN
     RAISE EXCEPTION '$1: client TRUNCATE differs from the reviewed state: %', coalesce(_truncate, 'none');
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a
+             WHERE d.defaclrole = 'postgres'::regrole AND d.defaclnamespace = 0 AND d.defaclobjtype = 'r'
+               AND a.privilege_type = 'TRUNCATE' AND a.grantee IN ('anon'::regrole, 'authenticated'::regrole)) THEN
+    RAISE EXCEPTION '$1: a database-wide default privilege of postgres gives a client role TRUNCATE';
   END IF;
 
   IF $DEFAULT_GRANTS IS DISTINCT FROM '$3' THEN

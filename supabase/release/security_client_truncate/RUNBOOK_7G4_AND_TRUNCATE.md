@@ -20,11 +20,11 @@ Base: `main` at `1e3c59f` (Phase 7F.2), the state production matches.
 | `supabase/release/phase7g4/postcheck.sql` | `dd1df8d6deacc719fa4851210a9ebc326682a6fc0fd28f92e3e78b14677675f3` |
 | `supabase/release/phase7g4/fingerprint.sql` | `93e9409cca56e92876262e9fb4ff7973f097f2cfcd4ac8890c5eef80fe2e1788` |
 | `supabase/release/phase7g4/rollback.sql` | `998ad184a5a7045ed3ee9fb502a89f997ad9deab4634b2ae8b16be2026f27254` |
-| `supabase/migrations/20261210120000_security_revoke_client_truncate.sql` | `866cbdd8c0af1e61a50e1d1cf6bccc197ca826681445dc649d5bfe02cad41cec` |
-| `supabase/release/security_client_truncate/precheck.sql` | `ec54a14680b40b52b77e34a875d386ff332bdec05fabb712e4ada603a1bde095` |
-| `supabase/release/security_client_truncate/postcheck.sql` | `2e83c9e2a01d0220500d5471e6de8b8f61162246dd2dd19796df7826a74c912c` |
-| `supabase/release/security_client_truncate/fingerprint.sql` | `8204031052ae793c4aa906b745692ba349ba2c0aae24859b18952c2ed6af339c` |
-| `supabase/release/security_client_truncate/rollback.sql` | `dd477ace24bc7ac42bffb767dcf511d4cf723b4d5f51d80d97c5e502add3bef8` |
+| `supabase/migrations/20261210120000_security_revoke_client_truncate.sql` | `a702f9f931ead4bec8301381e1df8c9bb85abcf172aa04887c32e87861533e78` |
+| `supabase/release/security_client_truncate/precheck.sql` | `d5b98a0da8f9a7d3bb26acc88b6c401f54a80a4976c6f190a0ede7bb860949ce` |
+| `supabase/release/security_client_truncate/postcheck.sql` | `bdf666ff55ccf5934defaba8b8c6d47a09f93cdef97b6d1ea65dd0c45a1d926f` |
+| `supabase/release/security_client_truncate/fingerprint.sql` | `3b511a7438a85ea439e697c5bde6a86b7acee8e6e69f9c0fae23d80d91f46240` |
+| `supabase/release/security_client_truncate/rollback.sql` | `1dde1f9f1f3bdd086851731d413bfcc3b4539120854e1d496936da5005b4ee76` |
 
 Before pasting a file, check its checksum (`shasum -a 256 <file>`) at the reviewed commit. Paste the **whole** file into a new SQL Editor query and run it **once**.
 
@@ -49,6 +49,12 @@ Do **not** run `supabase db push` or apply either migration from Lovable.
 - **Supabase:** signed in as the project owner, project `spbtykgpjjfjpmnedzjd`, SQL Editor. Each file is its own new query.
 - **Cloudflare:** dashboard open on Workers → `medspend` → Deployments; note the current Worker version (the rollback target).
 - **GitHub:** both PRs approved, neither merged; #32 Workers Build check green.
+- **Production grants, before the window:** run `security_client_truncate/audit/truncate_audit.sql` (read-only). Its `table` rows show, for `anon` and `authenticated`, which of SELECT, INSERT, UPDATE, DELETE and TRUNCATE each table grants. They must match the values pinned in `security_client_truncate/precheck.sql`. In particular:
+  - `inventory_adjustments`: no INSERT for either role;
+  - `locations` and `teams`: `authenticated` has no UPDATE or DELETE;
+  - `organization_memberships`: `authenticated` has no DELETE.
+
+  A mismatch makes step 4 stop. Regenerate and review the security files before the window instead.
 - **Evidence folder:** for the CSVs and notes listed at the end.
 
 ## Steps

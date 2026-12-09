@@ -1,5 +1,5 @@
 -- Client-TRUNCATE security release fingerprint: one read-only SELECT, safe to paste into the
--- Supabase SQL Editor or run with psql. precheck.sql, postcheck.sql and rollback.sql end with
+-- Supabase SQL Editor or run with psql. precheck.sql and postcheck.sql end with
 -- this exact statement (tests/security-client-truncate-release-files.test.ts keeps the copies
 -- identical). Every row is (section, key, value) so outputs can be diffed line by line.
 --

@@ -18,14 +18,7 @@ BEGIN
      OR to_regclass('public.inventory_count_line_decisions') IS NULL THEN
     RAISE EXCEPTION 'postcheck: Phase 7G.4 is not applied; release Phase 7G.4 first';
   END IF;
-  IF (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-      WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')) <> 67 THEN
-    RAISE EXCEPTION 'postcheck: expected 67 public tables; differs from the reviewed state';
-  END IF;
-  IF EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND c.relowner <> 'postgres'::regrole) THEN
-    RAISE EXCEPTION 'postcheck: a public table is not owned by postgres; differs from the reviewed state';
-  END IF;
+
   SELECT string_agg(relname, ', ' ORDER BY relname) INTO _truncate FROM (SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND (has_table_privilege('anon', c.oid, 'TRUNCATE') OR has_table_privilege('authenticated', c.oid, 'TRUNCATE'))) t;
 
   -- The API roles' privileges on the 29 tables (grantee=privileges, order-independent).
@@ -73,6 +66,12 @@ BEGIN
 
   IF _truncate IS NOT NULL THEN
     RAISE EXCEPTION 'postcheck: client TRUNCATE differs from the reviewed state: %', coalesce(_truncate, 'none');
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a
+             WHERE d.defaclrole = 'postgres'::regrole AND d.defaclnamespace = 0 AND d.defaclobjtype = 'r'
+               AND a.privilege_type = 'TRUNCATE' AND a.grantee IN ('anon'::regrole, 'authenticated'::regrole)) THEN
+    RAISE EXCEPTION 'postcheck: a database-wide default privilege of postgres gives a client role TRUNCATE';
   END IF;
 
   IF (SELECT coalesce(string_agg(g, ';' ORDER BY g), '') FROM (SELECT r.rolname || '=' || string_agg(a.privilege_type, ',' ORDER BY a.privilege_type) AS g FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a JOIN pg_roles r ON r.oid = a.grantee WHERE d.defaclrole = 'postgres'::regrole AND d.defaclnamespace = 'public'::regnamespace AND d.defaclobjtype = 'r' AND r.rolname IN ('anon', 'authenticated', 'service_role') GROUP BY r.rolname) s) IS DISTINCT FROM 'anon=DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,UPDATE;authenticated=DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,UPDATE;service_role=DELETE,INSERT,MAINTAIN,REFERENCES,SELECT,TRIGGER,TRUNCATE,UPDATE' THEN

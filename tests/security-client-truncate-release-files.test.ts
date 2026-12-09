@@ -63,7 +63,7 @@ test("the migration, rollback and release checks name the same 29 tables", () =>
   }
 });
 
-test("precheck, postcheck and rollback end with the exact fingerprint and the checks are read-only", () => {
+test("precheck and postcheck end with the exact fingerprint and the checks are read-only", () => {
   for (const file of ["precheck.sql", "postcheck.sql"]) {
     const text = release(file);
     assert.ok(text.trimEnd().endsWith(select.trimEnd()), `${file} does not end with fingerprint.sql`);
