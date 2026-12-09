@@ -5,6 +5,7 @@
 - **Repository / baseline:** `powell-FCC/medspend`, main `1e3c59f` (Phase 7F.2), read from a `git archive` of that commit.
 - **Phase 7F.3:** PAUSED until operational inventory (through 7G.3) is accepted in production.
 - **Revision:** R3 FINAL, 2026-12-07. Supersedes R1 and R2 (same path). Nothing is implemented, committed or deployed.
+  - **R3.1, 2026-12-09 (approved post-review refinement of D-2/D-3):** a rejection never restarts the cumulative guard, and an approval restarts only its own direction. See §10 "Cumulative reset (R3.1)". Nothing else changed.
 - **Status:** **FINAL — APPROVED** (2026-12-07). The user approved the operating model with two modifications (D-2 explicit rules, D-3 no Admin bypass) and approved D-1, 7G.R before 7G.2, D-6/D-7, D-10/D-11 and Staff opening counts.
   - The contradiction check is in "Approval record" at the end; none remain.
   - Decisions marked *Deferred* keep their stated default until the named phase. They are scheduled confirmations, not contradictions.
@@ -369,8 +370,20 @@ Let `s` be the system quantity at the location at submission, `c` the counted qu
 The cumulative terms are defined precisely in the 7G.4 spec §4:
 - They cover only auto-applied evaluated lines for the same item at the same location.
 - The window is the trailing 30 days.
-- The count restarts after the latest approval or rejection for that item and location.
+- The count restarts only at an **approved reconciliation, in its own direction** (R3.1 below). A rejection or a supersession never restarts it.
 - Losses and gains are summed separately and gross, so interleaving a gain cannot hide a loss.
+
+#### Cumulative reset (R3.1, approved 2026-12-09)
+
+The independent review of PR #32 found that R3's "restart after the latest approval **or rejection**" let one Admin drift stock alone: two small losses auto-apply, the third is held, the Admin rejects their own held line (allowed, §10 "Approval authority"), and the rejection restarted the guard. Repeating the cycle moved 19 → 12 in four rounds with no second person. That contradicts D-3 ("Admins never bypass"). The user approved this refinement of D-2/D-3:
+
+- **A rejection never restarts the cumulative guard**, whoever rejects: the counter, another Admin, or the only Admin. A rejected line changed no stock and never counts toward a sum, and the auto-applied lines before it keep counting until they leave the 30-day window.
+- **A supersession never restarts it** (unchanged).
+- **An approval restarts only its own direction.** An approved loss closes the auto-applied losses submitted before it; an approved gain closes the earlier gains. An approved gain never clears accumulated losses, and an approved loss never clears accumulated gains, because the approver reviewed one direction only. The flagged single-Admin exceptional approval is an approval and behaves the same way.
+- Thresholds, the 30-day window, gross directional sums and "auto-applied lines only" are unchanged.
+- Rejection keeps its full evidence: the observation, the evaluation, the decision, the reviewer, the time and the reason. Earlier auto-applied adjustments and the review history are untouched.
+
+**Residual (accepted, unchanged by R3.1):** below review, up to just under 3 units of loss (and separately of gain) per item and location can auto-apply in any 30 days, in pieces of any size.
 
 ### Required examples
 
@@ -428,7 +441,7 @@ Same item and location within 30 days, no review in between:
   3. they pass `exceptional = true` and a reason of 10–500 characters.
 
   The decision is stored with `exceptional_self_approval = true` and listed in the queue's "Exceptional approvals" history.
-- **Rejection:** any active owner/admin, including the submitter. It changes no stock.
+- **Rejection:** any active owner/admin, including the submitter. It changes no stock and never restarts the cumulative guard (R3.1).
 - **Admins never bypass:** an Admin's own count goes through the same rules and queue.
 
 ### Residual paths, accepted and visible, not contradictions
@@ -591,7 +604,7 @@ The data migration runs in **7G.1**, plus small additive migrations in 7G.4, 7G.
 | Cycles | Self, two-node, deep chain, **concurrent opposite moves**, depth 7, Unassigned as parent or child |
 | Archive with stock | Plain refused; resolution atomic; mid-way failure rolls back; race with incoming transfer; active children refused; consumption at archived refused |
 | Undo/reversal | All nine invariants of §8, including transfer reversal after destination use, and refusal after a later count or while a later count is pending |
-| Count approval authority | Staff cannot approve; an Admin cannot approve own lines except through the single-Admin exception (only when no other active owner/admin exists, reason required, flagged); Admin counts held like Staff; delta application; negative refusal; supersede; every §10 example and boundary (losses 2/3, 24.9/25%, Z at s = 1/2, O at c > 0, gains 2/3, cumulative window edges and reset) |
+| Count approval authority | Staff cannot approve; an Admin cannot approve own lines except through the single-Admin exception (only when no other active owner/admin exists, reason required, flagged); Admin counts held like Staff; delta application; negative refusal; supersede; every §10 example and boundary (losses 2/3, 24.9/25%, Z at s = 1/2, O at c > 0, gains 2/3, cumulative window edges, the directional approval reset and no reset on rejection (R3.1)) |
 | Invoice removal (7G.R) | Receipt rows retained; reversal rows linked; no UPDATE of any ledger row; "already corrected" path; refusal on negative; snapshot ids; 7E spend unchanged |
 | No price leakage | Staff RPC payload key allowlist |
 | Migration | Snapshot equality, countable-set equality, label resolution equality, old-app compatibility |
@@ -671,7 +684,7 @@ The data migration runs in **7G.1**, plus small additive migrations in 7G.4, 7G.
   - queue: owner/admin;
   - approve: a different owner/admin, or the flagged single-Admin exception;
   - reject: any owner/admin.
-- **Tests:** §10 examples and boundaries, cumulative window and reset, approval delta and races, supersede, authority including the single-Admin exception, archive guard, old-app compatibility, mutation suite.
+- **Tests:** §10 examples and boundaries, cumulative window, directional approval reset and no reset on rejection, approval delta and races, supersede, authority including the single-Admin exception, archive guard, old-app compatibility, mutation suite.
 - **Acceptance:**
   - Staff 20 → 19 applies;
   - Staff 17 → 0 is held (stock stays 17);
@@ -782,7 +795,7 @@ The 14 R1 decisions are D-1 to D-14. R2 added D-15 and D-16.
 | ID | Issue | Final decision | Who decided | Must hold before | Status |
 |---|---|---|---|---|---|
 | D-1 | Execution order | **7G.4 → 7G.1 → 7G.R → 7G.2 → 7G.3 → 7G.5.** 7G.4 is built on flat locations, keyed by location id so nesting needs no rework | User, 2026-12-07 | 7G.4 | **Approved** |
-| D-2 | Count thresholds | **Hybrid, explicit rules `count-review-v1`** (§10): losses ≥ 3; losses ≥ 2 and ≥ 25%; zeroing from ≥ 2; gains ≥ 3; any stock from zero; 30-day cumulative loss/gain guard. Fixed, not configurable in V1. Observation, evaluation, decision and applied adjustment are stored separately. Concurrency and cumulative math are defined in the 7G.4 spec | User (modified R2) | 7G.4 | **Approved** |
+| D-2 | Count thresholds | **Hybrid, explicit rules `count-review-v1`** (§10): losses ≥ 3; losses ≥ 2 and ≥ 25%; zeroing from ≥ 2; gains ≥ 3; any stock from zero; 30-day cumulative loss/gain guard, restarted only by an approval in the same direction, never by a rejection (R3.1, 2026-12-09). Fixed, not configurable in V1. Observation, evaluation, decision and applied adjustment are stored separately. Concurrency and cumulative math are defined in the 7G.4 spec | User (modified R2) | 7G.4 | **Approved** |
 | D-3 | Admin counts and self-approval | **Admins follow the same rules. A held line needs a different Admin.** The single-Admin exception applies only when no other active owner/admin exists, needs a reason and is flagged and audited. Rules are never bypassed because the counter is an Admin | User (modified R2) | 7G.4 | **Approved** |
 | D-4 | Large consumption | Flag, not hold, with a mandatory note | ADR default | 7G.2 | **Deferred** (default stands; confirm at 7G.2 start) |
 | D-5 | Staff undo window | 15 min, plus the §8 invariants | ADR default | 7G.2 | **Deferred** (default stands) |
@@ -840,5 +853,6 @@ R1 §20 has **15** default rows, not 20; the 20 refers to the ADR's sections. Al
 | "Approvals" in the Admin-only list | Clarified by D-3 |
 | Admin direct opening balance and manual correction stay outside count review | User decision 7: explicit, audited and Admin-only. A separate path, not a bypass of count rules |
 | Deferred decisions (D-4, D-5, D-8, D-9, D-12–D-16) | Defaults stand until the named phase. Scheduled confirmations, not contradictions |
+| R3 §10 "the count restarts after the latest approval or rejection" let one Admin reject their own held line and restart the guard (PR #32 review, 2026-12-09) | **R3.1, approved by the user 2026-12-09:** rejection never restarts the guard; an approval restarts only its own direction. Refinement of D-2/D-3, not a departure |
 
 **No unresolved contradiction remains. Phase 7G.0 is FINAL — APPROVED.**

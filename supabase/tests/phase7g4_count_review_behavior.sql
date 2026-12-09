@@ -100,6 +100,14 @@ RETURNS jsonb LANGUAGE sql SECURITY DEFINER AS $$
   SELECT coalesce(jsonb_agg(to_jsonb(adjustment) ORDER BY created_at), '[]')
   FROM public.inventory_adjustments adjustment WHERE inventory_count_line_id = _line $$;
 
+-- The gross auto-applied loss (or gain) for a scenario shelf, all time. (Every scenario
+-- runs within one transaction, so all of it is inside one 30-day window.)
+CREATE FUNCTION pg_temp.auto_sum(_code text, _sign integer)
+RETURNS numeric LANGUAGE sql SECURITY DEFINER AS $$
+  SELECT coalesce(sum(abs(delta)), 0) FROM public.inventory_count_line_evaluations
+  WHERE inventory_item_id = pg_temp.item(_code) AND inventory_location_id = pg_temp.loc(_code)
+    AND outcome = 'auto_applied' AND sign(delta) = _sign $$;
+
 -- Everything a refused count or decision must leave alone.
 CREATE FUNCTION pg_temp.state(_organization uuid)
 RETURNS jsonb LANGUAGE sql SECURITY DEFINER AS $$
@@ -270,8 +278,10 @@ SELECT pg_temp.stock(pg_temp.u(101), code, s) FROM (VALUES
   ('ADMIN_HELD', 20), ('ADMIN_AUTO', 20), ('OWNER_HELD', 20),
   ('NOTE', 20), ('IDEM', 20), ('STALE', 20), ('OLD', 20), ('OLD_ZERO', 0), ('OLD_SUP', 20), ('PREVIEW', 20),
   ('AP', 20), ('RJ', 20), ('SELF', 20), ('SELF_RJ', 20), ('NEG', 20), ('EXPECT', 20), ('BATCH1', 20), ('BATCH2', 20),
-  ('SS', 20), ('SS_AUTO', 20), ('ARCH', 0), ('CHECK', 20), ('REMOVED', 20)) fixture(code, s);
-SELECT pg_temp.stock(pg_temp.u(102), code, s) FROM (VALUES ('B_SELF', 20), ('B_STAFF', 20), ('B_SECOND', 20)) fixture(code, s);
+  ('SS', 20), ('SS_AUTO', 20), ('ARCH', 0), ('CHECK', 20), ('REMOVED', 20),
+  ('NR_SELF', 20), ('NR_CYCLE', 20), ('NR_OTHER', 20), ('NR_OTHER_G', 10), ('NR_SELF_G', 10), ('NR_SUP_G', 10),
+  ('NR_REPLAY', 20), ('DIR_LOSS', 20), ('DIR_GAIN', 20)) fixture(code, s);
+SELECT pg_temp.stock(pg_temp.u(102), code, s) FROM (VALUES ('B_SELF', 20), ('B_STAFF', 20), ('B_SECOND', 20), ('B_NR', 20)) fixture(code, s);
 -- A second item on the CHECK shelf, so supersession rules can be tested one condition at a time.
 INSERT INTO public.inventory_items (id, organization_id, name, unit, quantity, active) VALUES
   (pg_temp.u(502), pg_temp.u(101), 'Phase 7G.4 CHECK other', 'each', 5, true);
@@ -359,8 +369,9 @@ END
 $counter_roles$;
 
 -- ---------------------------------------------------------------------------------------
--- 2. Cumulative: repeated small losses, reset by approve and by reject, not by supersede,
---    gross directional sums, the 30-day window, only auto-applied lines.
+-- 2. Cumulative: repeated small losses, a checkpoint only at an approval of the same
+--    direction (never at a rejection or a supersession), gross directional sums, the 30-day
+--    window, only auto-applied lines.
 -- ---------------------------------------------------------------------------------------
 DO $cumulative$
 DECLARE _evaluation jsonb;
@@ -375,7 +386,7 @@ BEGIN
   PERFORM pg_temp.assert(_evaluation->>'outcome' = 'held' AND pg_temp.codes(pg_temp.l('r3')) = '{CL}'
     AND (_evaluation->>'prior_loss')::numeric = 2 AND (_evaluation->>'prior_gain')::numeric = 0
     AND _evaluation->'prior_line_ids' = jsonb_build_array(pg_temp.l('r1'), pg_temp.l('r2'))
-    AND _evaluation->>'reset_at' IS NULL
+    AND _evaluation->>'loss_reset_at' IS NULL AND _evaluation->>'gain_reset_at' IS NULL
     AND (_evaluation->>'window_start')::timestamptz = (_evaluation->>'submitted_at')::timestamptz - interval '30 days',
     'the third small loss in 30 days is held (CL) with its evidence');
   PERFORM pg_temp.assert(pg_temp.qty('R') = 18, 'held CL line leaves 18');
@@ -384,30 +395,32 @@ BEGIN
   PERFORM pg_temp.assert((pg_temp.ev(pg_temp.l('r3b'))->>'prior_loss')::numeric = 2
     AND pg_temp.codes(pg_temp.l('r3b')) = '{CL}', 'a recount after a held line sees only auto-applied losses');
   PERFORM pg_temp.assert(pg_temp.dec(pg_temp.l('r3'))->>'decision' = 'superseded', 'the recount superseded the first held line');
-  -- Approve resets.
+  -- An approved loss restarts the loss count.
   PERFORM pg_temp.decide(2, pg_temp.u(101), ARRAY[pg_temp.l('r3b')], 'approve', 'r-approve');
   PERFORM pg_temp.assert(pg_temp.qty('R') = 17, 'approved CL line applies');
   PERFORM pg_temp.c('r4', 'R', '16');
   _evaluation := pg_temp.ev(pg_temp.l('r4'));
   PERFORM pg_temp.assert(_evaluation->>'outcome' = 'auto_applied' AND (_evaluation->>'prior_loss')::numeric = 0
     AND _evaluation->'prior_line_ids' = '[]'::jsonb
-    AND (_evaluation->>'reset_at')::timestamptz = (pg_temp.dec(pg_temp.l('r3b'))->>'decided_at')::timestamptz,
-    'approval restarts the cumulative count');
+    AND (_evaluation->>'loss_reset_at')::timestamptz = (pg_temp.dec(pg_temp.l('r3b'))->>'decided_at')::timestamptz
+    AND _evaluation->>'gain_reset_at' IS NULL,
+    'an approved loss restarts the loss count');
   PERFORM pg_temp.c('r5', 'R', '15');
   PERFORM pg_temp.c('r6', 'R', '14');
   PERFORM pg_temp.assert(pg_temp.ev(pg_temp.l('r5'))->>'outcome' = 'auto_applied'
     AND pg_temp.ev(pg_temp.l('r6'))->>'outcome' = 'held' AND pg_temp.codes(pg_temp.l('r6')) = '{CL}',
     'the cumulative count rebuilds after the reset');
 
-  -- Reject resets.
+  -- A rejection (another administrator, staff counter) never restarts the count.
   PERFORM pg_temp.c('rj1', 'RJ_CUM', '19');
   PERFORM pg_temp.c('rj2', 'RJ_CUM', '18');
   PERFORM pg_temp.c('rj3', 'RJ_CUM', '17');
   PERFORM pg_temp.decide(2, pg_temp.u(101), ARRAY[pg_temp.l('rj3')], 'reject', 'rj-reject', 'Count again please');
   PERFORM pg_temp.c('rj4', 'RJ_CUM', '17');
-  PERFORM pg_temp.assert(pg_temp.ev(pg_temp.l('rj4'))->>'outcome' = 'auto_applied'
-    AND (pg_temp.ev(pg_temp.l('rj4'))->>'prior_loss')::numeric = 0 AND pg_temp.qty('RJ_CUM') = 17,
-    'rejection restarts the cumulative count');
+  PERFORM pg_temp.assert(pg_temp.ev(pg_temp.l('rj4'))->>'outcome' = 'held' AND pg_temp.codes(pg_temp.l('rj4')) = '{CL}'
+    AND (pg_temp.ev(pg_temp.l('rj4'))->>'prior_loss')::numeric = 2 AND pg_temp.ev(pg_temp.l('rj4'))->>'loss_reset_at' IS NULL
+    AND pg_temp.qty('RJ_CUM') = 18,
+    'rejection does not restart the cumulative count');
 
   -- Supersede does not reset.
   PERFORM pg_temp.c('su1', 'SUP_CUM', '19');
@@ -418,7 +431,7 @@ BEGIN
     AND pg_temp.ev(pg_temp.l('su4'))->>'outcome' = 'auto_applied', 'an unchanged recount supersedes a held line and applies');
   PERFORM pg_temp.c('su5', 'SUP_CUM', '17');
   PERFORM pg_temp.assert(pg_temp.ev(pg_temp.l('su5'))->>'outcome' = 'held'
-    AND (pg_temp.ev(pg_temp.l('su5'))->>'prior_loss')::numeric = 2 AND pg_temp.ev(pg_temp.l('su5'))->>'reset_at' IS NULL,
+    AND (pg_temp.ev(pg_temp.l('su5'))->>'prior_loss')::numeric = 2 AND pg_temp.ev(pg_temp.l('su5'))->>'loss_reset_at' IS NULL,
     'supersession does not restart the cumulative count');
 
   -- Gains accumulate the same way (CG).
@@ -447,6 +460,219 @@ BEGIN
   PERFORM pg_temp.c('w2', 'WIN', '18');
 END
 $cumulative$;
+
+-- ---------------------------------------------------------------------------------------
+-- 2a. Rejection never restarts cumulative protection (post-review refinement of D-2/D-3,
+--     2026-12-09), whoever rejects; an approval checkpoints only its own direction.
+-- ---------------------------------------------------------------------------------------
+DO $no_reset$
+DECLARE _evaluation jsonb; _i integer; _before jsonb;
+BEGIN
+  -- A. One administrator: two small losses, a held third, rejected by that same administrator,
+  --    then another small loss. The loss is held; the rejection restarted nothing.
+  PERFORM pg_temp.c('nr_s1', 'NR_SELF', '19', 2);
+  PERFORM pg_temp.c('nr_s2', 'NR_SELF', '18', 2);
+  PERFORM pg_temp.c('nr_s3', 'NR_SELF', '17', 2);
+  PERFORM pg_temp.assert(pg_temp.codes(pg_temp.l('nr_s3')) = '{CL}' AND pg_temp.qty('NR_SELF') = 18, 'A: the third loss is held');
+  PERFORM pg_temp.decide(2, pg_temp.u(101), ARRAY[pg_temp.l('nr_s3')], 'reject', 'nr-s-reject', 'My own miscount');
+  PERFORM pg_temp.assert(pg_temp.dec(pg_temp.l('nr_s3'))->>'decision' = 'rejected'
+    AND pg_temp.dec(pg_temp.l('nr_s3'))->>'decided_by' = pg_temp.u(2)::text
+    AND pg_temp.dec(pg_temp.l('nr_s3'))->>'reason' = 'My own miscount'
+    AND pg_temp.dec(pg_temp.l('nr_s3'))->>'decided_at' IS NOT NULL
+    AND pg_temp.ev(pg_temp.l('nr_s3'))->>'counted_quantity' = '17'
+    AND pg_temp.qty('NR_SELF') = 18 AND pg_temp.line_adjustments(pg_temp.l('nr_s3')) = '[]'::jsonb,
+    'A: the self-rejection is recorded with reviewer, time and reason, and changes no stock');
+  PERFORM pg_temp.c('nr_s4', 'NR_SELF', '17', 2);
+  _evaluation := pg_temp.ev(pg_temp.l('nr_s4'));
+  PERFORM pg_temp.assert(_evaluation->>'outcome' = 'held' AND pg_temp.codes(pg_temp.l('nr_s4')) = '{CL}'
+    AND (_evaluation->>'prior_loss')::numeric = 2 AND _evaluation->>'loss_reset_at' IS NULL
+    AND _evaluation->'prior_line_ids' = jsonb_build_array(pg_temp.l('nr_s1'), pg_temp.l('nr_s2'))
+    AND pg_temp.qty('NR_SELF') = 18,
+    'A/D: after a self-rejection the next small loss is still held, with the same earlier losses');
+
+  -- B. Repeated reject-and-recount cycles cannot drift stock: every further loss is held,
+  --    the stock stays put, and the unreviewed loss stays under 3 however the losses are sliced.
+  PERFORM pg_temp.c('nr_c1', 'NR_CYCLE', '19', 2);
+  PERFORM pg_temp.c('nr_c2', 'NR_CYCLE', '18', 2);
+  FOR _i IN 1..4 LOOP
+    PERFORM pg_temp.c('nr_cy' || _i, 'NR_CYCLE', '17', 2);
+    PERFORM pg_temp.assert(pg_temp.ev(pg_temp.l('nr_cy' || _i))->>'outcome' = 'held'
+      AND (pg_temp.ev(pg_temp.l('nr_cy' || _i))->>'prior_loss')::numeric = 2, 'B: cycle ' || _i || ' loss is held');
+    PERFORM pg_temp.decide(2, pg_temp.u(101), ARRAY[pg_temp.l('nr_cy' || _i)], 'reject', 'nr-cy-reject-' || _i, 'Count it again');
+    PERFORM pg_temp.assert(pg_temp.qty('NR_CYCLE') = 18, 'B: cycle ' || _i || ' leaves the stock at 18');
+  END LOOP;
+  -- Smaller slices approach but never reach a third unit without review.
+  PERFORM pg_temp.c('nr_f1', 'NR_CYCLE', '17.5', 2);
+  PERFORM pg_temp.assert(pg_temp.ev(pg_temp.l('nr_f1'))->>'outcome' = 'auto_applied', 'B: a half-unit loss after the rejections applies');
+  PERFORM pg_temp.c('nr_f2', 'NR_CYCLE', '17', 2);
+  PERFORM pg_temp.assert(pg_temp.ev(pg_temp.l('nr_f2'))->>'outcome' = 'held'
+    AND (pg_temp.ev(pg_temp.l('nr_f2'))->>'prior_loss')::numeric = 2.5, 'B: the next half unit is held at a cumulative 3');
+  PERFORM pg_temp.decide(2, pg_temp.u(101), ARRAY[pg_temp.l('nr_f2')], 'reject', 'nr-f-reject', 'Count it again');
+  PERFORM pg_temp.c('nr_f3', 'NR_CYCLE', '17', 2);
+  PERFORM pg_temp.assert(pg_temp.ev(pg_temp.l('nr_f3'))->>'outcome' = 'held'
+    AND pg_temp.auto_sum('NR_CYCLE', -1) = 2.5 AND pg_temp.qty('NR_CYCLE') = 17.5,
+    'B: after five rejections the unreviewed loss is still under 3 and the stock moved only 2.5');
+
+  -- C. Another administrator rejects: no reset, losses and gains.
+  PERFORM pg_temp.c('nr_o1', 'NR_OTHER', '19');
+  PERFORM pg_temp.c('nr_o2', 'NR_OTHER', '18');
+  PERFORM pg_temp.c('nr_o3', 'NR_OTHER', '17');
+  PERFORM pg_temp.decide(8, pg_temp.u(101), ARRAY[pg_temp.l('nr_o3')], 'reject', 'nr-o-reject', 'Wrong shelf');
+  PERFORM pg_temp.c('nr_o4', 'NR_OTHER', '17');
+  PERFORM pg_temp.assert(pg_temp.ev(pg_temp.l('nr_o4'))->>'outcome' = 'held'
+    AND (pg_temp.ev(pg_temp.l('nr_o4'))->>'prior_loss')::numeric = 2 AND pg_temp.qty('NR_OTHER') = 18,
+    'C: another administrator''s rejection does not restart the loss count');
+  PERFORM pg_temp.c('nr_og1', 'NR_OTHER_G', '11');
+  PERFORM pg_temp.c('nr_og2', 'NR_OTHER_G', '12');
+  PERFORM pg_temp.c('nr_og3', 'NR_OTHER_G', '13');
+  PERFORM pg_temp.decide(2, pg_temp.u(101), ARRAY[pg_temp.l('nr_og3')], 'reject', 'nr-og-reject', 'Wrong shelf');
+  PERFORM pg_temp.c('nr_og4', 'NR_OTHER_G', '13');
+  PERFORM pg_temp.assert(pg_temp.ev(pg_temp.l('nr_og4'))->>'outcome' = 'held' AND pg_temp.codes(pg_temp.l('nr_og4')) = '{CG}'
+    AND (pg_temp.ev(pg_temp.l('nr_og4'))->>'prior_gain')::numeric = 2 AND pg_temp.ev(pg_temp.l('nr_og4'))->>'gain_reset_at' IS NULL
+    AND pg_temp.qty('NR_OTHER_G') = 12,
+    'C: another administrator''s rejection does not restart the gain count');
+
+  -- D. An administrator rejects their own held gain: no reset.
+  PERFORM pg_temp.c('nr_sg1', 'NR_SELF_G', '11', 2);
+  PERFORM pg_temp.c('nr_sg2', 'NR_SELF_G', '12', 2);
+  PERFORM pg_temp.c('nr_sg3', 'NR_SELF_G', '13', 2);
+  PERFORM pg_temp.decide(2, pg_temp.u(101), ARRAY[pg_temp.l('nr_sg3')], 'reject', 'nr-sg-reject', 'My own miscount');
+  PERFORM pg_temp.c('nr_sg4', 'NR_SELF_G', '13', 2);
+  PERFORM pg_temp.assert(pg_temp.ev(pg_temp.l('nr_sg4'))->>'outcome' = 'held'
+    AND (pg_temp.ev(pg_temp.l('nr_sg4'))->>'prior_gain')::numeric = 2 AND pg_temp.qty('NR_SELF_G') = 12,
+    'D: a self-rejected gain does not restart the gain count');
+
+  -- E. A superseded held gain restarts nothing either.
+  PERFORM pg_temp.c('nr_e1', 'NR_SUP_G', '11');
+  PERFORM pg_temp.c('nr_e2', 'NR_SUP_G', '12');
+  PERFORM pg_temp.c('nr_e3', 'NR_SUP_G', '13');
+  PERFORM pg_temp.c('nr_e4', 'NR_SUP_G', '13');
+  PERFORM pg_temp.assert(pg_temp.dec(pg_temp.l('nr_e3'))->>'decision' = 'superseded'
+    AND pg_temp.ev(pg_temp.l('nr_e4'))->>'outcome' = 'held' AND (pg_temp.ev(pg_temp.l('nr_e4'))->>'prior_gain')::numeric = 2
+    AND pg_temp.ev(pg_temp.l('nr_e4'))->>'gain_reset_at' IS NULL, 'E: supersession does not restart the gain count');
+
+  -- F. An approved loss checkpoints losses only; earlier gains still count.
+  PERFORM pg_temp.c('dl1', 'DIR_LOSS', '21');
+  PERFORM pg_temp.c('dl2', 'DIR_LOSS', '22');
+  PERFORM pg_temp.c('dl3', 'DIR_LOSS', '21');
+  PERFORM pg_temp.c('dl4', 'DIR_LOSS', '20');
+  PERFORM pg_temp.assert((pg_temp.ev(pg_temp.l('dl4'))->>'prior_gain')::numeric = 2
+    AND (pg_temp.ev(pg_temp.l('dl4'))->>'prior_loss')::numeric = 1 AND pg_temp.ev(pg_temp.l('dl4'))->>'outcome' = 'auto_applied',
+    'F: two small gains and two small losses apply');
+  PERFORM pg_temp.c('dl5', 'DIR_LOSS', '17');
+  PERFORM pg_temp.decide(2, pg_temp.u(101), ARRAY[pg_temp.l('dl5')], 'approve', 'dl-approve');
+  PERFORM pg_temp.assert(pg_temp.qty('DIR_LOSS') = 17, 'F: the approved loss applies');
+  PERFORM pg_temp.c('dl6', 'DIR_LOSS', '18');
+  _evaluation := pg_temp.ev(pg_temp.l('dl6'));
+  PERFORM pg_temp.assert(_evaluation->>'outcome' = 'held' AND pg_temp.codes(pg_temp.l('dl6')) = '{CG}'
+    AND (_evaluation->>'prior_gain')::numeric = 2 AND (_evaluation->>'prior_loss')::numeric = 0
+    AND _evaluation->>'gain_reset_at' IS NULL
+    AND (_evaluation->>'loss_reset_at')::timestamptz = (pg_temp.dec(pg_temp.l('dl5'))->>'decided_at')::timestamptz
+    AND _evaluation->'prior_line_ids' = jsonb_build_array(pg_temp.l('dl1'), pg_temp.l('dl2')),
+    'F: an approved loss leaves the earlier gains counting');
+  PERFORM pg_temp.c('dl7', 'DIR_LOSS', '16');
+  PERFORM pg_temp.assert(pg_temp.ev(pg_temp.l('dl7'))->>'outcome' = 'auto_applied'
+    AND (pg_temp.ev(pg_temp.l('dl7'))->>'prior_loss')::numeric = 0 AND pg_temp.qty('DIR_LOSS') = 16,
+    'F: losses before the approved loss are closed');
+
+  -- F. An approved gain checkpoints gains only; earlier losses still count.
+  PERFORM pg_temp.c('dg1', 'DIR_GAIN', '19');
+  PERFORM pg_temp.c('dg2', 'DIR_GAIN', '18');
+  PERFORM pg_temp.c('dg_g', 'DIR_GAIN', '19');
+  PERFORM pg_temp.c('dg3', 'DIR_GAIN', '22');
+  PERFORM pg_temp.assert(pg_temp.codes(pg_temp.l('dg3')) = '{G,CG}', 'F: a gain of 3 is held');
+  PERFORM pg_temp.decide(2, pg_temp.u(101), ARRAY[pg_temp.l('dg3')], 'approve', 'dg-approve');
+  PERFORM pg_temp.c('dg4', 'DIR_GAIN', '21');
+  _evaluation := pg_temp.ev(pg_temp.l('dg4'));
+  PERFORM pg_temp.assert(_evaluation->>'outcome' = 'held' AND pg_temp.codes(pg_temp.l('dg4')) = '{CL}'
+    AND (_evaluation->>'prior_loss')::numeric = 2 AND _evaluation->>'loss_reset_at' IS NULL
+    AND (_evaluation->>'gain_reset_at')::timestamptz = (pg_temp.dec(pg_temp.l('dg3'))->>'decided_at')::timestamptz
+    AND pg_temp.qty('DIR_GAIN') = 22,
+    'F: an approved gain leaves the earlier losses counting');
+  PERFORM pg_temp.c('dg5', 'DIR_GAIN', '24');
+  PERFORM pg_temp.assert(pg_temp.ev(pg_temp.l('dg5'))->>'outcome' = 'auto_applied'
+    AND (pg_temp.ev(pg_temp.l('dg5'))->>'prior_gain')::numeric = 0 AND pg_temp.qty('DIR_GAIN') = 24,
+    'F: gains before the approved gain are closed');
+
+  -- I. A repeated rejection call: one decision, no stock change, no reset.
+  PERFORM pg_temp.c('nr_r1', 'NR_REPLAY', '19');
+  PERFORM pg_temp.c('nr_r2', 'NR_REPLAY', '18');
+  PERFORM pg_temp.c('nr_r3', 'NR_REPLAY', '17');
+  PERFORM pg_temp.put('nr_r_first', pg_temp.decide(2, pg_temp.u(101), ARRAY[pg_temp.l('nr_r3')], 'reject', 'nr-r-reject', 'Count it again'));
+  _before := pg_temp.state(pg_temp.u(101));
+  PERFORM pg_temp.put('nr_r_again', pg_temp.decide(2, pg_temp.u(101), ARRAY[pg_temp.l('nr_r3')], 'reject', 'nr-r-reject', 'Count it again'));
+  PERFORM pg_temp.assert((pg_temp.val('nr_r_again')->>'replayed')::boolean
+    AND pg_temp.val('nr_r_again')->'lines' = pg_temp.val('nr_r_first')->'lines'
+    AND pg_temp.state(pg_temp.u(101)) = _before,
+    'I: the replayed rejection returns the first result and writes nothing');
+  PERFORM pg_temp.expect_error(format($$SELECT pg_temp.decide(8, pg_temp.u(101), ARRAY[%L::uuid], 'reject', 'nr-r-reject-2', 'Again')$$,
+    pg_temp.l('nr_r3')), 'no longer awaiting review');
+  PERFORM pg_temp.assert(pg_temp.state(pg_temp.u(101)) = _before AND pg_temp.qty('NR_REPLAY') = 18
+    AND pg_temp.dec(pg_temp.l('nr_r3'))->>'decided_by' = pg_temp.u(2)::text,
+    'I: a second rejection is refused; one decision row');
+  PERFORM pg_temp.c('nr_r4', 'NR_REPLAY', '17');
+  PERFORM pg_temp.assert(pg_temp.ev(pg_temp.l('nr_r4'))->>'outcome' = 'held'
+    AND (pg_temp.ev(pg_temp.l('nr_r4'))->>'prior_loss')::numeric = 2, 'I: no reset after the repeated rejection');
+
+  -- Later sections count the administrator's own pending lines: unchanged staff recounts
+  -- supersede the ones left here (and, being unchanged, restart nothing).
+  PERFORM pg_temp.c('nr_s_end', 'NR_SELF', '18');
+  PERFORM pg_temp.c('nr_c_end', 'NR_CYCLE', '17.5');
+  PERFORM pg_temp.c('nr_sg_end', 'NR_SELF_G', '12');
+  PERFORM pg_temp.assert(pg_temp.dec(pg_temp.l('nr_s4'))->>'decision' = 'superseded'
+    AND pg_temp.dec(pg_temp.l('nr_f3'))->>'decision' = 'superseded' AND pg_temp.dec(pg_temp.l('nr_sg4'))->>'decision' = 'superseded'
+    AND (pg_temp.ev(pg_temp.l('nr_s_end'))->>'prior_loss')::numeric = 2, 'the scenario lines are superseded, history intact');
+END
+$no_reset$;
+RESET ROLE;
+
+-- G. Rejected-over history still ages out of the 30-day window normally (losses and gains).
+DO $no_reset_window$
+DECLARE
+  _s2 timestamptz := (pg_temp.ev(pg_temp.l('nr_s2'))->>'submitted_at')::timestamptz;
+  _g2 timestamptz := (pg_temp.ev(pg_temp.l('nr_sg2'))->>'submitted_at')::timestamptz;
+  _result record;
+BEGIN
+  SELECT * INTO _result FROM public.inventory_count_review_evaluate(pg_temp.u(101), pg_temp.item('NR_SELF'), pg_temp.loc('NR_SELF'), 18, 17,
+    _s2 + interval '29 days');
+  PERFORM pg_temp.assert(_result.held AND _result.prior_loss = 2 AND _result.loss_reset_at IS NULL, 'G: losses inside 30 days still count after a rejection');
+  SELECT * INTO _result FROM public.inventory_count_review_evaluate(pg_temp.u(101), pg_temp.item('NR_SELF'), pg_temp.loc('NR_SELF'), 18, 17,
+    _s2 + interval '30 days');
+  PERFORM pg_temp.assert(NOT _result.held AND _result.prior_loss = 0 AND _result.prior_line_ids = '{}', 'G: rejected-over losses age out at 30 days');
+  SELECT * INTO _result FROM public.inventory_count_review_evaluate(pg_temp.u(101), pg_temp.item('NR_SELF_G'), pg_temp.loc('NR_SELF_G'), 12, 13,
+    _g2 + interval '29 days');
+  PERFORM pg_temp.assert(_result.held AND _result.prior_gain = 2, 'G: gains inside 30 days still count after a rejection');
+  SELECT * INTO _result FROM public.inventory_count_review_evaluate(pg_temp.u(101), pg_temp.item('NR_SELF_G'), pg_temp.loc('NR_SELF_G'), 12, 13,
+    _g2 + interval '30 days');
+  PERFORM pg_temp.assert(NOT _result.held AND _result.prior_gain = 0, 'G: rejected-over gains age out at 30 days');
+END
+$no_reset_window$;
+
+-- The only administrator: a self-rejection restarts nothing; the flagged exceptional approval
+-- is an approval and checkpoints its own direction (losses here).
+SET LOCAL ROLE authenticated;
+DO $no_reset_single_admin$
+BEGIN
+  PERFORM pg_temp.c('bn1', 'B_NR', '19', 5);
+  PERFORM pg_temp.c('bn2', 'B_NR', '18', 5);
+  PERFORM pg_temp.c('bn3', 'B_NR', '17', 5);
+  PERFORM pg_temp.decide(5, pg_temp.u(102), ARRAY[pg_temp.l('bn3')], 'reject', 'bn-reject', 'My own miscount');
+  PERFORM pg_temp.c('bn4', 'B_NR', '17', 5);
+  PERFORM pg_temp.assert(pg_temp.ev(pg_temp.l('bn4'))->>'outcome' = 'held'
+    AND (pg_temp.ev(pg_temp.l('bn4'))->>'prior_loss')::numeric = 2 AND pg_temp.qty('B_NR') = 18,
+    'the only administrator''s self-rejection does not restart the count');
+  PERFORM pg_temp.expect_error(format($$SELECT pg_temp.decide(5, pg_temp.u(102), ARRAY[%L::uuid], 'approve', 'bn-plain')$$,
+    pg_temp.l('bn4')), 'Another administrator must approve your own count');
+  PERFORM pg_temp.decide(5, pg_temp.u(102), ARRAY[pg_temp.l('bn4')], 'approve', 'bn-approve', 'Confirmed by shelf audit', true);
+  PERFORM pg_temp.assert(pg_temp.qty('B_NR') = 17 AND (pg_temp.dec(pg_temp.l('bn4'))->>'exceptional_self_approval')::boolean,
+    'the flagged exceptional approval applies');
+  PERFORM pg_temp.c('bn5', 'B_NR', '16', 5);
+  PERFORM pg_temp.assert(pg_temp.ev(pg_temp.l('bn5'))->>'outcome' = 'auto_applied'
+    AND (pg_temp.ev(pg_temp.l('bn5'))->>'prior_loss')::numeric = 0
+    AND (pg_temp.ev(pg_temp.l('bn5'))->>'loss_reset_at')::timestamptz = (pg_temp.dec(pg_temp.l('bn4'))->>'decided_at')::timestamptz,
+    'the exceptional approval checkpoints losses like any approval');
+END
+$no_reset_single_admin$;
 RESET ROLE;
 
 -- The 30-day window, exclusive at its start: evaluated directly at chosen instants.
@@ -796,8 +1022,10 @@ SELECT pg_temp.assert((pg_temp.val('b_result')->>'exceptional')::boolean AND pg_
   AND (pg_temp.dec(pg_temp.l('b_self'))->>'exceptional_self_approval')::boolean
   AND pg_temp.dec(pg_temp.l('b_self'))->>'reason' = 'Counted twice, the box was empty', 'exceptional self-approval is flagged with its reason');
 SELECT pg_temp.as_user(pg_temp.u(5));
-SELECT pg_temp.assert(jsonb_array_length(public.list_inventory_count_review_history(pg_temp.u(102), true)) = 1
-  AND (public.list_inventory_count_review_history(pg_temp.u(102), true)->0->>'exceptional')::boolean,
+-- Two exceptional approvals in organization B: this one and section 2a's B_NR approval.
+SELECT pg_temp.assert(jsonb_array_length(public.list_inventory_count_review_history(pg_temp.u(102), true)) = 2
+  AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(public.list_inventory_count_review_history(pg_temp.u(102), true)) row
+                  WHERE NOT (row->>'exceptional')::boolean),
   'exceptional approvals are listed for audit');
 SELECT pg_temp.c('b_staff', 'B_STAFF', '14', 6);
 SELECT pg_temp.expect_error($$SELECT pg_temp.decide(5, pg_temp.u(102), ARRAY[pg_temp.l('b_staff')], 'approve', 'b-6', 'Not my own count at all', true)$$,

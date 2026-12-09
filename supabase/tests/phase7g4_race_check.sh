@@ -5,7 +5,8 @@
 # meanwhile. Each scenario checks the committed result: one decision per line, a difference
 # applied at most once, never below zero, never an approval of a superseded line, never a
 # stale absolute quantity, retries replay, the single-administrator exception cannot be
-# overtaken by a role change, and nothing deadlocks.
+# overtaken by a role change, a rejection racing a new count never restarts the cumulative
+# count, and nothing deadlocks.
 #
 # Never reads .env files or talks to a hosted project.
 # Requires Docker and public.ecr.aws/supabase/postgres:17.6.1.167.
@@ -247,4 +248,46 @@ expect "8 line2 rejected" "$(decisions "$line2")" "rejected"
 invariant 8
 echo "PASS 8: batch approval races a rejection (whole batch refused; nothing applied)"
 
-echo "Phase 7G.4 race check: PASS (8 scenarios, 11 cases)"
+# 9. A rejection and a new count of the same item at the same place, concurrently. Either order
+#    is serialized on the item lock and gives a deterministic result; a rejection never
+#    restarts the cumulative loss count, so the new small loss is held either way.
+two_losses() {  # <code>: prints "<item> <location> <held third-loss line>"
+  local item loc
+  read -r item loc <<<"$(shelf "$org" "$1" 20)"
+  as "$staff" "$(submit "$org" "$loc" "$(lines "$staff" "$org" "$loc" 19)" "$1-1")" >/dev/null
+  as "$staff" "$(submit "$org" "$loc" "$(lines "$staff" "$org" "$loc" 18)" "$1-2")" >/dev/null
+  echo "$item $loc $(count_held "$staff" "$org" "$loc" 17 "$1-3")"
+}
+new_line() { sql "SELECT outcome || ':' || array_to_string(rule_codes, ',') || ':' || trim_scale(prior_loss) FROM public.inventory_count_line_evaluations e
+  JOIN public.inventory_count_sessions s ON s.id = e.count_session_id WHERE s.idempotency_key = '$1'"; }
+
+# 9a. Rejection in flight; the new count waits for it, then is held on the same earlier losses.
+read -r item loc line <<<"$(two_losses R9A)"
+p="$(lines "$staff2" "$org" "$loc" 17)"
+as "$admin" -c "BEGIN" -c "$(decide "$org" "$line" reject r9a-reject "'Count it again'")" "SELECT pg_sleep(2); COMMIT" >/dev/null &
+sleep 0.7; start=$(date +%s)
+out="$(as "$staff2" "$(submit "$org" "$loc" "$p" r9a-new)" 2>&1)" || { wait; fail "9a: new count refused: $out"; }
+wait; w=$(waited_since "$start")
+[ "$w" -ge 1 ] || fail "9a: new count did not wait for the rejection"
+expect "9a decisions" "$(decisions "$line")" "rejected"
+expect "9a new count" "$(new_line r9a-new)" "held:CL:2"
+expect "9a quantity" "$(qty "$item" "$loc")" "18"
+invariant 9a
+echo "PASS 9a: rejection then new count (count waited ${w}s; held CL on prior loss 2; no reset)"
+
+# 9b. New count in flight (it supersedes the held line); the rejection waits and is refused.
+read -r item loc line <<<"$(two_losses R9B)"
+p="$(lines "$staff2" "$org" "$loc" 17)"
+as "$staff2" -c "BEGIN" -c "$(submit "$org" "$loc" "$p" r9b-new)" "SELECT pg_sleep(2); COMMIT" >/dev/null &
+sleep 0.7; start=$(date +%s)
+if out="$(as "$admin" "$(decide "$org" "$line" reject r9b-reject "'Count it again'")" 2>&1)"; then wait; fail "9b: superseded line rejected: $out"; fi
+wait; w=$(waited_since "$start")
+[ "$w" -ge 1 ] || fail "9b: rejection did not wait for the new count"
+echo "$out" | grep -q "replaced by a later count" || fail "9b: unexpected refusal: $out"
+expect "9b decisions" "$(decisions "$line")" "superseded"
+expect "9b new count" "$(new_line r9b-new)" "held:CL:2"
+expect "9b quantity" "$(qty "$item" "$loc")" "18"
+invariant 9b
+echo "PASS 9b: new count then rejection (rejection waited ${w}s, refused: superseded; new count held CL)"
+
+echo "Phase 7G.4 race check: PASS (9 scenarios, 13 cases)"

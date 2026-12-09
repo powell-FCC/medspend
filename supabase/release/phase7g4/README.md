@@ -54,7 +54,7 @@ Each line is evaluated on its own, every counter alike (owners and admins includ
 - **Z:** `c = 0` from `s ≥ 2`.
 - **G:** `d ≥ 3`.
 - **O:** `c > 0` from `s = 0`.
-- **CL / CG:** this loss or gain, plus earlier auto-applied ones for the same item at the same location, reaches 3. The look-back covers the 30 days before submission, and only since the last approve/reject there.
+- **CL / CG:** this loss or gain, plus earlier auto-applied ones for the same item at the same location, reaches 3. The look-back covers the 30 days before submission. Only an **approval** restarts it, and only in its own direction: an approved loss closes earlier losses, an approved gain earlier gains. A **rejection never restarts it**, whoever rejects, and neither does a later count that replaces a held one (ADR R3.1, approved 2026-12-09 after the PR #32 review).
 
 A line that fires no rule is applied exactly as before. A line that fires any rule is **held**:
 - the observation is recorded, and the balance version moves so other open count pages go stale;
@@ -192,7 +192,7 @@ There are two levels. Choose by whether any count has been evaluated: the `revie
 
    `rollback.sql` **refuses** once any evaluation or decision exists. After that, restoring the pre-7G.4 functions would make the history reads present held differences as applied corrections. Dropping the tables would also destroy observations, decisions and the audit trail for approvals. So the tables stay, and level 1 is the rollback.
 
-Both levels were validated on 2026-12-07 by `phase7g4_release_check.sh`:
+Both levels were validated on 2026-12-07 by `phase7g4_release_check.sh`, and again on 2026-12-09 after the R3.1 correction:
 - precheck, migration, postcheck;
 - `rollback.sql`, then precheck with a byte-identical fingerprint;
 - re-application, then postcheck;
@@ -202,7 +202,8 @@ Both levels were validated on 2026-12-07 by `phase7g4_release_check.sh`:
 ## Tests
 
 - `supabase/tests/phase7g4_count_review_behavior.sql` (19 sections, disposable database):
-  - the rule matrix and its boundaries (including CL/CG with earlier auto-applied lines, the 30-day window and the decision reset);
+  - the rule matrix and its boundaries (including CL/CG with earlier auto-applied lines and the 30-day window);
+  - section 2a (R3.1): a rejection never restarts the cumulative count, whether the counter, another admin or the only admin rejects, over repeated reject-and-recount cycles and fractional losses, for losses and gains; a supersession restarts nothing; an approval restarts only its own direction; rejected-over history still ages out at 30 days; a repeated rejection call is one decision;
   - holds that move the version but not the quantity;
   - supersession;
   - approve and reject, all-or-nothing;
@@ -219,14 +220,14 @@ Both levels were validated on 2026-12-07 by `phase7g4_release_check.sh`:
   - history semantics (applied corrections only);
   - invoice removal: a held line is no checkpoint, and an approval is one from its approval time;
   - cascade foreign keys.
-- `supabase/tests/phase7g4_mutation_check.sh`: 55 mutants.
-  - 52 are killed by behavioral assertions.
+- `supabase/tests/phase7g4_mutation_check.sh`: 60 mutants.
+  - 57 are killed by behavioral assertions, including seven on the cumulative checkpoint: a rejection resets, a supersession resets, an approved loss or gain resets nothing, an approval resets the other direction, and one checkpoint for both directions.
   - 3 are killed by the review tables' own constraints, and are reported as such:
     - a 31-day window;
     - supersession reaching decided lines;
     - an approval applying the absolute count.
   - A mutant killed only by test setup fails the run.
-- `supabase/tests/phase7g4_race_check.sh`: 8 scenarios and 11 cases on concurrent sessions:
+- `supabase/tests/phase7g4_race_check.sh`: 9 scenarios and 13 cases on concurrent sessions:
   - concurrent approvals;
   - retry replay;
   - approve vs recount, both orders;
@@ -234,7 +235,8 @@ Both levels were validated on 2026-12-07 by `phase7g4_release_check.sh`:
   - exceptional approval vs admin activation, both orders;
   - concurrent held counts;
   - cumulative commit order;
-  - batch vs reject.
+  - batch vs reject;
+  - a rejection vs a new count of the same item there, both orders: serialized, and the new small loss is held either way (no reset).
 - `tests/phase7g4-count-review-integration.test.ts` (7 tests through PostgREST, `supabase/tests/run_phase7g4_count_review_integration.sh`):
   - the deployed four-argument count saves automatic counts and refuses holds;
   - a staff count held with a note, retried idempotently, and visible as their own;

@@ -24,9 +24,12 @@
 --     s is the system quantity at the location when the count is submitted, c the counted
 --     quantity, d = c - s. prior_loss / prior_gain are the gross losses / gains of earlier
 --     AUTO-APPLIED evaluated lines for the same item at the same location, submitted in the 30
---     days before this one (window exclusive at its start) and after the latest approve or
---     reject decision for that item there. Superseding never resets the window. Lines
---     submitted before this migration were never evaluated and never count.
+--     days before this one (window exclusive at its start). Only an APPROVED reconciliation is
+--     a checkpoint, and only for its own direction: losses count from the latest approved loss
+--     line for that item there, gains from the latest approved gain line. A rejection or a
+--     supersession never restarts either sum (post-review refinement of D-2/D-3, 2026-12-09:
+--     rejecting a held line must not let small differences start over). Lines submitted
+--     before this migration were never evaluated and never count.
 --
 --   * Four records stay separate and append-only:
 --       observation   inventory_count_lines            (unchanged, immutable)
@@ -138,7 +141,8 @@ CREATE TABLE public.inventory_count_line_evaluations (
   prior_loss numeric NOT NULL CHECK (prior_loss >= 0),
   prior_gain numeric NOT NULL CHECK (prior_gain >= 0),
   window_start timestamptz NOT NULL,
-  reset_at timestamptz,
+  loss_reset_at timestamptz,
+  gain_reset_at timestamptz,
   prior_line_ids uuid[] NOT NULL,
   counter_note text CHECK (counter_note IS NULL OR (btrim(counter_note) <> '' AND char_length(counter_note) <= 500)),
   location_label_snapshot text NOT NULL,
@@ -224,10 +228,10 @@ CREATE UNIQUE INDEX inventory_count_line_decisions_adjustment_uq
   ON public.inventory_count_line_decisions (applied_adjustment_id) WHERE applied_adjustment_id IS NOT NULL;
 CREATE INDEX inventory_count_line_decisions_request_idx
   ON public.inventory_count_line_decisions (organization_id, request_key) WHERE request_key IS NOT NULL;
--- The latest approve/reject for an item at a location (the cumulative reset).
+-- The approvals of an item at a location (the cumulative checkpoints; rejections never are).
 CREATE INDEX inventory_count_line_decisions_reset_idx
   ON public.inventory_count_line_decisions (organization_id, inventory_item_id, inventory_location_id, decided_at DESC)
-  WHERE decision IN ('approved', 'rejected');
+  WHERE decision = 'approved';
 CREATE INDEX inventory_count_line_decisions_org_decided_idx
   ON public.inventory_count_line_decisions (organization_id, decided_at DESC, id);
 
@@ -347,7 +351,8 @@ RETURNS TABLE (
   prior_loss numeric,
   prior_gain numeric,
   window_start timestamptz,
-  reset_at timestamptz,
+  loss_reset_at timestamptz,
+  gain_reset_at timestamptz,
   prior_line_ids uuid[]
 )
 LANGUAGE plpgsql
@@ -363,16 +368,22 @@ DECLARE
 BEGIN
   window_start := _submitted_at - interval '30 days';
 
-  -- The latest administrator review of this item here restarts the cumulative count.
-  SELECT max(decision.decided_at) INTO reset_at
+  -- Only an approved reconciliation restarts a cumulative sum, and only its own direction:
+  -- an approved loss closes the earlier losses, an approved gain the earlier gains. A
+  -- rejection never does, whoever rejects (the counter, another administrator or the only
+  -- one), and neither does a supersession.
+  SELECT max(decision.decided_at) FILTER (WHERE reviewed.delta < 0),
+         max(decision.decided_at) FILTER (WHERE reviewed.delta > 0)
+  INTO loss_reset_at, gain_reset_at
   FROM public.inventory_count_line_decisions decision
+  JOIN public.inventory_count_line_evaluations reviewed ON reviewed.id = decision.evaluation_id
   WHERE decision.organization_id = _organization_id
     AND decision.inventory_item_id = _inventory_item_id
     AND decision.inventory_location_id = _inventory_location_id
-    AND decision.decision IN ('approved', 'rejected');
+    AND decision.decision = 'approved';
 
-  SELECT coalesce(sum(greatest(-earlier.delta, 0)), 0),
-         coalesce(sum(greatest(earlier.delta, 0)), 0),
+  SELECT coalesce(sum(-earlier.delta) FILTER (WHERE earlier.delta < 0), 0),
+         coalesce(sum(earlier.delta) FILTER (WHERE earlier.delta > 0), 0),
          coalesce(array_agg(earlier.count_line_id ORDER BY earlier.submitted_at, earlier.count_line_id), '{}')
   INTO prior_loss, prior_gain, prior_line_ids
   FROM public.inventory_count_line_evaluations earlier
@@ -382,7 +393,8 @@ BEGIN
     AND earlier.outcome = 'auto_applied'
     AND earlier.submitted_at > window_start
     AND earlier.submitted_at < _submitted_at
-    AND (reset_at IS NULL OR earlier.submitted_at > reset_at);
+    AND ((earlier.delta < 0 AND (loss_reset_at IS NULL OR earlier.submitted_at > loss_reset_at))
+      OR (earlier.delta > 0 AND (gain_reset_at IS NULL OR earlier.submitted_at > gain_reset_at)));
 
   IF _loss >= 3 THEN _codes := _codes || 'L1'::text; END IF;
   IF _loss >= 2 AND _loss >= 0.25 * _system_quantity THEN _codes := _codes || 'L2'::text; END IF;
@@ -630,13 +642,13 @@ BEGIN
     INSERT INTO public.inventory_count_line_evaluations
       (organization_id, count_line_id, count_session_id, inventory_item_id, inventory_location_id,
        submitted_at, counter_role, system_quantity, counted_quantity, delta, outcome, rule_version,
-       rule_codes, prior_loss, prior_gain, window_start, reset_at, prior_line_ids, counter_note,
+       rule_codes, prior_loss, prior_gain, window_start, loss_reset_at, gain_reset_at, prior_line_ids, counter_note,
        location_label_snapshot, applied_adjustment_id)
     VALUES (_organization_id, _line_id, _session_id, _item_ids[_i], _location.id,
        _submitted_at, _role, _previous, _quantities[_i], _quantities[_i] - _previous,
        CASE WHEN _evaluation.held THEN 'held' ELSE 'auto_applied' END, 'count-review-v1',
        _evaluation.rule_codes, _evaluation.prior_loss, _evaluation.prior_gain, _evaluation.window_start,
-       _evaluation.reset_at, _evaluation.prior_line_ids, _notes->>lower(_item_ids[_i]::text),
+       _evaluation.loss_reset_at, _evaluation.gain_reset_at, _evaluation.prior_line_ids, _notes->>lower(_item_ids[_i]::text),
        _location.name, _adjustment_id);
   END LOOP;
 
@@ -1085,7 +1097,7 @@ BEGIN
     WITH lines AS (
       SELECT line.*, NOT item.active AS archived_now, evaluation.id AS evaluation_id, evaluation.outcome,
         evaluation.rule_version, evaluation.rule_codes, evaluation.prior_loss, evaluation.prior_gain,
-        evaluation.window_start, evaluation.reset_at, evaluation.counter_note, evaluation.counter_role,
+        evaluation.window_start, evaluation.loss_reset_at, evaluation.gain_reset_at, evaluation.counter_note, evaluation.counter_role,
         evaluation.location_label_snapshot, evaluation.applied_adjustment_id AS auto_adjustment_id,
         decided.decision, decided.decided_by, decided.decided_at, decided.reason, decided.exceptional_self_approval,
         decided.applied_adjustment_id AS approval_adjustment_id, decided.applied_delta, decided.balance_before,
@@ -1155,7 +1167,8 @@ BEGIN
               'priorLoss', trim_scale(lines.prior_loss),
               'priorGain', trim_scale(lines.prior_gain),
               'windowStart', lines.window_start,
-              'resetAt', lines.reset_at,
+              'lossResetAt', lines.loss_reset_at,
+              'gainResetAt', lines.gain_reset_at,
               'counterNote', lines.counter_note,
               'counterRole', lines.counter_role,
               'locationLabelSnapshot', lines.location_label_snapshot,

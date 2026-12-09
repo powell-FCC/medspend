@@ -1,6 +1,6 @@
 # Phase 7G.4: Counts & Reconciliation — Implementation Specification
 
-- **Status:** IMPLEMENTED on branch `feature/inventory-count-review-7g4` (one PR; not merged, not deployed). The specification below is kept as approved; §13 lists every place the build differs from it, and why.
+- **Status:** IMPLEMENTED on branch `feature/inventory-count-review-7g4` (one PR; not merged, not deployed). The specification below is kept as approved; §13 lists every place the build differs from it, and why. §4 carries the approved post-review refinement R3.1 (2026-12-09): a rejection never restarts the cumulative guard, and an approval restarts only its own direction.
 - **Governing record:** `phase7g0-inventory-operating-model-adr.md` (Phase 7G.0 FINAL — APPROVED, 2026-12-07), §9–10 and D-1/D-2/D-3.
 - **Baseline:** `powell-FCC/medspend` main `1e3c59f`. All file and function references below were read at that commit.
 - **Build location:**
@@ -41,8 +41,9 @@ The evaluation record: exactly one per count line submitted after 7G.4, append-o
 | `rule_codes` | text[] NOT NULL | subset of {L1, L2, Z, G, O, CL, CG}. Empty ⇔ `auto_applied` (CHECK) |
 | `prior_loss` / `prior_gain` | numeric NOT NULL | cumulative inputs (§4), ≥ 0 |
 | `window_start` | timestamptz NOT NULL | `submitted_at − 30 days` |
-| `reset_at` | timestamptz NULL | latest approve/reject `decided_at` for the item×location, or NULL |
-| `prior_line_ids` | uuid[] NOT NULL | the evaluated lines that formed `prior_*` |
+| `loss_reset_at` | timestamptz NULL | latest `decided_at` of an **approved loss** line for the item×location, or NULL (R3.1) |
+| `gain_reset_at` | timestamptz NULL | latest `decided_at` of an **approved gain** line for the item×location, or NULL (R3.1) |
+| `prior_line_ids` | uuid[] NOT NULL | the evaluated lines that formed `prior_*` (each nonzero; unchanged recounts add nothing) |
 | `counter_note` | text NULL | ≤ 500 chars |
 | `location_label_snapshot` | text NOT NULL | location name now. 7G.1 writes the path. The column name is deliberately not "name" |
 | `applied_adjustment_id` | uuid NULL | Set at insert for `auto_applied` (the existing `physical_count` row); NULL for `held`. FK `inventory_adjustments(id)` |
@@ -87,7 +88,7 @@ The decision record: at most one per held line, append-only.
 | `created_at` | timestamptz NOT NULL DEFAULT now() | |
 
 - **Index:** `(organization_id, request_key) WHERE request_key IS NOT NULL` (non-unique: one batch key covers many rows).
-- **Index:** `(organization_id, inventory_item_id, inventory_location_id, decided_at DESC) WHERE decision IN ('approved','rejected')` (reset lookup).
+- **Index:** `(organization_id, inventory_item_id, inventory_location_id, decided_at DESC) WHERE decision = 'approved'` (checkpoint lookup; rejections are never checkpoints, R3.1).
 - A trigger enforces that the referenced evaluation has `outcome = 'held'`.
 
 ### 1.3 Derived review state (no stored status column)
@@ -177,7 +178,7 @@ Changes from today are in **bold**.
 6. For each line in item-id order:
    1. insert the count line (unchanged);
    2. **supersede:** for every *pending* evaluation of the same item and location (from earlier sessions), insert a decision `superseded`, with `decided_by = caller` and `superseded_by_line_id = this line`;
-   3. **evaluate:** `inventory_count_review_evaluate(org, item, location, s, c, _submitted_at)` → `(held, codes, prior_loss, prior_gain, window_start, reset_at, prior_line_ids)` (§3.3, §4);
+   3. **evaluate:** `inventory_count_review_evaluate(org, item, location, s, c, _submitted_at)` → `(held, codes, prior_loss, prior_gain, window_start, loss_reset_at, gain_reset_at, prior_line_ids)` (§3.3, §4);
    4. **if auto:** existing behavior. `inventory_apply_balance_delta(d)`, insert the `physical_count` adjustment, **insert the evaluation `auto_applied` with `applied_adjustment_id`**;
    5. **if held:**
       - `inventory_apply_balance_delta(org, item, location, 0)`: version bump only, no quantity change and **no adjustment row**, so any other open count page goes stale;
@@ -218,30 +219,36 @@ Inputs: `s` (system at submit), `c`, `d = c − s`, and the cumulative terms fro
 For a candidate line with item `i`, location `l`, organization `o` and submission time `t` (the session's `submitted_at`):
 
 - `W = t − interval '30 days'`. The window is **exclusive** at `W` and inclusive up to `t`.
-- `R` = the greatest `decided_at` over decisions with `decision IN ('approved','rejected')` for (`o, i, l`), or NULL.
+- **Checkpoints (R3.1, approved post-review refinement of D-2/D-3, 2026-12-09):**
+  - `R_loss` = the greatest `decided_at` over `approved` decisions for (`o, i, l`) whose evaluated `delta < 0`, or NULL.
+  - `R_gain` = the same over approved lines with `delta > 0`, or NULL.
+  - **Rejections never reset**, whoever rejects (the counter, another Admin, the only Admin). A rejected line changed no stock and is never in P.
   - Superseded decisions **do not** reset.
-  - An approval or rejection resets because an Admin has reviewed that item there.
+  - An approval resets **only its own direction**: the approver reviewed that loss (or gain) with its earlier same-direction history in front of them, not the other direction. The flagged single-Admin exceptional approval is an approval and behaves the same way.
+  - *Before R3.1* a single `R` over approvals **and rejections** reset both directions. The PR #32 review showed one Admin could reject their own held line and restart the guard indefinitely (19 → 12 in four cycles), contradicting D-3.
 - `P` = evaluations `e` where all of the following hold:
   - `e.organization_id = o AND e.inventory_item_id = i AND e.inventory_location_id = l`;
   - `e.outcome = 'auto_applied'`;
   - `e.submitted_at > W AND e.submitted_at < t` (strictly earlier sessions);
-  - `R IS NULL OR e.submitted_at > R`;
+  - `(e.delta < 0 AND (R_loss IS NULL OR e.submitted_at > R_loss)) OR (e.delta > 0 AND (R_gain IS NULL OR e.submitted_at > R_gain))`;
   - `e.rule_version LIKE 'count-review-v%'`. Legacy lines from before 7G.4 have no evaluation and are excluded by construction.
 - `prior_loss = Σ_{e∈P} greatest(0, −e.delta)`; `prior_gain = Σ_{e∈P} greatest(0, e.delta)`.
   - Sums are **gross and directional**: a gain never offsets a loss.
-- **Stored** on the evaluation: `prior_loss`, `prior_gain`, `window_start = W`, `reset_at = R`, `prior_line_ids`.
+- **Stored** on the evaluation: `prior_loss`, `prior_gain`, `window_start = W`, `loss_reset_at = R_loss`, `gain_reset_at = R_gain`, `prior_line_ids`.
 
 ### Scope and properties
 
 - **Scope is item × exact location.** It is not per counter (several people cannot split a loss between them) and not rolled up (7G.1 nesting keeps the same leaf semantics).
-- **Approved lines are not in P**, since they are not `auto_applied`. Their decision resets the window instead.
-- **Rejected lines** changed no stock and reset the window.
+- **Approved lines are not in P**, since they are not `auto_applied`. Their decision closes the earlier lines of the same direction instead.
+- **Rejected lines** changed no stock, are not in P and **reset nothing** (R3.1). The earlier auto-applied lines keep counting until they leave the window.
 - **Pending lines** are not in P. A later count supersedes them.
 
 ### Worked examples (no reviews in between)
 
 - **Steady small losses:** t1 20→19 (auto, P = ∅, prior 0) · t2 19→18 (auto, prior_loss 1, CL: 2 < 3) · t3 18→17 (prior_loss 2, CL: 3 ≥ 3 → **held**).
-- **Reset after review:** an Admin approves t3. Then t4 17→16 has P = ∅ (all earlier lines ≤ R) → auto.
+- **Reset after an approved loss:** another Admin approves t3. Then t4 17→16 has no earlier losses after `R_loss` → auto.
+- **No reset after a rejection:** an Admin (even the counter) rejects t3 instead. Then t4 18→17 still has prior_loss 2 → **held** (CL). Repeating reject-and-recount never moves stock.
+- **Directional:** two small gains auto-apply, then a loss of 3 is approved. A later +1 still has prior_gain 2 → **held** (CG); a later −1 has prior_loss 0 → auto.
 - **Window expiry:** t1 at day 0 −1, t2 at day 29 −1, t3 at day 31 −1. At t3, W = day 1, so P = {t2}, prior_loss 1, CL 2 → auto.
 
 ### Concurrency
@@ -412,7 +419,7 @@ Rollback-only, with `SET CONSTRAINTS ALL IMMEDIATE` before rollback for the defe
   - the three-step nibble;
   - interleaved gains;
   - the window edge at exactly 30 days (excluded) and 30 days − 1 µs (included), using controlled `submitted_at` via separate committed fixtures in the race script, because one transaction shares `now()` (7A.2 lesson);
-  - reset after approve and after reject; no reset after supersede;
+  - an approval resets only its own direction; no reset after a rejection (own, another Admin's, the only Admin's) or a supersede (R3.1);
   - legacy lines excluded;
   - other locations and other items excluded.
 - **Held line effects:**
@@ -430,7 +437,7 @@ Rollback-only, with `SET CONSTRAINTS ALL IMMEDIATE` before rollback for the defe
   - refused when it would go below zero;
   - refused when superseded or already decided;
   - refused at an archived location.
-- **Reject:** no stock change; reset effect.
+- **Reject:** no stock change; no reset effect (R3.1).
 - **Authority:**
   - Staff refused;
   - Admin approving own refused in a two-Admin org;
@@ -486,7 +493,7 @@ Each mutant must be killed. Use `concat()`, never `||`, in mutant specs (the 7B.
 | 15 | Window bound `>` → `>=` |
 | 16 | Prior includes held/approved lines |
 | 17 | Supersede resets the window |
-| 18 | No reset after rejection |
+| 18 | Rejection resets the window (the R3.1 finding); an approval resets both directions; an approval resets neither |
 | 19 | Net instead of gross sums |
 | 20 | Cumulative per counter instead of per item×location |
 | 21 | Counter role exempts admins |
@@ -598,7 +605,7 @@ Not in 7G.4:
 1. Every §10 ADR example and §9.1 boundary passes in SQL, and through the API for at least the eight required examples.
 2. A Staff count of 17 → 0 leaves stock at 17 with "Under review". A different Admin's approval yields 0 with one `physical_count` row linked to the line and a decision row with `balance_before 17 / after 0`.
 3. An Admin's own 17 → 0 is held. In a two-Admin org only the other Admin can approve it. In a single-Admin org it is approvable only through the flagged exception with a reason.
-4. 20→19→18→17 within 30 days holds the third count (CL), and approving it resets the window.
+4. 20→19→18→17 within 30 days holds the third count (CL). Approving it restarts the loss count; rejecting it restarts nothing (R3.1).
 5. Duplicate or concurrent submissions and decisions apply exactly once. All race scenarios pass with no deadlock.
 6. Existing labels, count routes, replays and 7B/7D/7E behavior are unchanged apart from the documented read additions. The old-app compatibility run passes.
 7. The migration postcheck proves zero data change; the mutation suite kills every mutant; the grants audit is clean.
@@ -705,6 +712,18 @@ Each item names the section it departs from, what was built instead, and why. An
     - a generator, `supabase/tests/support/phase7g4_release_generate.mjs`;
     - `tests/phase7g4-release-files.test.ts`, which pins the audited entry-point set and each one's guard.
 17. **§10 pre-merge preview** (Cloudflare preview with a bundle diff) is not part of this PR. It stops at an independently reviewable PR, and deployment waits for the user.
+
+### Review UI
+
+18. **§2 bulk approve refuses a selection that mixes the reviewer's own lines with others'** ("Approve your own counts separately…") instead of skipping the own lines. Found by the PR #32 review. **Why:** nothing is approved that the reviewer did not mean to approve, and an own line can never ride along in a batch; the server refuses own lines anyway.
+
+### Post-review refinement R3.1 (approved by the user, 2026-12-09)
+
+19. **§4 cumulative reset.** This is an approved refinement of ADR D-2/D-3 (ADR §10 "Cumulative reset (R3.1)"), not an unexplained departure.
+    - **Finding:** the independent review of PR #32 at `ee7d8b4` (verdict C) showed an Admin could reject their own held line and restart the cumulative guard, drifting stock with no second person.
+    - **Rule now:** a rejection never restarts the guard, whoever rejects; a supersession never does; an approval restarts only its own direction (`loss_reset_at`, `gain_reset_at` on the evaluation replace `reset_at`). Thresholds and the 30-day window are unchanged.
+    - **Migration change:** the evaluator, the two evaluation columns, the checkpoint index predicate (`decision = 'approved'`), and the `lossResetAt`/`gainResetAt` keys in `get_inventory_count_session` (replacing `resetAt`, which no client read). Nothing has been released, so the migration file itself is corrected.
+    - **Tests:** behavior section 2a (cases A–I, losses and gains, the only Admin), race scenario 9 (rejection vs a new count, both orders), seven reset mutants.
 
 ### Findings outside 7G.4 (not changed here)
 
