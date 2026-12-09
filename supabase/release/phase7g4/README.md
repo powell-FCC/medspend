@@ -124,7 +124,19 @@ After 7G.4 the postcheck lists exactly these 11 client-callable functions that c
 | `submit_inventory_count` (5 args) **new** | active member | lines that fire count-review-v1 are held, not applied |
 | `decide_inventory_count_lines` **new** | owner or admin; never one's own line except the flagged exception | applies only the observed difference; refuses below zero |
 
-Before 7G.4 the set is the first nine rows (with the four-argument submit applying every line). Direct table writes are closed: no client role has `INSERT`, `UPDATE` or `DELETE` on any inventory table (the `grants` rows), so trigger-mediated writes cannot be reached directly either.
+Before 7G.4 the set is the first nine rows (with the four-argument submit applying every line).
+
+**Direct table writes (corrected 2026-12-09).** Client roles *do* hold direct grants on four older inventory tables, inherited from Supabase's default privileges and visible in the `grants` rows:
+- `inventory_items`, `inventory_categories` and `inventory_price_history`: `INSERT`, `UPDATE`, `DELETE` (and `TRUNCATE`) for `anon` and `authenticated`;
+- `inventory_adjustments`: `UPDATE`, `DELETE` (and `TRUNCATE`), no `INSERT`.
+
+These grants are not what keeps stock safe. Row-level security and triggers restrict their use:
+- no policy grants `anon` any write;
+- `inventory_items` and `inventory_categories` have only an owner write policy;
+- `inventory_items.quantity` can only change through an inventory location mutation (`tg_guard_inventory_item_quantity`), and item totals must equal their balances (the deferred `inventory_items_balance_invariant`);
+- `inventory_adjustments` and `inventory_price_history` have no write policy at all, so API writes affect no rows.
+
+The tables that hold stock state themselves, `inventory_location_balances`, `inventory_transfers`, the count tables and both 7G.4 tables, grant clients no write at all. `TRUNCATE` is not governed by RLS. No client path can issue it: PostgREST has no TRUNCATE operation, `pg_graphql` is not installed, and no client-callable function runs it. A separate, coordinated security release removes the client `TRUNCATE` grants after this release's postcheck (see the production runbook). This README's precheck and postcheck pin the grants as they are before that release.
 
 ## Order (SQL Editor)
 
@@ -146,7 +158,7 @@ Run each file as its own query: paste the whole file, run it once, and read the 
    - **STOP on any error.**
 4. **Deploy the application (merge to main).** Not before step 3. Until it deploys, the old app runs safely as described above.
 
-`postcheck.sql` can be run again at any later time. Structure must still match, every integrity row must still read 0, and the `review` rows show how many lines have been held and decided.
+`postcheck.sql` can be run again at any later time. Structure must still match, every integrity row must still read 0, and the `review` rows show how many lines have been held and decided. **Exception:** once the client-TRUNCATE security release has been applied, its `grants` rows for tables whose client grants included `TRUNCATE` no longer match, and the DO block stops there. That difference is expected. Check that release with its own postcheck.
 
 ## Expected differences (precheck → postcheck)
 
