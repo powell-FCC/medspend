@@ -9,8 +9,12 @@
 // was made from. The admin screen resolved the SKU live and, with no listing, fell back to the
 // linked inventory item's SKU label, which posting a later purchase invoice rewrites or clears
 // (the post-order step). A label and a vendor listing SKU looked identical. Now each line says
-// where its SKU came from; listing SKUs (immutable) are the only verified ones, and they stay
-// identical in every status and after invoice posting.
+// where its SKU came from; listing SKUs are the only verified ones, and they stay identical in
+// every status and after invoice posting. That a referenced listing's SKU itself cannot be
+// rewritten is enforced by the database (20261211120000_admin_order_prep_listing_guard.sql)
+// and proven against real Postgres and PostgREST by
+// supabase/tests/admin_order_prep_listing_guard_behavior.sql and
+// supabase/tests/admin_order_prep_release_check.sh.
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -20,6 +24,7 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { copyTextToClipboard } from "../src/lib/clipboard.ts";
 import {
+  INVENTORY_LABEL_NOTE,
   defaultsToOrderPrep,
   formatVendorOrderList,
   groupOrderPrepLines,
@@ -495,12 +500,18 @@ test("each line reports where its SKU came from; only stored listings are verifi
   assert.equal(orderPrepLine(byKey("org-listing+inventory")).kind, "listed");
 });
 
-test("REGRESSION: listing SKUs stay identical through every status and after invoice posting", async () => {
+const HENRY_SCHEIN_LIST =
+  "SKU\tProduct\tPackage\tQuantity\tUnit\n1127149\tGauze sponges 4x4\t200/Pk (not verified)\t2\tpack\n5550001\tElastic wrap 4 in\t12 rolls\t6\troll";
+
+// Fails on the code before this change: there the inventory label carried no source, so the
+// line was neither listed nor marked as a label, and the order list had no package column.
+test("REGRESSION: an approved request keeps its verified SKUs and order list through every status and invoice posting", async () => {
   const before = snapshot();
   try {
     const baseline = await loadLines();
     const baselineGroups = groupOrderPrepLines(baseline.items);
     const baselineHenrySchein = formatVendorOrderList(baselineGroups[0]);
+    assert.equal(baselineHenrySchein, HENRY_SCHEIN_LIST);
     for (const status of [
       "submitted",
       "under_review",
@@ -528,9 +539,14 @@ test("REGRESSION: listing SKUs stay identical through every status and after inv
       );
       // The org listing wins over the (rewritten) inventory label on the same line.
       assert.equal(byKey("org-listing+inventory").vendorSku, "1127149");
-      // The label is never presented as verified, whatever it now says, and never listed.
+      // The label is never presented as verified, whatever it now says, and never listed: it is
+      // marked as an inventory label, or as missing once posting cleared it.
       const label = byKey("inventory-label");
-      assert.notEqual(orderPrepLine(label).kind, "listed", status);
+      const labelLine = orderPrepLine(label);
+      if (label.vendorSku) {
+        assert.equal(label.skuSource, "inventory_label", status);
+        assert.equal(labelLine.kind, "unverified", status);
+      } else assert.equal(labelLine.kind, "no_sku", status);
       // Custom text is kept verbatim in every status.
       assert.equal(
         orderPrepLine(byKey("custom")).name,
@@ -629,22 +645,64 @@ test("groups by verified vendor first, then lines to check, lines needing a vend
   assert.equal(groups[3].lines[1].kind, "no_sku");
 });
 
-test("vendor order lists are exact tab-separated SKU, product, quantity and unit rows", async () => {
+test("vendor order lists are exact tab-separated SKU, product, package, quantity and unit rows", async () => {
   const { items } = await loadLines();
   const [henrySchein, medco, unverified] = groupOrderPrepLines(items);
-  assert.equal(
-    formatVendorOrderList(henrySchein),
-    "SKU\tProduct\tQuantity\tUnit\n1127149\tGauze sponges 4x4\t2\tpack\n5550001\tElastic wrap 4 in\t6\troll",
-  );
-  // Tabs and line breaks inside a product name never break the columns.
+  // A verified catalog package as is; an invoice's package size marked not verified.
+  assert.equal(formatVendorOrderList(henrySchein), HENRY_SCHEIN_LIST);
+  // Tabs and line breaks inside a product name never break the columns; no package is said.
   assert.equal(
     formatVendorOrderList(medco),
-    "SKU\tProduct\tQuantity\tUnit\nMED-TAPE-15\tAthletic tape 1.5 in white\t10\troll",
+    "SKU\tProduct\tPackage\tQuantity\tUnit\nMED-TAPE-15\tAthletic tape 1.5 in white\tPackage not listed\t10\troll",
   );
   // Unverified, unselected and custom lines are never in a list.
-  assert.equal(formatVendorOrderList(unverified), "SKU\tProduct\tQuantity\tUnit");
+  assert.equal(formatVendorOrderList(unverified), "SKU\tProduct\tPackage\tQuantity\tUnit");
   for (const row of formatVendorOrderList(henrySchein).split("\n"))
-    assert.equal(row.split("\t").length, 4);
+    assert.equal(row.split("\t").length, 5);
+});
+
+test("order lists say an unknown unit explicitly and use the adopted listing's verified package", async () => {
+  const before = snapshot();
+  try {
+    // The line was requested without a unit; the requested quantity is never converted.
+    tables.supply_request_items.find((row) => row.id === lineIdOf("catalog-listing"))!.unit = null;
+    // The global listing the organization listing was adopted from now has a verified package.
+    Object.assign(tables.catalog_vendor_products.find((row) => row.id === L_GAUZE_ADOPTED)!, {
+      package_status: "verified",
+      package_quantity: 200,
+      package_unit: "each",
+    });
+    const { items, byKey } = await loadLines();
+    assert.equal(byKey("org-listing+inventory").packageVerified, true);
+    assert.equal(byKey("catalog-listing").packageVerified, true);
+    assert.equal(byKey("other-vendor").packageVerified, false);
+    assert.equal(
+      formatVendorOrderList(groupOrderPrepLines(items)[0]),
+      "SKU\tProduct\tPackage\tQuantity\tUnit\n1127149\tGauze sponges 4x4\t200 each\t2\tpack\n5550001\tElastic wrap 4 in\t12 rolls\t6\tUnit not specified",
+    );
+    const html = render(m.OrderPrepPanel, { items, status: "approved", workflowProfile: "lean" });
+    assert.match(text(html), /6 unit not specified/);
+  } finally {
+    for (const key of Object.keys(tables)) tables[key] = before[key];
+  }
+});
+
+test("an archived inventory item stays readable on its request and is marked archived", async () => {
+  const before = snapshot();
+  try {
+    tables.inventory_items.find((row) => row.id === INV_LABEL)!.active = false;
+    const { byKey } = await loadLines();
+    const item = byKey("inventory-label");
+    assert.equal(item.inventoryArchived, true);
+    assert.equal(item.name, "Ice bags");
+    const line = orderPrepLine(item);
+    assert.equal(line.kind, "unverified");
+    assert.equal(line.note, "Archived inventory item.");
+    assert.match(text(render(m.ReviewSku, { item })), /Archived inventory item/);
+    assert.equal(byKey("catalog-listing").inventoryArchived, false);
+  } finally {
+    for (const key of Object.keys(tables)) tables[key] = before[key];
+  }
 });
 
 test("a custom item keeps the staff description and is never given a SKU or vendor", () => {
@@ -751,11 +809,53 @@ test("copy controls are real buttons, keyboard reachable, announced, and touch-s
     /href="https:\/\/www\.henryschein\.com\/us-en\/medical\/p\/wrap\/5550001" target="_blank" rel="noopener noreferrer"/,
   );
   assert.match(text(html), /opens in a new tab/);
-  // Mobile: rows stack (two columns), desktop gets the compact three-column row.
+  // The vendor page link is an icon with a 44px target on mobile and an accessible name.
   assert.match(
     html,
-    /grid-cols-\[minmax\(0,1fr\)_auto\] [^"]*sm:grid-cols-\[minmax\(9rem,auto\)_minmax\(0,1fr\)_5\.5rem\]/,
+    /<a href="https:[^"]+" target="_blank" rel="noopener noreferrer" class="[^"]*min-h-11 min-w-11[^"]*sm:min-h-8/,
   );
+  // The order list button says what it copies.
+  assert.match(html, /tab-separated SKU, product, package, quantity and unit/);
+});
+
+test("Order Prep rows are compact: one line per product on desktop, details inline, no repeated notes", async () => {
+  const { items } = await loadLines();
+  const html = render(m.OrderPrepPanel, { items, status: "approved", workflowProfile: "lean" });
+  const rows = html.match(/<li data-testid="order-prep-line"[\s\S]*?<\/li>/g) ?? [];
+  assert.equal(rows.length, 7);
+  for (const row of rows) {
+    // Mobile: SKU and quantity share the first line, the product wraps below. Desktop: one
+    // three-column row with no vertical padding beyond the 32px controls.
+    assert.match(
+      row,
+      /class="grid grid-cols-\[minmax\(0,1fr\)_auto\] items-center gap-x-3 px-3 py-1 text-sm sm:grid-cols-\[12rem_minmax\(0,1fr\)_auto\]"/,
+    );
+    // Reading order is SKU, product, quantity (CSS order only lifts the quantity on mobile).
+    assert.ok(row.indexOf("<p ") < row.indexOf('data-testid="order-prep-qty"'));
+    assert.match(row, /class="order-1 whitespace-nowrap text-right sm:order-none"/);
+    // Name, manufacturer, package and note share one paragraph; at most one note line.
+    assert.equal((row.match(/<p /g) ?? []).length, 1);
+    assert.ok((row.match(/data-testid="order-prep-note"/g) ?? []).length <= 1);
+  }
+  const plain = text(html);
+  // The inventory-label explanation is said once, by its group, not on every row.
+  assert.equal(plain.split(INVENTORY_LABEL_NOTE).length - 1, 1);
+  assert.match(plain, /may have changed after later invoices were processed/);
+  assert.match(plain, /Ice bags · last invoiced from Henry Schein/);
+  assert.match(plain, /Gauze sponges 4x4 · Dukal · Pkg 200\/Pk \(not verified\)/);
+  assert.match(plain, /Elastic wrap 4 in · Medline · Pkg 12 rolls/);
+  assert.doesNotMatch(plain, /Custom request: no catalog product/);
+});
+
+test("a copy failure message floats below its button and never moves the row", () => {
+  const copy = read("src/components/admin/supply-requests/CopyButton.tsx");
+  assert.match(copy, /className="relative inline-flex items-center"/);
+  assert.match(copy, /"absolute top-full z-10 mt-1 whitespace-nowrap/);
+  assert.match(copy, /messageAlign === "end" \? "right-0" : "left-0"/);
+  const panel = read("src/components/admin/supply-requests/OrderPrepPanel.tsx");
+  assert.match(panel, /messageAlign="end"/);
+  // No clipping container around rows, so the floating message stays visible.
+  assert.doesNotMatch(panel, /overflow-hidden/);
 });
 
 test("the review list shows a copyable SKU beside each verified SKU and marks labels unverified", async () => {
@@ -765,7 +865,7 @@ test("the review list shows a copyable SKU beside each verified SKU and marks la
   assert.doesNotMatch(text(verified), /not verified/);
   const label = render(m.ReviewSku, { item: byKey("inventory-label") });
   assert.match(text(label), /Inventory label ICE-77/);
-  assert.match(text(label), /\(not verified\)/);
+  assert.match(text(label), /\(not verified; may have changed after later invoices\)/);
   const missing = render(m.ReviewSku, { item: byKey("no-listing") });
   assert.match(text(missing), /No verified vendor SKU/);
 });
@@ -904,7 +1004,7 @@ test("only an active Owner or Admin of the organization can load the admin reque
   assert.ok(all[0].items.every((item) => item.vendorSku !== "OTHER-ORG-SKU"));
 });
 
-test("Order Prep adds no server function, table access, migration or staff route", () => {
+test("Order Prep adds no server function or staff route; its one migration is the listing guard", () => {
   const route = read("src/routes/_authenticated/supply-requests.tsx");
   assert.doesNotMatch(route, /order-prep|OrderPrep/);
   const staffFiles = [
@@ -915,9 +1015,12 @@ test("Order Prep adds no server function, table access, migration or staff route
     .map(read)
     .join("\n");
   assert.doesNotMatch(staffFiles, /OrderPrep|order-prep/);
-  // No database change: the newest migration is still the released security migration.
+  // The only database change is the listing guard, right after the released security migration.
   const migrations = readdirSync(join(root, "supabase/migrations"))
     .filter((name) => name.endsWith(".sql"))
     .sort();
-  assert.equal(migrations.at(-1), "20261210120000_security_revoke_client_truncate.sql");
+  assert.deepEqual(migrations.slice(-2), [
+    "20261210120000_security_revoke_client_truncate.sql",
+    "20261211120000_admin_order_prep_listing_guard.sql",
+  ]);
 });

@@ -8,7 +8,8 @@ import type { RequestWorkflowProfile } from "./workflow-profiles.ts";
 export type OrderPrepLineKind =
   // A verified vendor SKU: the vendor listing this line stores.
   | "listed"
-  // Only an inventory item's SKU label; it may have changed since the request was made.
+  // Only an inventory item's SKU label: not a vendor SKU, and invoice posting may have changed
+  // it since the request was made.
   | "unverified"
   // A product or product group with no vendor listing chosen yet.
   | "vendor_not_selected"
@@ -24,6 +25,10 @@ export type OrderPrepLine = {
   quantity: number;
   unit: string | null;
   packageDisplay: string | null;
+  // packageDisplay is a verified catalog package (never guessed or converted).
+  packageVerified: boolean;
+  // The line's inventory item is archived.
+  archived: boolean;
   manufacturer: string | null;
   vendorName: string | null;
   sku: string | null;
@@ -73,14 +78,22 @@ function intentNote(item: SupplyRequestItemViewModel): string | null {
   }
 }
 
+export const INVENTORY_LABEL_NOTE =
+  "Inventory label, not a verified vendor SKU. It may have changed after later invoices were processed; confirm it with the vendor.";
+
 export function orderPrepLine(item: SupplyRequestItemViewModel): OrderPrepLine {
+  const packageDisplay = clean(item.packageDisplay);
+  const archived = Boolean(item.inventoryArchived);
   const base = {
     id: item.id,
     quantity: item.quantity,
     unit: clean(item.unit),
-    packageDisplay: clean(item.packageDisplay),
+    packageDisplay,
+    packageVerified: Boolean(item.packageVerified && packageDisplay),
+    archived,
     manufacturer: clean(item.manufacturer),
   };
+  const archivedNote = archived ? "Archived inventory item." : null;
   if (isCustom(item)) {
     return {
       ...base,
@@ -90,7 +103,8 @@ export function orderPrepLine(item: SupplyRequestItemViewModel): OrderPrepLine {
       vendorName: null,
       sku: null,
       listingUrl: null,
-      note: "Custom request: no catalog product, vendor or SKU yet.",
+      // The group says it once: no catalog product, vendor or SKU yet.
+      note: null,
     };
   }
   const sku = clean(item.vendorSku);
@@ -103,7 +117,7 @@ export function orderPrepLine(item: SupplyRequestItemViewModel): OrderPrepLine {
       vendorName,
       sku,
       listingUrl: safeListingUrl(item.listingUrl),
-      note: intentNote(item),
+      note: intentNote(item) ?? archivedNote,
     };
   }
   if (sku && item.skuSource === "inventory_label") {
@@ -114,7 +128,8 @@ export function orderPrepLine(item: SupplyRequestItemViewModel): OrderPrepLine {
       vendorName,
       sku,
       listingUrl: null,
-      note: "Inventory label, not a verified vendor listing. Confirm the SKU with the vendor.",
+      // The group explains inventory labels once (INVENTORY_LABEL_NOTE).
+      note: archivedNote,
     };
   }
   const flexibleWithoutListing =
@@ -132,7 +147,7 @@ export function orderPrepLine(item: SupplyRequestItemViewModel): OrderPrepLine {
       ? item.substitutionPolicy === "concept_only"
         ? `No product chosen${item.conceptName ? ` from ${item.conceptName}` : ""}. Choose a product and vendor.`
         : "No vendor listing chosen. Choose the vendor before ordering."
-      : "No vendor SKU on file for this product.",
+      : (archivedNote ?? "No vendor SKU on file."),
   };
 }
 
@@ -172,8 +187,7 @@ export function groupOrderPrepLines(
       key: "unverified",
       kind: "unverified",
       title: "Check SKU before ordering",
-      description:
-        "These SKUs come from inventory labels, not a vendor listing, and are not included in vendor order lists.",
+      description: `${INVENTORY_LABEL_NOTE} Not included in vendor order lists.`,
       lines: unverified,
     });
   if (needsVendor.length)
@@ -202,15 +216,33 @@ const cell = (value: string) =>
     .replace(/\s{2,}/g, " ")
     .trim();
 
-export const ORDER_LIST_HEADER = ["SKU", "Product", "Quantity", "Unit"] as const;
+export const ORDER_LIST_HEADER = ["SKU", "Product", "Package", "Quantity", "Unit"] as const;
+export const PACKAGE_NOT_LISTED = "Package not listed";
+export const UNIT_NOT_SPECIFIED = "Unit not specified";
+
+// The package a line's quantity counts, as text: a verified catalog package as is; any other
+// package text on file marked "(not verified)"; otherwise said explicitly. Never guessed,
+// converted or multiplied into the quantity.
+export function orderListPackage(line: OrderPrepLine): string {
+  if (!line.packageDisplay) return PACKAGE_NOT_LISTED;
+  return line.packageVerified ? line.packageDisplay : `${line.packageDisplay} (not verified)`;
+}
+
+// The requested unit exactly as stored; an explicit marker when there is none.
+export function orderListUnit(line: OrderPrepLine): string {
+  return line.unit ?? UNIT_NOT_SPECIFIED;
+}
 
 // One vendor's ordering list as tab-separated text: a header row, then one row per line with a
-// verified SKU, in request order. Lines without a verified SKU are never included.
+// verified SKU, in request order: SKU, product, package, quantity (as requested) and unit.
+// Lines without a verified SKU are never included.
 export function formatVendorOrderList(group: OrderPrepGroup): string {
   const rows = group.lines
     .filter((line) => line.kind === "listed" && line.sku)
     .map((line) =>
-      [line.sku!, line.name, String(line.quantity), line.unit ?? ""].map(cell).join("\t"),
+      [line.sku!, line.name, orderListPackage(line), String(line.quantity), orderListUnit(line)]
+        .map(cell)
+        .join("\t"),
     );
   return [ORDER_LIST_HEADER.join("\t"), ...rows].join("\n");
 }

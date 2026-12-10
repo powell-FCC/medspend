@@ -297,7 +297,7 @@ export function ReviewSku({ item }: { item: AdminSupplyRequestViewModel["items"]
   if (!line.sku)
     return (
       <p data-testid="review-no-sku" className="text-xs leading-5 text-[#8c4b1f]">
-        No verified vendor SKU
+        No verified vendor SKU{line.archived ? " · Archived inventory item" : ""}
       </p>
     );
   return (
@@ -314,7 +314,12 @@ export function ReviewSku({ item }: { item: AdminSupplyRequestViewModel["items"]
         label={`Copy SKU ${line.sku} for ${line.name}`}
         copiedMessage={`Copied SKU ${line.sku}`}
       />
-      {line.kind === "unverified" && <span className="text-[#8c4b1f]">(not verified)</span>}
+      {line.kind === "unverified" && (
+        <span className="text-[#8c4b1f]">
+          (not verified; may have changed after later invoices)
+        </span>
+      )}
+      {line.archived && <span className="text-[#8c4b1f]">· Archived inventory item</span>}
     </div>
   );
 }

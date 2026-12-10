@@ -111,6 +111,7 @@ type InventoryRequestIdentityRow = {
   manufacturer: string | null;
   vendor_name: string | null;
   sku: string | null;
+  active?: boolean;
 };
 
 export async function requireMembership(context: { supabase: any; userId: string }, organizationId: string) {
@@ -230,7 +231,7 @@ export async function loadRequestItems(
     const [catalogResult, inventoryResult, vendorResult, identityResult, certificationResult] = await Promise.all([
       catalogPromise,
       // Staff cannot read inventory_items directly; this returns display fields only
-      // (active items, plus archived ones for owners), as the table policies did before.
+      // (active items, plus archived ones for owners and, for requested items, admins).
       inventoryItemIds.length
         ? db.rpc("get_supply_request_inventory_identities", {
             _organization_id: organizationId,
@@ -289,18 +290,29 @@ export async function loadRequestItems(
         ),
       ),
     );
-    const adoptedListingUrlById = new Map<string, string | null>();
+    type AdoptedListingRow = Pick<
+      CatalogRequestIdentityRow,
+      | "id"
+      | "listing_url"
+      | "package_status"
+      | "package_quantity"
+      | "package_unit"
+      | "package_description"
+    >;
+    const adoptedListingById = new Map<string, AdoptedListingRow>();
     if (adoptedListingIds.length) {
       const adopted = await db
         .from("catalog_vendor_products")
-        .select("id,listing_url")
+        .select("id,listing_url,package_status,package_quantity,package_unit,package_description")
         .in("id", adoptedListingIds);
       if (adopted.error) throw new Error(adopted.error.message);
-      for (const row of (adopted.data ?? []) as Array<{ id: string; listing_url: string | null }>)
-        adoptedListingUrlById.set(row.id, row.listing_url ?? null);
+      for (const row of (adopted.data ?? []) as AdoptedListingRow[])
+        adoptedListingById.set(row.id, row);
     }
-    const listingUrlOf = (id: string | null | undefined) =>
-      id ? (catalogById.get(id)?.listing_url ?? adoptedListingUrlById.get(id) ?? null) : null;
+    const adoptedListingOf = (id: string | null | undefined): AdoptedListingRow | null =>
+      id ? (catalogById.get(id) ?? adoptedListingById.get(id) ?? null) : null;
+    const verifiedPackageOf = (listing: AdoptedListingRow | null | undefined) =>
+      listing?.package_status === "verified" ? trustedRequestPackage(listing) : null;
 
     for (const row of requestItemRows) {
       const product = row.products as { name: string; unit_of_measure: string | null; manufacturer: string | null; pack_size: string | null; catalog_product_id?: string | null } | null;
@@ -322,6 +334,14 @@ export async function loadRequestItems(
       const vendorProduct = row.vendor_product_id ? vendorById.get(row.vendor_product_id) : undefined;
       const vendor = Array.isArray(vendorProduct?.vendor) ? vendorProduct.vendor[0] : vendorProduct?.vendor;
       const catalogVendor = Array.isArray(catalogIdentity?.vendor) ? catalogIdentity.vendor[0] : catalogIdentity?.vendor;
+      // A verified catalog package first (the line's own listing, or the one its organization
+      // listing was adopted from); otherwise the package text on file, marked not verified.
+      const verifiedPackage = catalogIdentity
+        ? verifiedPackageOf(catalogIdentity)
+        : verifiedPackageOf(adoptedListingOf(vendorProduct?.catalog_vendor_product_id));
+      const unverifiedPackage = catalogIdentity
+        ? trustedRequestPackage(catalogIdentity)
+        : (vendorProduct?.package_size ?? product?.pack_size ?? null);
       const items = byRequest.get(row.supply_request_id) ?? [];
       items.push({
         id: row.id,
@@ -359,8 +379,8 @@ export async function loadRequestItems(
         manufacturer: product?.manufacturer ?? exactCatalogProduct?.manufacturer ?? catalogProduct?.manufacturer ?? inventory?.manufacturer ?? null,
         vendorName: vendor?.name ?? catalogVendor?.name ?? inventory?.vendor_name ?? null,
         vendorSku: vendorProduct?.vendor_sku ?? catalogIdentity?.vendor_sku ?? inventory?.sku ?? null,
-        // Where vendorSku came from. A listing SKU is the line's own stored listing and never
-        // changes after submission; an inventory label is rewritten by later invoice posting.
+        // Where vendorSku came from. A requested listing's SKU never changes (database guard,
+        // 20261211120000); an inventory label is rewritten by later invoice posting.
         skuSource: vendorProduct?.vendor_sku
           ? "organization_listing"
           : catalogIdentity?.vendor_sku
@@ -369,13 +389,13 @@ export async function loadRequestItems(
               ? "inventory_label"
               : null,
         listingUrl: vendorProduct?.vendor_sku
-          ? listingUrlOf(vendorProduct.catalog_vendor_product_id)
+          ? (adoptedListingOf(vendorProduct.catalog_vendor_product_id)?.listing_url ?? null)
           : catalogIdentity?.vendor_sku
             ? (catalogIdentity.listing_url ?? null)
             : null,
-        packageDisplay: catalogIdentity
-          ? trustedRequestPackage(catalogIdentity)
-          : vendorProduct?.package_size ?? product?.pack_size ?? null,
+        packageDisplay: verifiedPackage ?? unverifiedPackage,
+        packageVerified: verifiedPackage !== null,
+        inventoryArchived: inventory?.active === false,
       });
       byRequest.set(row.supply_request_id, items);
     }

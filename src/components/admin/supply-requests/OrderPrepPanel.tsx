@@ -52,9 +52,9 @@ function OrderPrepGroupSection({ group }: { group: OrderPrepGroup }) {
       aria-labelledby={headingId}
       data-testid="order-prep-group"
       data-group-kind={group.kind}
-      className="overflow-hidden rounded-md border border-[#dfe5eb]"
+      className="rounded-md border border-[#dfe5eb]"
     >
-      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[#dfe5eb] bg-[#edf1f5] px-3 py-1.5">
+      <header className="flex flex-wrap items-center justify-between gap-2 rounded-t-md border-b border-[#dfe5eb] bg-[#edf1f5] px-3 py-1.5">
         <div className="min-w-0">
           <h4
             id={headingId}
@@ -72,14 +72,15 @@ function OrderPrepGroupSection({ group }: { group: OrderPrepGroup }) {
         {group.kind === "vendor" && listed > 0 && (
           <CopyButton
             text={formatVendorOrderList(group)}
-            label={`Copy ${group.title} order list: ${listed} item${listed === 1 ? "" : "s"}, tab-separated SKU, product, quantity and unit`}
+            label={`Copy ${group.title} order list: ${listed} item${listed === 1 ? "" : "s"}, tab-separated SKU, product, package, quantity and unit`}
+            messageAlign="end"
             copiedMessage={`Copied ${group.title} order list, ${listed} item${listed === 1 ? "" : "s"}`}
           >
             Copy order list
           </CopyButton>
         )}
       </header>
-      <ul className="divide-y divide-[#e6ebf0] bg-white">
+      <ul className="divide-y divide-[#e6ebf0] rounded-b-md bg-white">
         {group.lines.map((line) => (
           <OrderPrepRow key={line.id} line={line} />
         ))}
@@ -88,15 +89,23 @@ function OrderPrepGroupSection({ group }: { group: OrderPrepGroup }) {
   );
 }
 
+// One compact row per line. Desktop: SKU and copy | product with its details on one line |
+// quantity and unit. Mobile: SKU, copy and quantity on the first line, the product below.
+// Reading order is always SKU, product, quantity; CSS order only moves the quantity up on mobile.
 function OrderPrepRow({ line }: { line: OrderPrepLine }) {
-  const details = [line.manufacturer, line.packageDisplay].filter(Boolean).join(" · ");
+  const details = [
+    line.manufacturer,
+    line.packageDisplay &&
+      `Pkg ${line.packageDisplay}${line.packageVerified ? "" : " (not verified)"}`,
+    line.kind === "unverified" && line.vendorName && `last invoiced from ${line.vendorName}`,
+  ].filter(Boolean);
   return (
     <li
       data-testid="order-prep-line"
       data-line-kind={line.kind}
-      className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 px-3 py-2 text-sm sm:grid-cols-[minmax(9rem,auto)_minmax(0,1fr)_5.5rem] sm:items-center"
+      className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 px-3 py-1 text-sm sm:grid-cols-[12rem_minmax(0,1fr)_auto]"
     >
-      <div className="col-span-2 flex min-w-0 items-center gap-1 sm:col-span-1">
+      <div className="flex min-w-0 items-center gap-1">
         {line.sku ? (
           <>
             <code
@@ -113,53 +122,58 @@ function OrderPrepRow({ line }: { line: OrderPrepLine }) {
               label={`Copy SKU ${line.sku} for ${line.name}`}
               copiedMessage={`Copied SKU ${line.sku}`}
             />
+            {line.listingUrl && (
+              <a
+                href={line.listingUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-md text-[#1f5d99] hover:bg-[#f0f3f6] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f56600] sm:min-h-8 sm:min-w-8"
+              >
+                <ExternalLink aria-hidden="true" className="size-4" />
+                <span className="sr-only">
+                  Open vendor page for {line.name} (opens in a new tab)
+                </span>
+              </a>
+            )}
           </>
         ) : (
           <span
             data-testid="order-prep-no-sku"
-            className="rounded bg-[#f3f5f7] px-1.5 py-0.5 text-xs font-medium text-[#697687]"
+            className="inline-flex min-h-8 items-center rounded bg-[#f3f5f7] px-1.5 text-xs font-medium text-[#697687]"
           >
             {line.kind === "custom" ? "Custom · no SKU" : "No verified SKU"}
           </span>
         )}
       </div>
-      <div className="min-w-0">
-        <p className="font-medium leading-5 text-[#293e55] [overflow-wrap:anywhere]">{line.name}</p>
-        {details && (
-          <p className="text-xs leading-5 text-[#697687] [overflow-wrap:anywhere]">{details}</p>
-        )}
-        {line.kind === "unverified" && line.vendorName && (
-          <p className="text-xs leading-5 text-[#697687] [overflow-wrap:anywhere]">
-            Last invoiced vendor: {line.vendorName}
-          </p>
+      <p className="order-2 col-span-2 min-w-0 pb-1 leading-5 [overflow-wrap:anywhere] sm:order-none sm:col-span-1 sm:py-1">
+        <span className="font-medium text-[#293e55]">{line.name}</span>
+        {details.length > 0 && (
+          <span data-testid="order-prep-details" className="text-xs text-[#697687]">
+            {" · "}
+            {details.join(" · ")}
+          </span>
         )}
         {line.note && (
-          <p
+          <span
+            data-testid="order-prep-note"
             className={
-              "text-xs leading-5 " + (line.kind === "listed" ? "text-[#526174]" : "text-[#8c4b1f]")
+              "block text-xs " + (line.kind === "listed" ? "text-[#526174]" : "text-[#8c4b1f]")
             }
           >
             {line.note}
-          </p>
+          </span>
         )}
-        {line.listingUrl && (
-          <a
-            href={line.listingUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="mt-0.5 inline-flex min-h-11 items-center gap-1 text-xs font-medium text-[#1f5d99] underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f56600] sm:min-h-0"
-          >
-            Open vendor page<span className="sr-only"> for {line.name} (opens in a new tab)</span>
-            <ExternalLink aria-hidden="true" className="size-3" />
-          </a>
-        )}
-      </div>
-      <div className="text-right">
+      </p>
+      <div className="order-1 whitespace-nowrap text-right sm:order-none">
         <span className="sr-only">Quantity </span>
         <span data-testid="order-prep-qty" className="font-semibold tabular-nums text-[#293e55]">
           {line.quantity}
         </span>
-        {line.unit && <span className="ml-1 text-xs text-[#697687]">{line.unit}</span>}
+        <span
+          className={"ml-1 text-xs " + (line.unit ? "text-[#697687]" : "italic text-[#8c4b1f]")}
+        >
+          {line.unit ?? "unit not specified"}
+        </span>
       </div>
     </li>
   );

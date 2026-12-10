@@ -11,6 +11,7 @@ export function CopyButton({
   copiedMessage,
   children,
   className = "",
+  messageAlign = "start",
 }: {
   text: string;
   // Accessible name, e.g. "Copy SKU 1234567 for Gauze sponges".
@@ -20,6 +21,8 @@ export function CopyButton({
   // Visible text; omit for an icon-only button.
   children?: React.ReactNode;
   className?: string;
+  // Which edge the failure message lines up with; "end" for a button at the right edge.
+  messageAlign?: "start" | "end";
 }) {
   const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -39,7 +42,8 @@ export function CopyButton({
 
   const copied = state === "copied";
   return (
-    <span className="inline-flex items-center gap-1">
+    // The failure message floats below the button, so showing it never moves the row.
+    <span className="relative inline-flex items-center">
       <button
         type="button"
         onClick={() => void copy()}
@@ -63,7 +67,12 @@ export function CopyButton({
       <span
         role="status"
         aria-live="polite"
-        className={state === "failed" ? "text-xs text-[#a83340]" : "sr-only"}
+        className={
+          state === "failed"
+            ? "absolute top-full z-10 mt-1 whitespace-nowrap rounded border border-[#f0c4ca] bg-white px-1.5 py-0.5 text-xs text-[#a83340] shadow-sm " +
+              (messageAlign === "end" ? "right-0" : "left-0")
+            : "sr-only"
+        }
       >
         {copied ? copiedMessage : state === "failed" ? "Copy failed. Select the text instead." : ""}
       </span>

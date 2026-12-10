@@ -68,6 +68,12 @@ export type SupplyRequestItemViewModel = {
   skuSource?: RequestSkuSource | null;
   listingUrl?: string | null;
   packageDisplay?: string | null;
+  // True only for a verified package of the line's own catalog listing, or of the catalog
+  // listing its organization listing was adopted from (frozen once requested). Other package
+  // text (an invoice's package size, a source-only description) is shown as not verified.
+  packageVerified?: boolean;
+  // The line's inventory item is archived (shown to owners and admins only).
+  inventoryArchived?: boolean;
   // Phase 7F.2 request intent (null / absent on legacy lines).
   substitutionPolicy?: SubstitutionPolicy | null;
   catalogProductId?: string | null;
