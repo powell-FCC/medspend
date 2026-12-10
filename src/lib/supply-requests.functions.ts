@@ -87,6 +87,7 @@ type CatalogRequestIdentityRow = {
   id: string;
   catalog_product_id: string | null;
   vendor_sku: string;
+  listing_url?: string | null;
   package_status: string;
   package_quantity: number | null;
   package_unit: string | null;
@@ -98,6 +99,7 @@ type CatalogRequestIdentityRow = {
 type VendorRequestIdentityRow = {
   id: string;
   vendor_sku: string;
+  catalog_vendor_product_id?: string | null;
   package_size: string | null;
   vendor: { name: string } | Array<{ name: string }> | null;
 };
@@ -181,7 +183,7 @@ export async function loadRequestItems(
     const catalogPromise: Promise<{ data: unknown; error: { message: string } | null }> =
       catalogVendorProductIds.length
         ? Promise.resolve(db.from("catalog_vendor_products")
-          .select("id,catalog_product_id,vendor_sku,package_status,package_quantity,package_unit,package_description,product:catalog_products!catalog_vendor_products_catalog_product_id_fkey(name,manufacturer),vendor:catalog_vendors!catalog_vendor_products_catalog_vendor_id_fkey(name)")
+          .select("id,catalog_product_id,vendor_sku,listing_url,package_status,package_quantity,package_unit,package_description,product:catalog_products!catalog_vendor_products_catalog_product_id_fkey(name,manufacturer),vendor:catalog_vendors!catalog_vendor_products_catalog_vendor_id_fkey(name)")
           .in("id", catalogVendorProductIds))
         : Promise.resolve({ data: [], error: null });
     // Only flexible lines (a stored policy) need catalog facts; legacy lines add no call.
@@ -237,7 +239,7 @@ export async function loadRequestItems(
         : Promise.resolve({ data: [], error: null }),
       vendorProductIds.length
         ? db.from("vendor_products")
-          .select("id,vendor_sku,package_size,vendor:vendors!vendor_products_vendor_org_fk(name)")
+          .select("id,vendor_sku,package_size,catalog_vendor_product_id,vendor:vendors!vendor_products_vendor_org_fk(name)")
           .eq("organization_id", organizationId)
           .in("id", vendorProductIds)
         : Promise.resolve({ data: [], error: null }),
@@ -276,6 +278,29 @@ export async function loadRequestItems(
     const inventoryById = new Map<string, InventoryRequestIdentityRow>(
       ((inventoryResult.data ?? []) as InventoryRequestIdentityRow[]).map((row) => [row.id, row]),
     );
+    // Admin Order Prep: the public product page of an organization listing comes only from the
+    // global listing it was adopted from (a verified link), never from a SKU pattern or a name.
+    const adoptedListingIds = Array.from(
+      new Set(
+        Array.from(vendorById.values()).flatMap((row) =>
+          row.catalog_vendor_product_id && !catalogById.has(row.catalog_vendor_product_id)
+            ? [row.catalog_vendor_product_id]
+            : [],
+        ),
+      ),
+    );
+    const adoptedListingUrlById = new Map<string, string | null>();
+    if (adoptedListingIds.length) {
+      const adopted = await db
+        .from("catalog_vendor_products")
+        .select("id,listing_url")
+        .in("id", adoptedListingIds);
+      if (adopted.error) throw new Error(adopted.error.message);
+      for (const row of (adopted.data ?? []) as Array<{ id: string; listing_url: string | null }>)
+        adoptedListingUrlById.set(row.id, row.listing_url ?? null);
+    }
+    const listingUrlOf = (id: string | null | undefined) =>
+      id ? (catalogById.get(id)?.listing_url ?? adoptedListingUrlById.get(id) ?? null) : null;
 
     for (const row of requestItemRows) {
       const product = row.products as { name: string; unit_of_measure: string | null; manufacturer: string | null; pack_size: string | null; catalog_product_id?: string | null } | null;
@@ -334,6 +359,20 @@ export async function loadRequestItems(
         manufacturer: product?.manufacturer ?? exactCatalogProduct?.manufacturer ?? catalogProduct?.manufacturer ?? inventory?.manufacturer ?? null,
         vendorName: vendor?.name ?? catalogVendor?.name ?? inventory?.vendor_name ?? null,
         vendorSku: vendorProduct?.vendor_sku ?? catalogIdentity?.vendor_sku ?? inventory?.sku ?? null,
+        // Where vendorSku came from. A listing SKU is the line's own stored listing and never
+        // changes after submission; an inventory label is rewritten by later invoice posting.
+        skuSource: vendorProduct?.vendor_sku
+          ? "organization_listing"
+          : catalogIdentity?.vendor_sku
+            ? "catalog_listing"
+            : inventory?.sku
+              ? "inventory_label"
+              : null,
+        listingUrl: vendorProduct?.vendor_sku
+          ? listingUrlOf(vendorProduct.catalog_vendor_product_id)
+          : catalogIdentity?.vendor_sku
+            ? (catalogIdentity.listing_url ?? null)
+            : null,
         packageDisplay: catalogIdentity
           ? trustedRequestPackage(catalogIdentity)
           : vendorProduct?.package_size ?? product?.pack_size ?? null,

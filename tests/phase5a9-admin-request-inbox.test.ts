@@ -96,7 +96,10 @@ test("staff update projection preserves public decisions without exposing privat
 test("detail renders every item with trustworthy identity, while legacy lines retain their fallback", () => {
   assert.match(detail, /aria-label="Requested items"/);
   assert.match(detail, /request.items.map/);
-  for (const property of ["name", "quantity", "manufacturer", "vendorName", "vendorSku", "packageDisplay"]) assert.match(detail, new RegExp("item\\." + property));
+  for (const property of ["name", "quantity", "manufacturer", "vendorName", "packageDisplay"]) assert.match(detail, new RegExp("item\\." + property));
+  // Admin Order Prep: the SKU renders through ReviewSku (verified listing SKU with copy, an
+  // inventory label marked unverified, or an explicit missing SKU).
+  assert.match(detail, /<ReviewSku item=\{item\} \/>/);
   assert.match(detail, /requestItemIsCustom\(item\)/);
   assert.doesNotMatch(detail, /item\.(?:productId|inventoryItemId|vendorProductId|catalogVendorProductId)\}/);
   assert.match(server, /id: `legacy:\$\{request.id\}`/);
