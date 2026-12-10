@@ -53,15 +53,37 @@ RETURNS uuid LANGUAGE sql SECURITY DEFINER AS $$
 
 -- A complete count of a location as the current user: every countable item at the version
 -- on the page, with quantities overridden by item id.
+-- Phase 7G.4: lines count-review-v1 holds are approved straight after the count by a
+-- different administrator of the same organization (owner 001, or admin 002 when the owner
+-- counted; 005 in organization B), so this suite still reads applied corrections.
 CREATE FUNCTION pg_temp.count(_organization uuid, _location uuid, _overrides jsonb, _key text)
-RETURNS jsonb LANGUAGE sql AS $$
-  SELECT public.submit_inventory_count(_organization, _location, (
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE
+  _summary jsonb;
+  _caller text := current_setting('request.jwt.claim.sub', true);
+  _approver uuid;
+  _held uuid[];
+BEGIN
+  _summary := public.submit_inventory_count(_organization, _location, (
     SELECT jsonb_agg(jsonb_build_object(
         'inventoryItemId', item->>'inventoryItemId',
         'observedVersion', (item->>'version')::bigint,
         'countedQuantity', coalesce(_overrides->>(item->>'inventoryItemId'), item->>'quantity')))
-    FROM jsonb_array_elements(public.get_inventory_count_location(_organization, _location)->'items') item), _key)
-$$;
+    FROM jsonb_array_elements(public.get_inventory_count_location(_organization, _location)->'items') item), _key, '{}'::jsonb);
+  IF (_summary->>'heldCount')::int > 0 AND NOT (_summary->>'replayed')::boolean THEN
+    _approver := CASE
+      WHEN _organization = '7b200000-0000-4000-8000-000000000102' THEN '7b200000-0000-4000-8000-000000000005'::uuid
+      WHEN _caller = '7b200000-0000-4000-8000-000000000001' THEN '7b200000-0000-4000-8000-000000000002'::uuid
+      ELSE '7b200000-0000-4000-8000-000000000001'::uuid END;
+    PERFORM pg_temp.as_user(_approver);
+    SELECT array_agg((queued->>'countLineId')::uuid) INTO _held
+    FROM jsonb_array_elements(public.list_inventory_count_review_queue(_organization)->'rows') queued
+    WHERE queued->>'countSessionId' = _summary->>'sessionId';
+    PERFORM public.decide_inventory_count_lines(_organization, _held, 'approve', NULL, false, 'phase7b2-approve-' || _key);
+    PERFORM pg_temp.as_user(_caller::uuid);
+  END IF;
+  RETURN _summary;
+END $$;
 
 -- Every page of the history for the current user, following the keyset cursor.
 CREATE FUNCTION pg_temp.all_pages(_organization uuid, _limit integer, _location uuid DEFAULT NULL,
@@ -237,14 +259,15 @@ SELECT pg_temp.assert(
   (SELECT array_agg(key ORDER BY key COLLATE "C") FROM jsonb_object_keys(
      public.get_inventory_count_session('7b200000-0000-4000-8000-000000000101', pg_temp.sid('mixed'))) key)
   = ARRAY['changedCount', 'correctionSummary', 'countedBy', 'countedByName', 'lineCount', 'lines', 'locationActive',
-          'locationId', 'locationName', 'sessionId', 'submittedAt'],
-  'session detail keys');
+          'locationId', 'locationName', 'observedDifferenceCount', 'reviewSummary', 'sessionId', 'submittedAt'],
+  'session detail keys (7G.4 adds observedDifferenceCount and reviewSummary)');
 SELECT pg_temp.assert(
   (SELECT array_agg(DISTINCT key COLLATE "C" ORDER BY key COLLATE "C") FROM jsonb_array_elements(
      public.get_inventory_count_session('7b200000-0000-4000-8000-000000000101', pg_temp.sid('mixed'))->'lines') line,
      jsonb_object_keys(line) key)
-  = ARRAY['countedQuantity', 'delta', 'inventoryItemId', 'itemArchivedNow', 'name', 'previousQuantity', 'sku', 'unit'],
-  'session line keys');
+  = ARRAY['countLineId', 'countedQuantity', 'delta', 'inventoryItemId', 'itemArchivedNow', 'name', 'observedDelta',
+          'previousQuantity', 'review', 'sku', 'unit'],
+  'session line keys (7G.4 adds countLineId, observedDelta and review)');
 SELECT pg_temp.assert(
   (SELECT array_agg(DISTINCT key COLLATE "C" ORDER BY key COLLATE "C") FROM jsonb_array_elements(
      public.get_inventory_count_session('7b200000-0000-4000-8000-000000000101', pg_temp.sid('mixed'))->'correctionSummary') unit,
@@ -492,7 +515,8 @@ INSERT INTO phase7b2_values VALUES
   ('matched_detail', public.get_inventory_count_session('7b200000-0000-4000-8000-000000000101', pg_temp.sid('matched'))),
   ('former_detail', public.get_inventory_count_session('7b200000-0000-4000-8000-000000000101', pg_temp.sid('former')));
 RESET ROLE;
-SELECT pg_temp.assert(pg_temp.val('mixed_detail') - 'lines' - 'submittedAt' - 'correctionSummary' = jsonb_build_object(
+SELECT pg_temp.assert(pg_temp.val('mixed_detail') - 'lines' - 'submittedAt' - 'correctionSummary'
+  - 'observedDifferenceCount' - 'reviewSummary' = jsonb_build_object(
   'sessionId', pg_temp.sid('mixed'), 'locationId', pg_temp.loc('cabinet'), 'locationName', 'Cabinet', 'locationActive', true,
   'countedBy', '7b200000-0000-4000-8000-000000000003', 'countedByName', 'Sam Staff', 'lineCount', 6, 'changedCount', 5),
   'mixed header');
@@ -544,7 +568,14 @@ SELECT pg_temp.assert(NOT EXISTS (
          OR adjustment.reason <> 'Physical count' OR adjustment.adjustment_amount <> line.delta
          OR adjustment.inventory_item_id <> line.inventory_item_id
          OR adjustment.inventory_location_id <> line.inventory_location_id
-         OR adjustment.created_by <> session.counted_by OR adjustment.created_at <> session.submitted_at)),
+         -- 7G.4: a held line's adjustment is written by its approver, when approved.
+         OR (NOT EXISTS (SELECT 1 FROM public.inventory_count_line_decisions decided
+                         WHERE decided.count_line_id = line.id AND decided.decision = 'approved')
+             AND (adjustment.created_by <> session.counted_by OR adjustment.created_at <> session.submitted_at))
+         OR (EXISTS (SELECT 1 FROM public.inventory_count_line_decisions decided
+                     WHERE decided.count_line_id = line.id AND decided.decision = 'approved'
+                       AND (decided.applied_adjustment_id <> adjustment.id OR decided.decided_by <> adjustment.created_by
+                            OR decided.decided_at <> adjustment.created_at))))),
   'every real count line has its matching physical_count adjustment');
 SELECT pg_temp.assert(
   (SELECT count(*) FROM public.inventory_adjustments adjustment

@@ -346,11 +346,12 @@ test("Counts joins the Inventory workspace and storage locations; Unassigned has
     "locations",
     "replenishment",
     "counts",
+    "review",
     "activity",
   ]);
   assert.match(
     read("src/routes/_authenticated/inventory.index.tsx"),
-    /z\s*\.enum\(\["overview", "items", "locations", "replenishment", "counts", "activity"\]\)/,
+    /z\s*\.enum\(\["overview", "items", "locations", "replenishment", "counts", "review", "activity"\]\)/,
   );
   assert.match(
     read("src/routes/_authenticated/inventory.locations.$locationId.tsx"),

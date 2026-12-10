@@ -1,0 +1,198 @@
+// Phase 7G.4 count review: what the review queue shows and how a decision is described.
+// count-review-v1 holds a count line for an administrator when any rule fires; these labels
+// explain each rule in plain words. The database is the only place the rule is decided.
+import type { CountReviewRuleCode } from "@/inventory/count";
+
+export const COUNT_REVIEW_RULE_VERSION = "count-review-v1";
+
+export const COUNT_REVIEW_RULES: Record<CountReviewRuleCode, string> = {
+  L1: "Loss of 3 or more",
+  L2: "Loss of 2 or more and at least 25% of the recorded quantity",
+  Z: "Counted to zero from 2 or more",
+  G: "Gain of 3 or more",
+  O: "Stock found where the system had none",
+  CL: "Losses of 3 or more here in 30 days",
+  CG: "Gains of 3 or more here in 30 days",
+};
+
+export function countReviewRuleLabel(code: string): string {
+  return COUNT_REVIEW_RULES[code as CountReviewRuleCode] ?? code;
+}
+
+export interface CountReviewMovement {
+  kind: "adjustment" | "transfer_in" | "transfer_out";
+  reason: string | null;
+  quantity: string;
+  at: string;
+}
+
+export interface CountReviewQueueRow {
+  countLineId: string;
+  countSessionId: string;
+  inventoryItemId: string;
+  itemName: string;
+  sku: string | null;
+  unit: string;
+  itemArchivedNow: boolean;
+  inventoryLocationId: string;
+  locationName: string;
+  locationLabelSnapshot: string;
+  systemQuantity: string;
+  countedQuantity: string;
+  difference: string;
+  ruleVersion: string;
+  ruleCodes: CountReviewRuleCode[];
+  priorLoss: string;
+  priorGain: string;
+  counterNote: string | null;
+  countedBy: string;
+  countedByName: string;
+  counterRole: string;
+  submittedAt: string;
+  isOwnSubmission: boolean;
+  exceptionEligible: boolean;
+  currentQuantity: string;
+  currentVersion: number;
+  projectedQuantity: string;
+  wouldGoBelowZero: boolean;
+  recentMovements: CountReviewMovement[];
+}
+
+export interface CountReviewQueue {
+  rows: CountReviewQueueRow[];
+  otherAdministratorCount: number;
+}
+
+export interface CountReviewSummary {
+  pending: number;
+  pendingLocations: number;
+  ownPending: number;
+  otherAdministratorCount: number;
+}
+
+export interface CountReviewHistoryRow {
+  decisionId: string;
+  decision: "approved" | "rejected" | "superseded";
+  decidedAt: string;
+  decidedBy: string;
+  decidedByName: string;
+  reason: string | null;
+  exceptional: boolean;
+  appliedDelta: string | null;
+  balanceBefore: string | null;
+  balanceAfter: string | null;
+  countLineId: string;
+  countSessionId: string;
+  supersededBySessionId: string | null;
+  inventoryItemId: string;
+  itemName: string;
+  unit: string;
+  inventoryLocationId: string;
+  locationName: string;
+  systemQuantity: string;
+  countedQuantity: string;
+  difference: string;
+  ruleCodes: CountReviewRuleCode[];
+  countedBy: string;
+  countedByName: string;
+  submittedAt: string;
+}
+
+export interface CountDecisionResult {
+  replayed: boolean;
+  decision: "approve" | "reject";
+  exceptional: boolean;
+  lines: Array<{
+    countLineId: string;
+    decision: "approved" | "rejected";
+    appliedDelta?: string;
+    balanceBefore?: string;
+    balanceAfter?: string;
+  }>;
+}
+
+export const EXCEPTIONAL_REASON_MIN = 10;
+export const REVIEW_REASON_MAX = 500;
+
+// What an approve or reject of these rows needs before it is sent. Own counts need another
+// administrator; the only administrator may approve their own counts one at a time as an
+// exceptional, flagged approval with a reason.
+export type ApprovalPlan =
+  | { kind: "normal" }
+  | { kind: "exceptional" }
+  | { kind: "blocked"; reason: string };
+
+export function approvalPlan(rows: CountReviewQueueRow[]): ApprovalPlan {
+  if (rows.length === 0) return { kind: "blocked", reason: "Choose at least one count." };
+  const own = rows.filter((row) => row.isOwnSubmission);
+  if (own.length === 0) {
+    const negative = rows.find((row) => row.wouldGoBelowZero);
+    if (negative)
+      return {
+        kind: "blocked",
+        reason: `Recount needed: approving ${negative.itemName} at ${negative.locationName} would go below zero.`,
+      };
+    return { kind: "normal" };
+  }
+  if (own.length !== rows.length)
+    return {
+      kind: "blocked",
+      reason: "Approve your own counts separately from other people's.",
+    };
+  if (!own.every((row) => row.exceptionEligible))
+    return {
+      kind: "blocked",
+      reason: "Another administrator must approve your own counts.",
+    };
+  if (rows.some((row) => row.wouldGoBelowZero))
+    return { kind: "blocked", reason: "Recount needed: approving would go below zero." };
+  return { kind: "exceptional" };
+}
+
+export function exceptionalReasonError(reason: string): string | null {
+  const text = reason.trim();
+  if (text.length < EXCEPTIONAL_REASON_MIN)
+    return `Explain why in at least ${EXCEPTIONAL_REASON_MIN} characters.`;
+  if (text.length > REVIEW_REASON_MAX) return `Use at most ${REVIEW_REASON_MAX} characters.`;
+  return null;
+}
+
+// Versions the approver saw, so an approval refuses if stock moved since the queue loaded.
+export function expectedVersions(rows: CountReviewQueueRow[]): Record<string, number> {
+  return Object.fromEntries(rows.map((row) => [row.countLineId, row.currentVersion]));
+}
+
+export type ReviewErrorKind =
+  | "already_decided"
+  | "stock_changed"
+  | "recount_needed"
+  | "forbidden"
+  | "other";
+
+export function reviewErrorKind(message: string): ReviewErrorKind {
+  if (message.includes("no longer awaiting review") || message.includes("not awaiting review"))
+    return "already_decided";
+  if (message.includes("changed since you opened the review")) return "stock_changed";
+  if (message.includes("Recount needed")) return "recount_needed";
+  if (message.includes("Forbidden")) return "forbidden";
+  return "other";
+}
+
+export function newReviewRequestKey(): string {
+  return typeof crypto !== "undefined" && "randomUUID" in crypto
+    ? `review-${crypto.randomUUID()}`
+    : `review-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+export const myReviewStateLabel: Record<string, string> = {
+  pending: "Waiting for review",
+  approved: "Approved",
+  rejected: "Recount requested",
+  superseded: "Replaced by a later count",
+};
+
+export const decisionLabel: Record<CountReviewHistoryRow["decision"], string> = {
+  approved: "Approved",
+  rejected: "Recount requested",
+  superseded: "Replaced by a later count",
+};

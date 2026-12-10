@@ -338,11 +338,12 @@ BEGIN
   PERFORM pg_temp.assert((SELECT array_agg(key ORDER BY key) FROM jsonb_object_keys(_page) key) = ARRAY['items', 'location'],
     'page has only location and items');
   PERFORM pg_temp.assert((SELECT array_agg(key ORDER BY key) FROM jsonb_object_keys(_page->'location') key)
-    = ARRAY['id', 'lastCountedAt', 'name'], 'location fields');
+    = ARRAY['id', 'lastCountedAt', 'name', 'pendingReviewCount'], 'location fields (7G.4 adds pendingReviewCount)');
   FOR _item IN SELECT value FROM jsonb_array_elements(_page->'items') LOOP
     PERFORM pg_temp.assert((SELECT array_agg(key ORDER BY key) FROM jsonb_object_keys(_item) key)
-      = ARRAY['archived', 'inventoryItemId', 'manufacturer', 'name', 'quantity', 'sku', 'unit', 'version'],
-      'item fields are exactly the staff-safe set');
+      = ARRAY['archived', 'inventoryItemId', 'manufacturer', 'name', 'quantity', 'reviewSince', 'reviewState',
+              'sku', 'underReview', 'unit', 'version'],
+      'item fields are exactly the staff-safe set (7G.4 adds the review state)');
   END LOOP;
   PERFORM pg_temp.assert(position('Secret Vendor' IN _page::text) = 0 AND position('9.87' IN _page::text) = 0
     AND position('3.21' IN _page::text) = 0, 'no vendor or price leaks into the page');
@@ -364,9 +365,30 @@ $check_page$;
 INSERT INTO phase7a2_values VALUES ('before_invalid', pg_temp.state('7a200000-0000-4000-8000-000000000101'));
 SET LOCAL ROLE authenticated;
 SELECT pg_temp.as_user('7a200000-0000-4000-8000-000000000003');
+-- Phase 7G.4: counts go through the review-aware submission. Lines that count-review-v1
+-- holds are then approved by the owner (a different administrator from the counting staff
+-- member), so the 7A.2 balance, ledger and checkpoint behavior below is still exercised end
+-- to end. The summary returned is the submission's own (held lines are not "changed").
 CREATE FUNCTION pg_temp.submit(_lines jsonb, _key text, _location uuid DEFAULT NULL)
-RETURNS jsonb LANGUAGE sql AS $$
-  SELECT public.submit_inventory_count('7a200000-0000-4000-8000-000000000101', coalesce(_location, pg_temp.loc('cabinet')), _lines, _key) $$;
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE
+  _summary jsonb;
+  _caller text := current_setting('request.jwt.claim.sub', true);
+  _held uuid[];
+BEGIN
+  _summary := public.submit_inventory_count('7a200000-0000-4000-8000-000000000101',
+    coalesce(_location, pg_temp.loc('cabinet')), _lines, _key, '{}'::jsonb);
+  IF (_summary->>'heldCount')::int > 0 AND NOT (_summary->>'replayed')::boolean THEN
+    PERFORM pg_temp.as_user('7a200000-0000-4000-8000-000000000001');
+    SELECT array_agg((queued->>'countLineId')::uuid) INTO _held
+    FROM jsonb_array_elements(public.list_inventory_count_review_queue('7a200000-0000-4000-8000-000000000101')->'rows') queued
+    WHERE queued->>'countSessionId' = _summary->>'sessionId';
+    PERFORM public.decide_inventory_count_lines('7a200000-0000-4000-8000-000000000101', _held, 'approve', NULL, false,
+      'phase7a2-approve-' || _key);
+    PERFORM pg_temp.as_user(_caller::uuid);
+  END IF;
+  RETURN _summary;
+END $$;
 SELECT pg_temp.expect_error($$SELECT pg_temp.submit('[]', 'bad-1')$$, 'A count must include every item at the location');
 SELECT pg_temp.expect_error($$SELECT pg_temp.submit(NULL, 'bad-2')$$, 'A count must include every item at the location');
 SELECT pg_temp.expect_error($$SELECT pg_temp.submit(pg_temp.lines(pg_temp.val('page1')), '  ')$$, 'A count request key is required');
@@ -460,7 +482,9 @@ DECLARE
 BEGIN
   SELECT * INTO _session FROM public.inventory_count_sessions WHERE id = (_summary->>'sessionId')::uuid;
   PERFORM pg_temp.assert(_summary->>'locationName' = 'Cabinet A' AND (_summary->>'lineCount')::int = 4
-    AND (_summary->>'changedCount')::int = 3 AND NOT (_summary->>'replayed')::boolean, 'summary');
+    AND (_summary->>'changedCount')::int = 1 AND (_summary->>'heldCount')::int = 2
+    AND (_summary->>'differenceCount')::int = 3 AND NOT (_summary->>'replayed')::boolean,
+    'summary (7G.4: -3 and +3 from zero were held, then approved; +0.5 applied at once)');
   PERFORM pg_temp.assert(_session.counted_by = '7a200000-0000-4000-8000-000000000003'
     AND _session.inventory_location_id = _cab AND _session.line_count = 4 AND _session.changed_count = 3
     AND _session.idempotency_key = 'count-1' AND _session.request_hash ~ '^[0-9a-f]{64}$', 'session actor, location, counts');
@@ -484,8 +508,11 @@ BEGIN
     AND pg_temp.qty('7a200000-0000-4000-8000-000000000502', _cab) = 2.75
     AND pg_temp.qty('7a200000-0000-4000-8000-000000000503', _cab) = 3
     AND pg_temp.qty('7a200000-0000-4000-8000-000000000504', _cab) = 5.5, 'location balances are the counted values');
+  -- 7G.4: a held line moves the version at submission and again when it is approved.
   PERFORM pg_temp.assert(NOT EXISTS (SELECT 1 FROM jsonb_each_text(_versions) v
-    WHERE pg_temp.ver(v.key::uuid, _cab) <> v.value::bigint + 1), 'every counted balance version moved by one, unchanged included');
+    WHERE pg_temp.ver(v.key::uuid, _cab) <> v.value::bigint
+      + CASE WHEN v.key IN ('7a200000-0000-4000-8000-000000000501', '7a200000-0000-4000-8000-000000000503') THEN 2 ELSE 1 END),
+    'every counted balance version moved, unchanged included');
 
   -- Organization totals move by the deltas only.
   PERFORM pg_temp.assert(pg_temp.total('7a200000-0000-4000-8000-000000000501') = (_before->>'tape')::numeric - 3
@@ -501,10 +528,12 @@ BEGIN
     WHERE line.count_session_id = _session.id
       AND adjustment.source_type = 'physical_count' AND adjustment.reason = 'Physical count'
       AND adjustment.adjustment_amount = line.delta AND adjustment.inventory_item_id = line.inventory_item_id
-      AND adjustment.inventory_location_id = _cab AND adjustment.created_by = '7a200000-0000-4000-8000-000000000003'
-      AND adjustment.created_at = _session.submitted_at
+      AND adjustment.inventory_location_id = _cab
+      AND CASE WHEN line.inventory_item_id IN ('7a200000-0000-4000-8000-000000000501', '7a200000-0000-4000-8000-000000000503')
+               THEN adjustment.created_by = '7a200000-0000-4000-8000-000000000001' AND adjustment.created_at > _session.submitted_at
+               ELSE adjustment.created_by = '7a200000-0000-4000-8000-000000000003' AND adjustment.created_at = _session.submitted_at END
       AND adjustment.new_quantity = adjustment.previous_quantity + adjustment.adjustment_amount) = 4,
-    'four physical_count adjustments, one per line, zero delta included');
+    'four physical_count adjustments, one per line, zero delta included (held lines by their approver)');
   PERFORM pg_temp.assert(EXISTS (SELECT 1 FROM public.inventory_adjustments
     WHERE inventory_item_id = '7a200000-0000-4000-8000-000000000502' AND source_type = 'physical_count' AND adjustment_amount = 0),
     'zero-delta checkpoint exists in the ledger');
@@ -621,8 +650,8 @@ BEGIN
     'active item confirmed at zero stays countable');
   PERFORM pg_temp.assert(NOT ('7a200000-0000-4000-8000-000000000504' = ANY (pg_temp.page_ids(_page))),
     'archived item counted down to zero drops off');
-  PERFORM pg_temp.assert((pg_temp.val('count2')->>'changedCount')::int = 2 AND (pg_temp.val('count2')->>'lineCount')::int = 5,
-    'second count summary');
+  PERFORM pg_temp.assert((pg_temp.val('count2')->>'changedCount')::int = 0 AND (pg_temp.val('count2')->>'heldCount')::int = 2
+    AND (pg_temp.val('count2')->>'lineCount')::int = 5, 'second count summary (7G.4: both zeroing lines held, then approved)');
   PERFORM pg_temp.assert(_page->'location'->>'lastCountedAt' IS NOT NULL, 'last counted time reported');
 END
 $check_after_count2$;

@@ -2,6 +2,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/integrations/supabase/types";
 import type { InventoryLocationBalance, InventoryStatus } from "@/types/inventory";
 import type {
+  CountSessionLine,
   ActivityCursor,
   CountFreshness,
   CountFreshnessRow,
@@ -281,6 +282,21 @@ export async function listCountHistoryPage(
   };
 }
 
+// Phase 7G.4 review detail of one count line (absent from a pre-7G.4 server).
+function countLineReview(line: Record<string, unknown>) {
+  const review = line.review as Record<string, unknown> | undefined;
+  if (!review) return {};
+  const decision = review.decision as Record<string, unknown> | null;
+  return {
+    observedDelta: Number(line.observedDelta ?? line.delta),
+    reviewState: review.state as CountSessionLine["reviewState"],
+    reviewRuleCodes: (review.ruleCodes as string[] | null) ?? [],
+    reviewDecidedByName: (decision?.decidedByName as string | undefined) ?? null,
+    reviewReason: (decision?.reason as string | null | undefined) ?? null,
+    reviewExceptional: Boolean(decision?.exceptional),
+  };
+}
+
 export async function getCountSession(
   db: Db,
   organizationId: string,
@@ -312,6 +328,7 @@ export async function getCountSession(
       countedQuantity: Number(line.countedQuantity),
       delta: Number(line.delta),
       itemArchivedNow: line.itemArchivedNow as boolean,
+      ...countLineReview(line),
     })),
   };
 }

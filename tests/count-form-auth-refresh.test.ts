@@ -97,7 +97,8 @@ const viewModule = await bundle("src/components/count/CountLocationView.tsx", "v
   "@/hooks/use-active-org": `export const useActiveOrg = () => ({ active: { role: "staff" } });`,
   "@/lib/inventory-count.functions": `
     export const getCountLocationFn = async () => { throw new Error("not called"); };
-    export const submitCountFn = async () => { throw new Error("not called"); };`,
+    export const submitCountFn = async () => { throw new Error("not called"); };
+    export const previewCountFn = async () => { throw new Error("not called"); };`,
   "@/components/count/InventoryCountForm": `
     import { createElement } from "react";
     export const InventoryCountForm = (props) => {

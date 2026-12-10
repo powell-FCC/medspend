@@ -4,7 +4,7 @@ import { useServerFn } from "@tanstack/react-start";
 import { useState } from "react";
 import { useActiveOrg } from "@/hooks/use-active-org";
 import { countErrorKind, nextPinnedCountPage, type PinnedCountPage } from "@/inventory/count";
-import { getCountLocationFn, submitCountFn } from "@/lib/inventory-count.functions";
+import { getCountLocationFn, previewCountFn, submitCountFn } from "@/lib/inventory-count.functions";
 import { InventoryCountForm } from "@/components/count/InventoryCountForm";
 import { CountUnavailable } from "@/components/count/CountUnavailable";
 import { StaffErrorState, StaffListSkeleton } from "@/components/staff/StaffStates";
@@ -24,6 +24,7 @@ export function CountLocationView({
   const { active } = useActiveOrg();
   const getPage = useServerFn(getCountLocationFn);
   const submit = useServerFn(submitCountFn);
+  const preview = useServerFn(previewCountFn);
   const query = useQuery({
     queryKey: ["count-location", organizationId, locationId],
     queryFn: () => getPage({ data: { organizationId, locationId } }),
@@ -71,9 +72,10 @@ export function CountLocationView({
     <InventoryCountForm
       key={next.loadedAt}
       page={next.page}
-      onSubmit={(lines, requestKey) =>
-        submit({ data: { organizationId, locationId, lines, requestKey } })
+      onSubmit={(lines, requestKey, lineNotes) =>
+        submit({ data: { organizationId, locationId, lines, requestKey, lineNotes } })
       }
+      onPreview={(lines) => preview({ data: { organizationId, locationId, lines } })}
       onReload={reload}
       onDone={() => navigate({ to: "/count" })}
       onBack={() => navigate({ to: home })}

@@ -10,6 +10,7 @@ import {
 } from "@/components/ui/table";
 import {
   COUNT_HISTORY_EXPLAINER,
+  countLineReviewLabel,
   displayUnit,
   formatCorrectionSummary,
   formatCountDateTime,
@@ -24,7 +25,7 @@ import { CorrectionBadge } from "./CountHistoryTable";
 // Counted is what was on hand, Correction is the difference. Item name, SKU and unit are as
 // they were at count time; "Archived now" is today's state only.
 export function CountSessionView({ session }: { session: CountSessionDetail }) {
-  const { changed, unchanged } = splitCountLines(session.lines);
+  const { changed, notApplied, unchanged } = splitCountLines(session.lines);
   return (
     <div className="space-y-6" data-testid="count-session">
       <header className="space-y-4">
@@ -69,6 +70,23 @@ export function CountSessionView({ session }: { session: CountSessionDetail }) {
         )}
       </section>
 
+      {notApplied.length > 0 && (
+        <section
+          aria-labelledby="count-not-applied"
+          className="space-y-2"
+          data-testid="not-applied"
+        >
+          <h2 id="count-not-applied" className="text-lg font-semibold">
+            Differences not applied
+          </h2>
+          <p className="text-sm text-muted-foreground">
+            These differences were held for an administrator's review. Stock changes only when one
+            is approved.
+          </p>
+          <CountLines lines={notApplied} label="Differences not applied" showObserved />
+        </section>
+      )}
+
       {unchanged.length > 0 && (
         <section aria-labelledby="count-no-change">
           <details open={changed.length === 0} className="space-y-2">
@@ -89,7 +107,17 @@ export function CountSessionView({ session }: { session: CountSessionDetail }) {
   );
 }
 
-function CountLines({ lines, label }: { lines: CountSessionLine[]; label: string }) {
+function CountLines({
+  lines,
+  label,
+  showObserved = false,
+}: {
+  lines: CountSessionLine[];
+  label: string;
+  showObserved?: boolean;
+}) {
+  const shown = (line: CountSessionLine) =>
+    showObserved ? (line.observedDelta ?? line.delta) : line.delta;
   return (
     <div className="rounded-xl border bg-card">
       <ul className="divide-y md:hidden" aria-label={label}>
@@ -102,9 +130,10 @@ function CountLines({ lines, label }: { lines: CountSessionLine[]; label: string
             </p>
             <p className="text-sm tabular-nums">
               Recorded {formatQuantity(line.previousQuantity)} · Counted{" "}
-              {formatQuantity(line.countedQuantity)} · Correction{" "}
-              <span className="font-semibold">{formatSignedQuantity(line.delta)}</span>
+              {formatQuantity(line.countedQuantity)} · {showObserved ? "Difference" : "Correction"}{" "}
+              <span className="font-semibold">{formatSignedQuantity(shown(line))}</span>
             </p>
+            <ReviewNote line={line} />
           </li>
         ))}
       </ul>
@@ -122,7 +151,9 @@ function CountLines({ lines, label }: { lines: CountSessionLine[]; label: string
               <TableHead>Unit</TableHead>
               <TableHead className="text-right">Recorded</TableHead>
               <TableHead className="text-right">Counted</TableHead>
-              <TableHead className="text-right">Correction</TableHead>
+              <TableHead className="text-right">
+                {showObserved ? "Difference" : "Correction"}
+              </TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -130,6 +161,7 @@ function CountLines({ lines, label }: { lines: CountSessionLine[]; label: string
               <TableRow key={line.inventoryItemId}>
                 <TableCell>
                   <ItemName line={line} />
+                  <ReviewNote line={line} />
                 </TableCell>
                 <TableCell className="whitespace-nowrap font-mono text-xs">
                   {line.sku || "—"}
@@ -142,7 +174,7 @@ function CountLines({ lines, label }: { lines: CountSessionLine[]; label: string
                   {formatQuantity(line.countedQuantity)}
                 </TableCell>
                 <TableCell className="text-right font-semibold tabular-nums">
-                  {formatSignedQuantity(line.delta)}
+                  {formatSignedQuantity(shown(line))}
                 </TableCell>
               </TableRow>
             ))}
@@ -150,6 +182,22 @@ function CountLines({ lines, label }: { lines: CountSessionLine[]; label: string
         </Table>
       </div>
     </div>
+  );
+}
+
+// Review state of a line that went to an administrator (nothing for automatic lines).
+function ReviewNote({ line }: { line: CountSessionLine }) {
+  const label = line.reviewState ? countLineReviewLabel[line.reviewState] : undefined;
+  if (!label) return null;
+  return (
+    <p className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+      <Badge variant={line.reviewState === "approved" ? "secondary" : "outline"}>{label}</Badge>
+      {line.reviewExceptional && <Badge variant="destructive">Exceptional self-approval</Badge>}
+      {line.reviewDecidedByName && line.reviewState !== "superseded" && (
+        <span>by {line.reviewDecidedByName}</span>
+      )}
+      {line.reviewReason && <span className="break-words">“{line.reviewReason}”</span>}
+    </p>
   );
 }
 

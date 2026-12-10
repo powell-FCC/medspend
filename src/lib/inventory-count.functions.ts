@@ -3,7 +3,14 @@ import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { assertInventoryOwner as assertOwner } from "@/inventory/owner-access";
 import { replaceLocationLabels } from "@/inventory/workspace-reads";
-import type { CountPage, CountSummary, LabelResolution } from "@/inventory/count";
+import {
+  MAX_COUNT_NOTE,
+  type CountPage,
+  type CountPreview,
+  type CountSummary,
+  type LabelResolution,
+  type MyCountReview,
+} from "@/inventory/count";
 
 // Phase 7A.2 physical counts. Every call goes through a SECURITY DEFINER function that
 // checks membership itself and returns staff-safe fields only; nothing here reads inventory
@@ -66,6 +73,12 @@ export const getCountLocationFn = createServerFn({ method: "POST" })
     return page as unknown as CountPage;
   });
 
+// Phase 7G.4: the count goes through the 5-argument call, which may hold large differences
+// for an administrator's review and keeps optional counter notes ({ itemId: note }).
+const countNotes = z
+  .record(uuid, z.string().max(MAX_COUNT_NOTE))
+  .refine((notes) => Object.keys(notes).length <= 1000);
+
 export const submitCountFn = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((value: unknown) =>
@@ -75,6 +88,7 @@ export const submitCountFn = createServerFn({ method: "POST" })
         locationId: uuid,
         lines: z.array(countLine).min(1).max(1000),
         requestKey: z.string().trim().min(1).max(200),
+        lineNotes: countNotes.default({}),
       })
       .parse(value),
   )
@@ -84,9 +98,49 @@ export const submitCountFn = createServerFn({ method: "POST" })
       _inventory_location_id: data.locationId,
       _lines: data.lines,
       _idempotency_key: data.requestKey,
+      _line_notes: data.lineNotes,
     });
     if (error) throw new Error(error.message);
     return result as unknown as CountSummary;
+  });
+
+// What count-review-v1 predicts for these quantities now. Read-only; the save decides.
+export const previewCountFn = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((value: unknown) =>
+    z
+      .object({
+        organizationId: uuid,
+        locationId: uuid,
+        lines: z.array(countLine).min(1).max(1000),
+      })
+      .parse(value),
+  )
+  .handler(async ({ data, context }): Promise<CountPreview> => {
+    const { data: result, error } = await context.supabase.rpc("preview_inventory_count", {
+      _organization_id: data.organizationId,
+      _inventory_location_id: data.locationId,
+      _lines: data.lines,
+    });
+    if (error) throw new Error(error.message);
+    return result as unknown as CountPreview;
+  });
+
+// A member's own held counts and what happened to them (staff-safe).
+export const listMyCountReviewsFn = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((value: unknown) =>
+    z
+      .object({ organizationId: uuid, limit: z.number().int().min(1).max(100).default(20) })
+      .parse(value),
+  )
+  .handler(async ({ data, context }): Promise<MyCountReview[]> => {
+    const { data: rows, error } = await context.supabase.rpc("list_my_inventory_count_reviews", {
+      _organization_id: data.organizationId,
+      _limit: data.limit,
+    });
+    if (error) throw new Error(error.message);
+    return (rows ?? []) as unknown as MyCountReview[];
   });
 
 // Owners: QR labels.

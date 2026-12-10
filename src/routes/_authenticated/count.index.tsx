@@ -5,6 +5,7 @@ import { useCallback } from "react";
 import { useActiveOrg } from "@/hooks/use-active-org";
 import { listCountableLocationsFn } from "@/lib/inventory-count.functions";
 import { CountLocationPicker } from "@/components/count/CountLocationPicker";
+import { MyCountReviews } from "@/components/count/MyCountReviews";
 import { QrScannerView } from "@/components/count/QrScanner";
 import { useQrScanner } from "@/count/use-qr-scanner";
 
@@ -60,6 +61,7 @@ function CountHome() {
           navigate({ to: "/count/location/$locationId", params: { locationId } })
         }
       />
+      {active && <MyCountReviews organizationId={active.organizationId} />}
     </div>
   );
 }

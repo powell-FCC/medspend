@@ -262,12 +262,13 @@ test("Overview is first and /inventory opens on it; older tab links keep working
     "locations",
     "replenishment",
     "counts",
+    "review",
     "activity",
   ]);
   const route = read("src/routes/_authenticated/inventory.index.tsx");
   assert.match(
     route,
-    /z\s*\.enum\(\["overview", "items", "locations", "replenishment", "counts", "activity"\]\)\s*\.catch\("overview"\)\s*\.default\("overview"\)/,
+    /z\s*\.enum\(\["overview", "items", "locations", "replenishment", "counts", "review", "activity"\]\)\s*\.catch\("overview"\)\s*\.default\("overview"\)/,
   );
   const page = read("src/components/inventory/workspace/InventoryWorkspacePage.tsx");
   assert.match(

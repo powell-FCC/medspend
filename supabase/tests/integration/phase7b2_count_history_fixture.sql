@@ -43,15 +43,35 @@ SELECT '7b2c0000-0000-4000-8000-000000000101', 'Itest Bulk ' || lpad(n::text, 4,
 FROM generate_series(1, 1000) n;
 
 -- A complete count of a location as the current user, overriding quantities by item id.
+-- Phase 7G.4: counts go through the 5-argument call, and any line held for review is then
+-- approved by a different administrator (005 in organization B; 002, or 001 when 002
+-- counted, in organization A), so the history holds the same applied corrections as before.
 CREATE FUNCTION pg_temp.count(_organization uuid, _location uuid, _overrides jsonb, _key text)
-RETURNS jsonb LANGUAGE sql AS $$
-  SELECT public.submit_inventory_count(_organization, _location, (
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE
+  _summary jsonb;
+  _caller text := current_setting('request.jwt.claim.sub', true);
+  _approver uuid;
+  _held uuid[];
+BEGIN
+  _summary := public.submit_inventory_count(_organization, _location, (
     SELECT jsonb_agg(jsonb_build_object(
         'inventoryItemId', item->>'inventoryItemId',
         'observedVersion', (item->>'version')::bigint,
         'countedQuantity', coalesce(_overrides->>(item->>'inventoryItemId'), item->>'quantity')))
-    FROM jsonb_array_elements(public.get_inventory_count_location(_organization, _location)->'items') item), _key)
-$$;
+    FROM jsonb_array_elements(public.get_inventory_count_location(_organization, _location)->'items') item), _key, '{}'::jsonb);
+  IF (_summary->>'heldCount')::int > 0 THEN
+    _approver := CASE WHEN _organization = '7b2c0000-0000-4000-8000-000000000102' THEN '7b2c0000-0000-4000-8000-000000000005'::uuid
+                      WHEN _caller = '7b2c0000-0000-4000-8000-000000000002' THEN '7b2c0000-0000-4000-8000-000000000001'::uuid
+                      ELSE '7b2c0000-0000-4000-8000-000000000002'::uuid END;
+    SELECT array_agg(count_line_id) INTO _held FROM public.inventory_count_line_evaluations
+    WHERE count_session_id = (_summary->>'sessionId')::uuid AND outcome = 'held';
+    PERFORM set_config('request.jwt.claim.sub', _approver::text, true);
+    PERFORM public.decide_inventory_count_lines(_organization, _held, 'approve', NULL, false, 'approve-' || _key);
+    PERFORM set_config('request.jwt.claim.sub', _caller, true);
+  END IF;
+  RETURN _summary;
+END $$;
 
 DO $fixture$
 DECLARE

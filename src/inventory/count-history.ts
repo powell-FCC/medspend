@@ -59,13 +59,24 @@ export function countHistoryEmptyMessage({
 }
 
 // Changed lines first, then lines that matched the recorded quantity. The server already
-// orders them this way; this keeps the split explicit and stable.
+// orders them this way; this keeps the split explicit and stable. Phase 7G.4: a difference
+// that was held for review and not applied (waiting, sent back or replaced) is neither a
+// correction nor "no change": it is listed on its own.
 export function splitCountLines(lines: CountSessionLine[]) {
+  const observed = (line: CountSessionLine) => line.observedDelta ?? line.delta;
   return {
     changed: lines.filter((line) => line.delta !== 0),
-    unchanged: lines.filter((line) => line.delta === 0),
+    notApplied: lines.filter((line) => line.delta === 0 && observed(line) !== 0),
+    unchanged: lines.filter((line) => line.delta === 0 && observed(line) === 0),
   };
 }
+
+export const countLineReviewLabel: Record<string, string> = {
+  pending: "Waiting for review",
+  approved: "Approved",
+  rejected: "Recount requested",
+  superseded: "Replaced by a later count",
+};
 
 // Date inputs (YYYY-MM-DD) to the server's half-open range in the viewer's time zone: from
 // the start of the first day to the start of the day after the last.
