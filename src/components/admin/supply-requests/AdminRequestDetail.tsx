@@ -4,6 +4,9 @@ import { useEffect, useRef, useState } from "react";
 import { AdminActionButton } from "@/components/admin/supply-requests/AdminActionButton";
 import { AdminMessagePanel } from "@/components/admin/supply-requests/AdminMessagePanel";
 import { ReceivingDestinationPicker } from "@/components/admin/supply-requests/ReceivingDestinationPicker";
+import { CopyButton } from "@/components/admin/supply-requests/CopyButton";
+import { OrderPrepPanel } from "@/components/admin/supply-requests/OrderPrepPanel";
+import { defaultsToOrderPrep, orderPrepLine } from "@/supply-requests/order-prep";
 import {
   UNASSIGNED_DESTINATION_LABEL,
   actionNeedsDestination,
@@ -101,6 +104,11 @@ export function AdminRequestDetail({ request, updates, loadingUpdates, updatesEr
   const [releaseReason, setReleaseReason] = useState("");
   const [releaseError, setReleaseError] = useState<string | null>(null);
   const [destinationId, setDestinationId] = useState("");
+  // Admin Order Prep: a compact, read-only ordering view of the same lines. It opens by default
+  // only while purchasing is the next step; review and approval are unchanged.
+  const [itemsView, setItemsView] = useState<"review" | "order-prep">(
+    defaultsToOrderPrep(request.lifecycleStatus, workflowProfile) ? "order-prep" : "review",
+  );
   const messageRef = useRef<HTMLTextAreaElement>(null);
   const pending = request.lifecycleStatus === "submitted" || request.lifecycleStatus === "under_review";
   const declining = pending && mode === "decline";
@@ -184,14 +192,25 @@ export function AdminRequestDetail({ request, updates, loadingUpdates, updatesEr
               </dl>
 
               <section aria-labelledby="requested-items-heading">
-                <h3 id="requested-items-heading" className="border-b border-[#dfe5eb] pb-2 text-sm font-semibold text-[#102a49]">Requested items · {request.itemCount}</h3>
-                <ul aria-label="Requested items" className="divide-y divide-[#e6ebf0]">
+                <ItemsViewHeader
+                  itemCount={request.itemCount}
+                  view={itemsView}
+                  onChange={setItemsView}
+                />
+                {itemsView === "order-prep" && (
+                  <OrderPrepPanel
+                    items={request.items}
+                    status={request.lifecycleStatus}
+                    workflowProfile={workflowProfile}
+                  />
+                )}
+                <ul aria-label="Requested items" hidden={itemsView !== "review"} className="divide-y divide-[#e6ebf0]">
                   {request.items.map((item) => <li key={item.id} className="flex items-start justify-between gap-4 py-3">
                     <div className="min-w-0">
                       <div className="font-medium text-[#293e55] [overflow-wrap:anywhere]">{item.name}</div>
-                      {requestItemIsCustom(item) ? <p className="mt-1 text-xs text-[#697687]">Custom item</p> : <>
+                      {requestItemIsCustom(item) ? <p className="mt-1 text-xs text-[#697687]">Custom item · no vendor or SKU yet</p> : <>
                         {(item.manufacturer || item.vendorName) && <p className="mt-1 text-xs leading-5 text-[#697687] [overflow-wrap:anywhere]">{[item.manufacturer, item.vendorName].filter((value, index, values) => value && values.indexOf(value) === index).join(" · ")}</p>}
-                        {(item.vendorSku || item.packageDisplay) && <p className="text-xs leading-5 text-[#697687] [overflow-wrap:anywhere]">{[item.vendorSku ? "SKU " + item.vendorSku : null, item.packageDisplay].filter(Boolean).join(" · ")}</p>}
+                        <ReviewSku item={item} />{item.packageDisplay && <p className="text-xs leading-5 text-[#697687] [overflow-wrap:anywhere]">{item.packageDisplay}</p>}
                         <RequestLineIntent item={item} />
                       </>}
                         <RequestItemPriceContext item={priceItem(item.id)} renderLink={priceLink} />
@@ -268,6 +287,87 @@ export function AdminRequestDetail({ request, updates, loadingUpdates, updatesEr
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
+  );
+}
+
+// The review list's SKU: a verified listing SKU with one-click copy, an inventory label marked
+// as unverified, or an explicit "no vendor SKU" so a missing SKU never looks like a valid one.
+export function ReviewSku({ item }: { item: AdminSupplyRequestViewModel["items"][number] }) {
+  const line = orderPrepLine(item);
+  if (!line.sku)
+    return (
+      <p data-testid="review-no-sku" className="text-xs leading-5 text-[#8c4b1f]">
+        No verified vendor SKU{line.archived ? " · Archived inventory item" : ""}
+      </p>
+    );
+  return (
+    <div className="flex flex-wrap items-center gap-1 text-xs leading-5 text-[#697687]">
+      <span>{line.kind === "listed" ? "SKU" : "Inventory label"}</span>
+      <code
+        data-testid="review-sku"
+        className="select-all break-all font-mono font-semibold text-[#293e55]"
+      >
+        {line.sku}
+      </code>
+      <CopyButton
+        text={line.sku}
+        label={`Copy SKU ${line.sku} for ${line.name}`}
+        copiedMessage={`Copied SKU ${line.sku}`}
+      />
+      {line.kind === "unverified" && (
+        <span className="text-[#8c4b1f]">
+          (not verified; may have changed after later invoices)
+        </span>
+      )}
+      {line.archived && <span className="text-[#8c4b1f]">· Archived inventory item</span>}
+    </div>
+  );
+}
+
+// Admin Order Prep: switches the item list between the review list and the compact ordering
+// view. Presentation only; the decision form and its actions are unaffected.
+function ItemsViewHeader({
+  itemCount,
+  view,
+  onChange,
+}: {
+  itemCount: number;
+  view: "review" | "order-prep";
+  onChange: (view: "review" | "order-prep") => void;
+}) {
+  const views = [
+    ["review", "Review"],
+    ["order-prep", "Order prep"],
+  ] as const;
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#dfe5eb] pb-2">
+      <h3 id="requested-items-heading" className="text-sm font-semibold text-[#102a49]">
+        Requested items · {itemCount}
+      </h3>
+      <div
+        role="group"
+        aria-label="Item view"
+        className="inline-flex rounded-lg border border-[#d9e0e7] bg-[#f5f7f9] p-0.5"
+      >
+        {views.map(([value, label]) => (
+          <button
+            key={value}
+            type="button"
+            aria-pressed={view === value}
+            data-testid={"items-view-" + value}
+            onClick={() => onChange(value)}
+            className={
+              "min-h-11 rounded-md px-3 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f56600] sm:min-h-8 " +
+              (view === value
+                ? "bg-white text-[#102a49] shadow-sm"
+                : "text-[#526174] hover:text-[#102a49]")
+            }
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+    </div>
   );
 }
 

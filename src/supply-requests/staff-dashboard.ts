@@ -45,6 +45,11 @@ export type StaffRequestViewModel = {
   staffMessage: string | null;
 };
 
+// organization_listing / catalog_listing: the vendor listing the line itself stores (verified,
+// immutable after submission). inventory_label: the SKU text of a linked inventory item, which
+// posting a later invoice may rewrite or clear; never treated as a verified vendor SKU.
+export type RequestSkuSource = "organization_listing" | "catalog_listing" | "inventory_label";
+
 export type SupplyRequestItemViewModel = {
   id: string;
   productId: string | null;
@@ -58,7 +63,17 @@ export type SupplyRequestItemViewModel = {
   manufacturer?: string | null;
   vendorName?: string | null;
   vendorSku?: string | null;
+  // Admin Order Prep: where vendorSku came from (see RequestSkuSource) and the public product
+  // page of that same listing, when the catalog source gave one.
+  skuSource?: RequestSkuSource | null;
+  listingUrl?: string | null;
   packageDisplay?: string | null;
+  // True only for a verified package of the line's own catalog listing, or of the catalog
+  // listing its organization listing was adopted from (frozen once requested). Other package
+  // text (an invoice's package size, a source-only description) is shown as not verified.
+  packageVerified?: boolean;
+  // The line's inventory item is archived (shown to owners and admins only).
+  inventoryArchived?: boolean;
   // Phase 7F.2 request intent (null / absent on legacy lines).
   substitutionPolicy?: SubstitutionPolicy | null;
   catalogProductId?: string | null;
