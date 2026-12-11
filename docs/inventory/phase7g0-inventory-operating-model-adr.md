@@ -349,7 +349,7 @@ Other effects of submission:
 
 ---
 
-## 10. Approval thresholds (FINAL: approved explicit rules, `count-review-v1`)
+## 10. Approval thresholds (FINAL: approved explicit rules, `count-review-v1`; amended by 7G.1 as `count-review-v2`, DV-9/DV-10)
 
 **Approach:** hybrid. Fixed explicit rules plus a cumulative guard. **Not organization-configurable in V1.** Every evaluation stores `rule_version` and `rule_codes`, so a later policy change never reinterprets history.
 
@@ -366,6 +366,7 @@ Let `s` be the system quantity at the location at submission, `c` the counted qu
 | **O** stock from zero | `s = 0` and `c > 0` (any amount): an opening count, never auto-applied |
 | **CL** cumulative loss | `d < 0` and `−d + PriorLoss ≥ 3` |
 | **CG** cumulative gain | `d > 0` and `d + PriorGain ≥ 3` |
+| **U** stock still in Unassigned *(`count-review-v2` only; 7G.1, DV-9)* | `d > 0` and the item's Unassigned balance `> 0` at submission (read under the item lock) |
 
 The cumulative terms are defined precisely in the 7G.4 spec §4:
 - They cover only auto-applied evaluated lines for the same item at the same location.
@@ -427,6 +428,8 @@ Same item and location within 30 days, no review in between:
 - Recounting while a line is pending is evaluated against the unchanged system quantity, and the older pending line becomes `superseded`. A recount can be held again but can never sneak through.
 
 ### Applying a held line
+
+> **7G.1 amendment (G1-D9, LOCKED 2026-12-11):** a held gain is not approved while the item has Unassigned stock unless it is approved as additional stock (different-Admin rule unchanged, reason ≥ 10 characters, Unassigned quantity recorded), and never after stock was put away from Unassigned into that location following the count. See the deviation record, entry DV-9. The default resolution is put away → recount → reconcile; additional-stock approval is the exception.
 
 - Approval applies the **observed discrepancy as a delta** (`counted − system_at_submit`) to the current balance, atomically.
 - It is refused if the result would be below zero ("Recount needed").
@@ -697,6 +700,8 @@ The data migration runs in **7G.1**, plus small additive migrations in 7G.4, 7G.
 
 ### 7G.1: Staff Locations & Cabinet Setup
 
+> **Superseded in part on 2026-12-11** by the Phase 7G.1 deviation record at the end of this ADR (DV-1 to DV-9, S1–S6). Where the list below differs, the deviation record and the 7G.1 implementation spec govern. In particular, the unit-change guard, `record_opening_balance` and the idempotent adjust overload move to 7G.1c (DV-2), and `unit_confirmed_*` and `allow_fractional` move to 7G.5 and 7G.2 (DV-3).
+
 - **Depends on:** 7G.4.
 - **DB (migration plus backfill):**
   - hierarchy columns and triggers, sibling index, tree lock;
@@ -856,3 +861,54 @@ R1 §20 has **15** default rows, not 20; the 20 refers to the ADR's sections. Al
 | R3 §10 "the count restarts after the latest approval or rejection" let one Admin reject their own held line and restart the guard (PR #32 review, 2026-12-09) | **R3.1, approved by the user 2026-12-09:** rejection never restarts the guard; an approval restarts only its own direction. Refinement of D-2/D-3, not a departure |
 
 **No unresolved contradiction remains. Phase 7G.0 is FINAL — APPROVED.**
+
+---
+
+## Phase 7G.1 deviation record (2026-12-11)
+
+**Source:** `docs/inventory/phase7g1-staff-locations-implementation-spec.md` R2, §0 and §16.
+
+**Approval:**
+- On 2026-12-11 the user approved and locked, **including the departures below**:
+  - G1-D1 to G1-D8 as recommended;
+  - simplifications S1–S6;
+  - G1-D9 (DV-9, components C1–C6);
+  - G1-D10 (DV-10, `count-review-v2`).
+- The ToteScan replacement standard (DV-12) was established by the user the same day.
+- DV-11 (Staff item request) is the recommended design under that standard, to be confirmed at implementation kickoff.
+
+Every entry names the ADR text it changes. Text elsewhere in this ADR that these entries contradict is superseded for 7G.1 and later.
+
+| Entry | 7G.1 decision | ADR text affected | Kind | Status |
+|---|---|---|---|---|
+| **DV-1** | Assigning an item to a storage location with no balance row creates a balance row with quantity 0 and version 1, with no ledger row and no change to the organization total. Balance rows are never deleted in 7G.1. | §3/§4 invariant tests "assignment creates no balance row"; §16 "no-stock-created" rows | **Departure.** The tests are restated as spec I1: no quantity, ledger or existing-version change; a new zero row is the only allowed balance change. The intent ("assignment never creates stock") is kept | LOCKED |
+| **DV-2** | The Admin direct opening balance (`record_opening_balance`), the idempotent `adjust_inventory_location_quantity` overload and the unit-change guard ship in **7G.1c**, a separate small PR after 7G.1 acceptance. | §18 7G.1 DB and RPC lists; decision 7 timing | Scheduling | LOCKED |
+| **DV-3** | `allow_fractional` → 7G.2; `unit_confirmed_at/by` → 7G.5. | §18 7G.1 DB list; §12 | Scheduling | LOCKED |
+| **DV-4** | Count evaluations keep the leaf-name `location_label_snapshot`; no path snapshot. `inventory_count_submit` is not replaced. Screens show the current path. Revisit in 7G.R. | §2 "new count sessions snapshot the location path" | **Departure (deferral)** | LOCKED |
+| **DV-5** | Staff cannot create inventory items in 7G.1. Admin or Owner stocks items before Staff cabinet setup (operational prerequisite). | §4 (consistent) | Clarification | LOCKED |
+| **DV-6** | Cabinet Home is `/inventory/l/$locationId`, shared by both roles. Labels: any member issues them; cap of 10 active per location under the location `FOR UPDATE`; issue is non-idempotent; canonical `PUBLIC_APP_ORIGIN`; status values unchanged; Admin-only revoke and replace. | §5, §17, D-6 | Consistent | LOCKED |
+| **DV-7** | Unassigning an item is refused while a held count line for that item and location is pending. | §4 (gap) | Addition | LOCKED |
+| **DV-8** | Locations archived before 7G.1 keep `archived_at` NULL ("Archived (date not recorded)"). | §15 step 3 | **Minor departure** | LOCKED |
+| **S1** | No `inventory_location_requests` table. Creation idempotency uses a request key on the `created` event; other location operations are naturally idempotent; stock moves keep transfer idempotency keys. | §1 "idempotent creates" (mechanism only) | Simplification | LOCKED |
+| **S2** | No assign-on-approval trigger (DV-7 keeps the item assigned while its line is pending). | §4 auto-assignment sources (`count_approved` removed) | Simplification | LOCKED |
+| **S3** | No multi-location label RPC; the client calls the single issue RPC per location. | §5 sheet print (mechanism only) | Simplification | LOCKED |
+| **S4** | `list_countable_inventory_locations` and `list_receiving_destinations` unchanged; the app derives paths. | §18 "every re-derived caller" (narrowed) | Simplification | LOCKED |
+| **S5** | Staff item searches consolidated into one member-safe read (`search_inventory_stock`). | §4, §11 read list (mechanism only) | Simplification | LOCKED |
+| **S6** | Detecting labels printed under an old name (D-13 `printed_name`) is deferred. | D-13 | **Deferral** | LOCKED |
+| **DV-9** | **Phantom-stock guard (G1-D9).** (1) **Rule `U`** added to the §10 rules: a gain is held while the item has Unassigned stock, so small gains no longer auto-apply in that state. (2) **Amends "Applying a held line":** a held gain cannot be approved while the item has Unassigned stock unless an Admin approves it **as additional stock** (D-3 approver rules unchanged; reason ≥ 10 characters; the Unassigned quantity recorded on the append-only decision). It is never approved after stock was put away from Unassigned into that location following the count; a recount is required. (3) A database guard refuses any positive `physical_count` ledger row while the item has Unassigned stock, outside that acknowledged approval. The acknowledgment is computed in the database and cannot be set by clients. (4) Resolution: **put away → recount → reconcile** (default); correct Unassigned and approve; or approve as additional stock (exception). No count moves stock. | §10 rules table and "Applying a held line"; §11 put-away guidance (consistent) | **Amendment.** R3.1 is unchanged: `U`-held lines never join cumulative sums; any approval, including additional-stock, restarts only its own direction; rejection and supersession restart nothing. Integrity verified (spec §16.11) | **LOCKED** |
+| **DV-10** | **Rule version `count-review-v2`.** Every evaluation from the 7G.1 migration onward stores `count-review-v2`; `U` is valid only on v2 rows. Historical evaluations keep `count-review-v1` (append-only, never rewritten). The change is two string literals (submit, preview) plus a constraint swap, proven byte-equivalent otherwise. Cumulative sums span both versions. | §10 heading; D-2 "explicit rules `count-review-v1`" | **Amendment (versioned).** Verified: no code compares the value; reads pass it through; no reporting depends on it (spec §16.10) | **LOCKED** |
+| **DV-11** | **Staff item request.** When Staff cannot find an item, they send a "Can't find it" request from a cabinet (`inventory_item_requests`). It creates no item, catalog, stock or purchasing row. An Admin links an existing or newly Admin-created item (optionally adding it to that cabinet) or declines with a note. The supply-request custom line is **not** used, because it would enter purchasing commitments and budgets. | §4 (Staff assign existing items); DV-5 | Addition, consistent with DV-5 | RECOMMENDED (confirm at kickoff) |
+| **DV-12** | **ToteScan replacement standard for Staff screens** (spec §17): scan → contents with no intermediate screen; simple create and print; fast identification; plain words (Staff vocabulary); clear quantity and place; mobile first and accessible; never a dead end. Cabinet Home has an action registry and server `capabilities` so 7G.2 (Use) and 7G.3 (Move) plug in without a redesign. Measurable usability criteria UA-1 to UA-12 join the acceptance gates. | §17 mobile UX (extends it); §18 7G.1 UI and acceptance | Extension | **ESTABLISHED by the user 2026-12-11** |
+
+**Contradiction check (2026-12-11):**
+- D-2 ("fixed, not configurable") is unaffected: `U` is a fixed rule, not a setting. D-2's version label is superseded for new evaluations by DV-10; existing `count-review-v1` history is preserved.
+- D-3 ("Admins never bypass") is kept. Additional-stock approval is an approval under D-3's approver rules, not a bypass, and a count cannot apply it automatically.
+- User decision 7 (Admin direct opening balance outside count review) stays. In 7G.1c it adopts the DV-9 acknowledgment when the item has Unassigned stock, so it cannot become a duplicate path.
+- §14A option B (no ledger-reading UI) is unaffected: DV-9 reads balances, never `previous_quantity`/`new_quantity`.
+- R3.1 is preserved exactly.
+
+- DV-11 keeps item creation Admin-controlled (DV-5) and never touches purchasing.
+- DV-12 changes no data rule; it constrains the Staff interface only.
+
+No unresolved contradiction remains. DV-11 needs confirmation at kickoff only.
+

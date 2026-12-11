@@ -1,0 +1,1184 @@
+# Phase 7G.1 — Staff Locations & Cabinet Setup
+
+## Implementation audit and build specification
+
+- **Status:** FINAL — APPROVED FOR IMPLEMENTATION (2026-12-11).
+  - G1-D1 to G1-D9, G1-D10 (`count-review-v2`) and simplifications S1–S6 were approved and locked by the user.
+  - G1-D11 (Staff item request, §17.5) is the recommended design that answers the user's ToteScan-standard requirement. Confirm it at implementation kickoff.
+  - No code, migration, merge or deploy has been made.
+- **Revision:** R2 final, 2026-12-11. R1 (2026-12-10) was the read-only audit draft.
+- **Staff experience standard:** the ToteScan replacement standard (§17) governs every Staff screen in this phase.
+- **Baseline:** `powell-FCC/medspend` main `92a7784` (Admin Order Prep merge). The tree read was `2bb9e87`, which is byte-identical to `92a7784`. Production: Worker `c4200cdf`. 7G.4 (count review) and the TRUNCATE remediation are released.
+- **Authority:** `docs/inventory/phase7g0-inventory-operating-model-adr.md`, FINAL — APPROVED, R3 plus R3.1. Wherever this spec departs from the ADR, it says so in §0 and asks for a decision.
+- **Prior art reused:**
+  - 7A.1 quantity primitive and moves;
+  - 7A.2 labels and counts;
+  - 7B.1 workspace reads;
+  - 7D rules;
+  - 7G.4 count review and release-package discipline.
+
+---
+
+## 0. Decision record
+
+The user approved and locked all of the following on 2026-12-11, including every documented departure from the Phase 7G.0 ADR:
+- G1-D1 to G1-D8 as recommended;
+- G1-D9 with components C1–C6;
+- G1-D10 (`count-review-v2`, after the compatibility check in §16.10).
+
+The ADR's "Phase 7G.1 deviation record" (appended to `phase7g0-inventory-operating-model-adr.md`) traces each one.
+
+| ID | Decision | Status | ADR relation |
+|---|---|---|---|
+| **G1-D1** | **Assigning creates a zero balance row.** When an item is assigned to a storage location that has no balance row for it, assignment inserts one with quantity 0 and version 1. It writes no ledger row and leaves the organization total unchanged. The registry `inventory_location_items` stays the authority for membership; the row supplies the count version. Balance rows are never deleted by 7G.1, so a version only ever increases (no ABA). | LOCKED | Departs from the wording of the §3 invariant tests. They are restated as I1 (§5.1). The intent of §3 and §4 (assignment never creates stock) is kept. |
+| **G1-D2** | **7G.1c is a separate, small PR after 7G.1 acceptance.** It carries the Admin direct opening balance, the idempotent Admin adjust overload and the unit-change guard. The main 7G.1 PR touches no `inventory_adjustments` schema except G1-D9's insert guard (§16). | LOCKED | Scheduling only (§18). |
+| **G1-D3** | **Deferred columns.** `allow_fractional` moves to 7G.2; `unit_confirmed_at/by` moves to 7G.5. | LOCKED | Scheduling only. |
+| **G1-D4** | **Count path snapshot is deferred.** The logic of `inventory_count_submit` is unchanged; G1-D10 changes only its version literal. `location_label_snapshot` keeps the leaf name, and screens show the current path. Revisit in 7G.R. | LOCKED | Departs from §2 ("new count sessions snapshot the location path"); deferred. |
+| **G1-D5** | **No Staff item creation.** Staff assign existing organization items only. An Admin stocks items from the catalog (`stock_catalog_vendor_product`), or the Owner creates them by hand, **before** Staff cabinet setup. This is an operational prerequisite for FCC: E8 says most physical stock has no inventory item yet. | LOCKED | Consistent. |
+| **G1-D6** | **Shared routes.** Cabinet Home is `/inventory/l/$locationId`. `/inventory/l` and `/inventory/put-away` are in both route lists. QR labels: any member issues them; there is a cap of 10 active per location, checked under the location `FOR UPDATE`; issuing is non-idempotent (a token is shown once); the canonical origin is `PUBLIC_APP_ORIGIN`; status values are unchanged; revoke and replace are Admin-only. | LOCKED | Consistent (§5, §17). |
+| **G1-D7** | **No unassigning under review.** Unassign is refused while a held count line for that item and location is pending. Archive is already refused while any held line at the location is pending (the 7G.4 guard). | LOCKED | New; fills a gap. Consistent with the 7G.4 archive guard. |
+| **G1-D8** | **Legacy archive dates stay empty.** `archived_at` stays NULL for locations archived before 7G.1 and displays as "Archived (date not recorded)". | LOCKED | Minor departure from §15 step 3. |
+| **G1-D9** | **Phantom-stock guard, components C1–C6.** No count may increase stock at a storage location while the same item holds stock in Unassigned. This covers both held approvals and automatically applied small gains. The default resolution is **put away existing stock → recount → reconcile**. Approving as additional stock is the documented exception. Full design in §16; integrity verification in §16.11. | LOCKED | Amends the §10 count rules (new rule code `U`) and "Applying a held line". Consistent with §11. |
+| **G1-D10** | **Rule version `count-review-v2`.** Every evaluation from the 7G.1 migration onward stores `count-review-v2`. Historical evaluations keep `count-review-v1`; they are append-only and never rewritten. The change is two string literals plus a constraint swap, proven byte-equivalent otherwise (§16.10). | LOCKED (verified safe) | Supersedes the fixed `count-review-v1` label of §10 and D-2 for new evaluations. |
+| **G1-D11** | **Staff item request.** When Staff cannot find an item, they send a "Can't find it" request from the cabinet. It creates **no** item, catalog entry or stock. An Admin resolves it by linking an existing (or newly Admin-created) item, optionally adding it to that cabinet, or by declining with a note (§17.5). | RECOMMENDED (confirm at kickoff) | Consistent with DV-5 (item creation stays Admin-controlled). |
+
+### Approved simplifications (locked 2026-12-11)
+
+| ID | Simplification | Effect |
+|---|---|---|
+| **S1** | No `inventory_location_requests` table. | Most location operations are naturally idempotent. Only location creation keeps an explicit request key, stored on its `created` event under a partial unique index (§3.4). |
+| **S2** | No assign-on-approval trigger. | It is redundant: G1-D7 keeps the item assigned while a line is pending. |
+| **S3** | No multi-label sheet RPC. | The client prints a sheet by calling `issue_inventory_location_label` once per location; the cap applies to each call. |
+| **S4** | `list_countable_inventory_locations` stays unchanged. | The app derives paths from `list_inventory_location_tree`. |
+| **S5** | Staff item searches are consolidated into one RPC, `search_inventory_stock` (§4.1). | It replaces three reads with one payload, one allowlist test and one server function. |
+| **S6** | The printed-name check (D-13 `printed_name`) is deferred. | No label-table change in 7G.1. Printed text may go stale after a rename, which ADR D-13 accepts. |
+
+---
+
+## 1. Current architecture findings (main `92a7784`)
+
+### 1.1 Locations (`20261021120000_phase7a1_location_aware_inventory.sql`)
+
+| Fact | Evidence |
+|---|---|
+| `inventory_locations` has `(id, organization_id, name ≤120, description ≤500, kind ∈ {unassigned, storage}, active, created_at, updated_at)`. It has no parent, type, creator or archive actor | `:68–78` |
+| Names are **unique per organization** among active and archived rows: `inventory_locations_org_name_uq (organization_id, lower(btrim(name)))` | `:80` |
+| There is exactly one Unassigned per org (partial unique index). It is seeded by an `organizations` AFTER INSERT trigger and by `ensure_inventory_unassigned_location` | `:81, :182–221` |
+| The guard `tg_guard_inventory_location` refuses: deleting Unassigned; changing org or kind; any change to Unassigned; archiving while any balance ≠ 0. 7G.4 added: archiving while a held count line is undecided | 7A.1 `:225`; replaced 7G.4 `:910` |
+| Clients **read** the table through RLS, **owner only** (`inventory_locations_owner_select`); they never write it directly | `:160–171` |
+| `create_inventory_location(org, name, description)`, `update_inventory_location(org, loc, name, description)` and `set_inventory_location_active(org, loc, active)` are **owner-only** (`has_org_role(...'owner')`) and take no idempotency key | `:792, :825, :856` |
+| `set_inventory_location_active` locks the location `FOR UPDATE` and then its balances, so no move lands between the check and the archive | `:873–883` |
+| `public.locations` (org sites and request destinations) is a **different** table. 7G.1 does not touch it | — |
+
+### 1.2 Quantities and ledger
+
+| Fact | Evidence |
+|---|---|
+| `inventory_apply_balance_delta` is the only writer of balances and `inventory_items.quantity`. A transaction-local flag lets guard triggers through, and a deferred constraint trigger proves `quantity = Σ balances` at commit | 7A.1 `:280–475` |
+| Lock order: **item `FOR UPDATE` → location `FOR SHARE` → balance `FOR UPDATE`**. It refuses a positive delta into an archived location; it allows a negative one (E5) | `:425–458` |
+| `apply_inventory_location_delta` = primitive + one `inventory_adjustments` row. `previous_quantity`/`new_quantity` are **org totals** (E3) | `:479–511` |
+| `move_inventory_stock(org, item, from, to, qty, key, source DEFAULT 'manual')` is **owner-only**. It is idempotent per `(org, key)`; a replay must match item, from, to and qty. It inserts a zero balance row at the destination if missing (version 1). Its lock order is item → both locations `FOR SHARE` in id order → both balances in location-id order | 7D `:177–284` |
+| `inventory_transfers.source ∈ {manual, replenishment}` | 7D `:166–168` |
+| `adjust_inventory_location_quantity` (owner) has **no idempotency key** (the audited double-apply) | 7A.1 `:591` |
+| There is no ledger immutability trigger (E4). Posted-invoice removal rewrites `previous/new` and deletes receipt rows (E1–E2) | 7E `delete_invoice_internal` |
+| Invoice removal reverses **only from Unassigned**. When stock has been put away it refuses with "Move N … back to Unassigned before deleting this invoice." | 7E `:661–674` |
+| Invoice posting re-activates the item (`active = true`) and adds into Unassigned. It never changes an existing item's `unit` | 7E `:442–455` |
+
+### 1.3 Counts and review (7A.2 plus 7G.4)
+
+| Fact | Evidence |
+|---|---|
+| **One derivation point:** `inventory_countable_balances(org, loc)` returns *balance rows* at the location where `item.active OR quantity > 0`. Membership is defined by balance rows only; there is no assignment concept | 7A.2 `:232–256` |
+| Callers that pick up a redefinition automatically: `inventory_count_submit`, `preview_inventory_count` and `get_inventory_count_location` (7G.4); `list_inventory_workspace_locations` and `get_inventory_workspace_location` (7B.1); `inventory_location_count_freshness` (7B.5) | grep of `inventory_countable_balances` |
+| **Inlines the rule (must be replaced):** `get_inventory_overview` (7B.4) re-implements `item_active OR quantity > 0` in a CTE | 7B.4 `:111–115` |
+| Count lines require `observed_version > 0`. Submit refuses when the countable set or any version differs ("Inventory changed while you were counting") | 7A.2 `:101–123`; 7G.4 `:569` |
+| Held lines (7G.4) bump the version with a zero delta. Archive is refused while a held line is undecided | 7G.4 `:610–619, :941–948` |
+| `location_label_snapshot` on evaluations = `_location.name` (the leaf). The review queue returns both the live `location.name` and the snapshot | 7G.4 `:646–652`, queue `:1290–1292` |
+
+### 1.4 QR labels
+
+| Fact | Evidence |
+|---|---|
+| `inventory_location_labels(token_hash sha256 hex UNIQUE, created_by, revoked_at/by)`. It is revoke-once and never deleted (guard trigger). Clients have no table grant | 7A.2 `:57–72, :193–219` |
+| The token is 32 random bytes, base64url (43 chars). Only its hash is stored. **The raw token is returned once and can never be re-shown**, so a reprint means issuing another label | `:288–293`; `LocationLabelsPanel.tsx:164` |
+| `issue_inventory_location_label` is **owner-only** and has **no cap**. It locks the location `FOR SHARE` (E6) | `:262–298` |
+| `revoke_inventory_location_labels` and `replace_inventory_location_labels` (atomic) are **owner-only** | 7A.2 `:300`; 7B.1 `:452` |
+| `resolve_inventory_count_label` is member-only. It returns `available`, `replaced`, `location_unavailable` (archived) or `unavailable`, and **returns no location id for archived locations** | `:367–399` |
+| The printed URL is `${window.location.origin}/count/<token>` (not a canonical origin) | `LocationDetailPage.tsx:176`, `count.ts:315` |
+| The deployed client maps status to message through a fixed table (`labelMessages[status]`), so **a new status value would render `undefined`** in old tabs | `src/inventory/count.ts:292` |
+| `/count/<token>` opens the count form directly, not a Cabinet Home | `count.$token.tsx` |
+
+### 1.5 Replenishment (7D) and receiving (7C)
+
+- Rules `(item, location)` exist on storage locations only, and they create **no balance row**. Rule writes (`set_inventory_replenishment_rule`, `_enabled`) are **owner-only**. Rule reads are `is_org_admin`.
+- 7C `list_receiving_destinations` (admin) returns flat `(id, name, kind)`. `supply_request_receipts` snapshot the name and kind; they are metadata and never move stock.
+
+### 1.6 Authorization helpers and frontend
+
+- DB:
+  - `is_org_member`;
+  - `is_org_admin` = owner or admin;
+  - `has_org_role(..., ['owner'])` on every 7A/7B/7D inventory mutation.
+- Server: `assertInventoryOwner` guards every inventory mutation server function. `assertInventoryAdmin` exists only for 7G.4 review (`src/inventory/owner-access.ts`).
+- Staff cannot read `inventory_items` (7A.2 hardening, admin-only SELECT policy), locations, balances or rules. Staff reach inventory only through member-safe SECURITY DEFINER counts (`get_inventory_count_location`, `list_countable_inventory_locations`).
+- Route gate: `ADMIN_ROUTES` includes `/inventory` and `/count`; `STAFF_ROUTES = ['/staff', '/profile', '/count']`. Staff hitting `/inventory…` are bounced to `/staff`. Staff bottom nav: Home · Request · My Requests · Profile.
+- The Admin workspace shows "Owner workspace" / "Admin workspace (read-only)" through `access.canManage` (owner only).
+- Since the security release, default privileges no longer grant TRUNCATE on new tables. New migrations still `REVOKE ALL` explicitly.
+
+### 1.7 Production facts to re-verify in the precheck (from acceptance records, not re-queried)
+
+- FCC:
+  - all stock in Unassigned;
+  - 0 replenishment rules;
+  - storage locations *First Team ATR*, *FCC2 ATR* and *Academy ATR* (7C);
+  - 0 admin memberships (the owner is the only Admin);
+  - 9 active items and 17 units at 7B.4 (may have changed).
+- Most physical FCC stock is not in the system (E8). Onboarding will be mostly opening counts (rule O), plus put-away of invoiced stock.
+
+---
+
+## 2. Gap analysis against the 7G.0 ADR (7G.1 scope)
+
+| ADR requirement | Current state | Gap / action |
+|---|---|---|
+| Staff and Admin create, rename, nest and archive (§1) | Owner-only RPCs and server functions | Widen to members; new overloads with request keys; events |
+| Optional nesting ≤ 6, cycle-safe, tree lock (§2) | Flat | New columns, a tree trigger and the org advisory lock. The trigger takes the lock itself, so legacy RPCs are covered too |
+| Sibling-unique names (D-11) | Org-unique | Swap the index. It is strictly weaker, so it cannot fail on existing data |
+| Types incl. `kit` (D-10) | None | `location_type` CHECK |
+| Assignment registry; assigning creates no stock (§4) | Membership = balance rows | `inventory_location_items` + backfill + redefine `inventory_countable_balances` + replace `get_inventory_overview`; G1-D1 zero-row materialization |
+| Auto-assign on rule / stock arrival (§4) | — | In the rule RPCs, put-away, Admin move, archive-resolution destination and count approval (see §5.6) |
+| Unassign rules (§4) | — | Refused while balance > 0, while an enabled rule exists (Staff), or while a held line is pending (G1-D7) |
+| Events log (§2) | None | `inventory_location_events`, append-only |
+| Idempotent creates, 50 creates/user/hour (§1) | No keys | A request key on the `created` event (S1); natural idempotency elsewhere; rate check against events |
+| Labels: members issue, cap 10 `FOR UPDATE`, canonical origin, Admin revoke/replace (§5, D-6) | Owner-only, uncapped, `window.location.origin` | Widen, cap, origin config (`printed_name` deferred, S6) |
+| `/count/<token>` → Cabinet Home; archived-label Restore (§5) | Opens the count; archived gives no id | Route change; resolver adds fields **without new status values** |
+| Put-away Unassigned → storage, Staff and Admin (§11) | Owner move only | `put_away_inventory_stock` over a shared internal transfer body; `source='put_away'` |
+| Admin general move (§11) | Owner | Widen to `is_org_admin` |
+| Archive with stock resolution (§3, §5) | Plain archive needs zero stock | `archive_inventory_location(..., destination, key)`, atomic, `source='archive_resolution'`; Unassigned as destination Admin-only (D-7) |
+| Member reads: tree, Cabinet Home, no prices (§1, §17) | Staff have only the count page and a flat list | New member-safe reads with a key allowlist |
+| 7D rules editable by Staff (§13) | Owner | Widen; auto-assign; events |
+| Opening balance, idempotent adjust, unit guard (§18 7G.1) | — | **7G.1c** (G1-D2) |
+| `unit_confirmed`, `allow_fractional` | — | **Deferred** (G1-D3) |
+| Path snapshot on count sessions (§2) | Leaf snapshot | **Deferred** (G1-D4); display-time path |
+
+---
+
+## 3. Proposed database changes (one migration: `2026121xxxxxxx_phase7g1_staff_locations.sql`)
+
+All of it is additive. It writes **no** quantity, version of an existing row, ledger row, transfer, count, label or rule. It reuses the 7G.4 single-transaction preflight, hash snapshot and in-migration postcheck pattern. It creates no temp tables (SQL Editor).
+
+### 3.1 `inventory_locations` (columns)
+
+```
+parent_id      uuid NULL        -- FK (parent_id, organization_id) → inventory_locations(id, organization_id)
+location_type  text NOT NULL DEFAULT 'other'
+               CHECK (location_type IN ('facility','room','cabinet','shelf','bin','cart','bag','fridge','kit','other'))
+created_by     uuid NULL REFERENCES auth.users(id) ON DELETE SET NULL
+archived_at    timestamptz NULL
+archived_by    uuid NULL REFERENCES auth.users(id) ON DELETE SET NULL
+CHECK (kind <> 'unassigned' OR (parent_id IS NULL AND location_type = 'other'))
+```
+
+Indexes:
+- `DROP INDEX inventory_locations_org_name_uq`.
+- `CREATE UNIQUE INDEX inventory_locations_sibling_name_uq ON inventory_locations (organization_id, parent_id, lower(btrim(name))) NULLS NOT DISTINCT`. This is PG15+; `NULLS NOT DISTINCT` is already used in 7F.1A. Archived rows are included (ADR §5).
+- `CREATE INDEX inventory_locations_parent_idx ON inventory_locations (parent_id) WHERE parent_id IS NOT NULL`.
+
+Name normalization happens on write in the RPCs:
+- `regexp_replace(btrim(name), '\s+', ' ', 'g')`.
+- The index keeps today's `lower(btrim())`, so existing names never collide on migration.
+
+### 3.2 New trigger `tg_guard_inventory_location_tree`
+
+A **separate** trigger: `BEFORE INSERT OR UPDATE OF parent_id, active, kind`. The 7G.4 `tg_guard_inventory_location` is **not replaced**.
+
+1. Takes `pg_advisory_xact_lock(hashtextextended('inventory_location_tree:' || organization_id, 0))` whenever `parent_id` is set or changed, or `active` changes. Because this lives in the trigger, legacy RPCs serialize too.
+2. Unassigned can never have a parent and can never be a parent.
+3. The parent must be the same org (the FK covers this), `kind = 'storage'` and `active` (on insert, on re-parent and on restore).
+4. **Cycle:** walk `new.parent_id`'s ancestors with a bounded recursive CTE (≤ 7 steps). Refuse if `NEW.id` appears (self or descendant).
+5. **Depth:** `depth(parent) + height(subtree of NEW.id) ≤ 6`, where a root has depth 1 and a leaf has height 1.
+6. Archive (`active` true → false): refused while any **active** child exists.
+7. Restore (false → true): refused while the parent is inactive.
+8. Archive stamps `archived_at = now()`, `archived_by = auth.uid()`; restore clears them. The trigger sets these for every path.
+
+### 3.3 `inventory_location_items` (assignment registry)
+
+```
+id uuid PK, organization_id uuid NOT NULL → organizations ON DELETE CASCADE,
+inventory_location_id uuid NOT NULL, inventory_item_id uuid NOT NULL,
+active boolean NOT NULL DEFAULT true,
+source text NOT NULL CHECK (source IN ('backfill','manual','rule','stock_arrived')),
+assigned_by uuid NULL → auth.users ON DELETE SET NULL, assigned_at timestamptz NOT NULL,
+unassigned_by uuid NULL → auth.users ON DELETE SET NULL, unassigned_at timestamptz NULL,
+UNIQUE (inventory_location_id, inventory_item_id),
+FK (inventory_location_id, organization_id) → inventory_locations,
+FK (inventory_item_id, organization_id) → inventory_items ON DELETE CASCADE
+```
+
+- **Guard trigger:**
+  - identity columns are immutable;
+  - insert only for `kind = 'storage'` locations;
+  - `active` toggles only through the RPCs: a transaction-local flag, the same pattern as `medspend.inventory_sync`.
+- The history of assign and unassign lives in events. The row holds current state only.
+- **RLS:** enabled, no policies. `REVOKE ALL` from anon and authenticated; `SELECT` for service_role.
+
+### 3.4 `inventory_location_events` (append-only)
+
+```
+id uuid PK, organization_id uuid NOT NULL → organizations ON DELETE CASCADE,
+inventory_location_id uuid NOT NULL,   -- FK (loc, org) → inventory_locations
+event_type text NOT NULL CHECK (event_type IN ('created','renamed','moved','type_changed','archived',
+  'restored','product_assigned','product_unassigned','label_issued','labels_revoked','labels_replaced',
+  'rule_set','rule_disabled','rule_enabled','stock_put_away','archive_resolution')),
+inventory_item_id uuid NULL,           -- no FK: history survives item deletion; item_name snapshot below
+item_name text NULL,
+details jsonb NOT NULL DEFAULT '{}'    -- old/new name, old/new parent id + path, type, label id, quantity, transfer id, reason
+actor uuid NULL → auth.users ON DELETE SET NULL,
+actor_role public.org_role NULL,
+request_key text NULL,                 -- creation idempotency only (S1)
+request_hash text NULL,                -- sha256 of the create payload
+occurred_at timestamptz NOT NULL DEFAULT clock_timestamp()
+INDEX (inventory_location_id, occurred_at DESC), INDEX (organization_id, occurred_at DESC),
+INDEX (actor, occurred_at DESC) WHERE event_type = 'created'   -- rate limit
+UNIQUE INDEX (organization_id, request_key) WHERE event_type = 'created' AND request_key IS NOT NULL
+```
+
+The guard refuses UPDATE and DELETE. It makes two exceptions: org-cascade deletion, and the `actor` → NULL set by auth-user deletion (that column only). RLS is enabled with no client grants.
+
+### 3.5 Idempotency without a request table (S1)
+
+| Operation | How a retry is safe |
+|---|---|
+| Create (6-arg) | The request key and payload hash are stored on the `created` event under a partial unique index. Same key and same hash → the existing location is returned with `replayed: true`. Same key and a different hash → `23505`. The sibling-unique name index is the backstop |
+| Rename, type, re-parent | Setting the current value again is a no-op that writes no event |
+| Archive, restore | A state. Repeating it is a no-op. Archive resolution replays through its per-item transfer keys (`request_key || ':' || item_id`) |
+| Assign, unassign | Per pair. Already in the requested state → no-op, reported as such |
+| Put-away | The existing `inventory_transfers (organization_id, idempotency_key)` contract, unchanged |
+| Rule set/enable | The existing 7D `_expected_updated_at` contract, unchanged |
+| Label issue | Deliberately not idempotent (the token is shown once). The cap bounds double-taps |
+
+### 3.6 Other DDL
+
+- `inventory_transfers.source` CHECK gains `'put_away'` and `'archive_resolution'`. This is a constraint swap with no rewrite; existing rows are `manual` or `replenishment`.
+- G1-D9/G1-D10 count-review DDL:
+  - the `inventory_count_line_evaluations` CHECKs for rule codes (adds `U`) and version (`v1` or `v2`; `U` only on v2);
+  - the decision columns and CHECKs (C4);
+  - two triggers (C3, C5). Full detail in §16.3 and §16.10.
+- `inventory_item_requests` (G1-D11), as in §17.5. `inventory_location_events.event_type` gains `'item_requested'` and `'item_request_resolved'`.
+- `inventory_location_labels`:
+  - **no schema change** (S6: `printed_name` is deferred);
+  - the cap check reuses the existing partial index `inventory_location_labels_active_idx`; no new index.
+- Helper `inventory_location_path(_organization_id uuid, _location_id uuid) RETURNS text`:
+  - STABLE, SECURITY DEFINER, not client-callable;
+  - walks to the root (≤ 6 steps) and joins with " › ".
+- Helper `inventory_assert_member(org)` / `inventory_assert_admin(org)` (internal) returns the caller's role. The 7F.2 `requester_assert_member` pattern is the precedent.
+
+### 3.7 Redefined function
+
+`inventory_countable_balances(org, loc)`: **same signature, same columns, same grants (none to clients).**
+
+```sql
+SELECT balance.…, item.…
+FROM inventory_location_balances balance
+JOIN inventory_items item ON …
+LEFT JOIN inventory_location_items assigned
+  ON assigned.inventory_location_id = balance.inventory_location_id
+ AND assigned.inventory_item_id = balance.inventory_item_id AND assigned.active
+WHERE balance.organization_id = _org AND balance.inventory_location_id = _loc
+  AND ((assigned.id IS NOT NULL AND item.active) OR balance.quantity > 0);
+```
+
+Because of G1-D1, every active assignment has a balance row, so the expected set is always balance-backed.
+
+### 3.8 Backfill (inside the migration)
+
+1. For every **storage** balance row with `item.active OR quantity > 0`: one active assignment (`source='backfill'`, `assigned_at = balance.created_at`, `assigned_by NULL`). This reproduces the 7A.2 countable set exactly.
+2. For every replenishment rule on a storage location whose item is active (the ADR rule "a rule implies an assignment"): an assignment if none exists. If that pair has no balance row, materialize one (quantity 0, version 1). **FCC has 0 rules**, so expect 0 such rows. The precheck reports the count.
+3. No events are written for the backfill. The `source` column says `backfill`.
+4. Existing locations keep `parent_id NULL`, `location_type 'other'` and `created_by NULL`. Archived rows keep `archived_at NULL` (G1-D8).
+
+### 3.9 Replaced functions (signature kept, old-app compatible)
+
+| Function | Change |
+|---|---|
+| `create_inventory_location(uuid, text, text)` | Member. Top level, type `other`, no key, writes a `created` event. The old app still works |
+| `update_inventory_location(uuid, uuid, text, text)` | Member. Sibling-unique; `renamed` event |
+| `set_inventory_location_active(uuid, uuid, boolean)` | Member. The tree trigger enforces children and parent rules. `archived`/`restored` events. Plain archive still needs zero stock |
+| `move_inventory_stock(…7 args)` | `is_org_admin`. Body extracted to the internal `inventory_transfer_internal(org, item, from, to, qty, key, source, actor)`. Auto-assigns the destination when it is storage. Replay semantics unchanged |
+| `issue_inventory_location_label(uuid, uuid)` | Member. Locks the location **`FOR UPDATE`**. Cap: refuse with `55000` when active labels ≥ 10. `label_issued` event |
+| `revoke_inventory_location_labels`, `replace_inventory_location_labels` | Owner → `is_org_admin`. `labels_revoked`/`labels_replaced` events. Replace runs revoke then issue under the location `FOR UPDATE`, so the cap check sees 0 |
+| `resolve_inventory_count_label(text)` | **Same status values.** Adds `locationPath` to `available`. For `location_unavailable` (archived, member-only) adds `archived: true, locationId, locationName`. A label on another org or unknown stays a bare `unavailable` |
+| `list_inventory_location_count_status(uuid)` | Owner → `is_org_admin` |
+| `set_inventory_replenishment_rule`, `set_inventory_replenishment_rule_enabled` | Owner → member. A rule set or enable auto-assigns (`source='rule'`, materializing the zero row). Events. The stale-screen contract (`55000`, `_expected_updated_at`) is unchanged |
+| `get_inventory_overview(uuid, integer)` | Same output keys. The `countable` CTE now uses the assignment rule |
+| `list_inventory_location_replenishment_rules(uuid, uuid, integer, text, uuid)` | `is_org_admin` → member (Cabinet Home shows Min/Target). Payload has no prices (verify allowlist) |
+
+**Not replaced:**
+- every 7E financial function (`delete_invoice_internal` is unchanged);
+- `list_countable_inventory_locations` (S4);
+- every 7G.4 function except three:
+  - `inventory_count_review_evaluate`, the internal rule implementation, gains rule `U` (G1-D9, §16);
+  - `inventory_count_submit` and `preview_inventory_count` each change one literal, `'count-review-v1'` → `'count-review-v2'`, with the rest proven identical (G1-D10, §16.10).
+
+  Both `submit_inventory_count` signatures, `decide_inventory_count_lines` and every review read keep their bodies.
+
+---
+
+## 4. Proposed RPCs and authorization
+
+Every function is SECURITY DEFINER with `SET search_path = pg_catalog, public, pg_temp`. EXECUTE is revoked from PUBLIC and anon and granted to authenticated. The role is checked first, then same-org existence. Foreign ids → `P0002` "not found" (no oracle). Stale or retryable conditions → `55000`, never `40001` (PostgREST retries 40001).
+
+### 4.1 New member RPCs (Staff and Admin)
+
+| RPC | Args | Notes |
+|---|---|---|
+| `create_inventory_location` (overload, **no defaults**) | `org, name, description, parent_id, location_type, request_key` | Rate limit 50 `created` per actor per hour (`55000`). Returns `{locationId, path, replayed}` |
+| `update_inventory_location_details` | `org, loc, name, description, location_type, request_key` | Rename and type. Events for each changed field. Unassigned refused |
+| `set_inventory_location_parent` | `org, loc, parent_id \| null, request_key` | Tree trigger. `moved` event with old and new path. No quantity effect |
+| `archive_inventory_location` | `org, loc, destination_id \| null, request_key` | See §5.5. A destination is needed when stock > 0. Staff: active storage only. Admin: may pick Unassigned |
+| `restore_inventory_location` | `org, loc, request_key` | Parent must be active |
+| `assign_inventory_location_items` | `org, loc, item_ids uuid[] (1–100), request_key` | Active storage, active items of the same org. Idempotent per pair: already assigned → no-op, reported. Materializes zero rows (G1-D1). One event per new pair |
+| `unassign_inventory_location_item` | `org, loc, item, disable_rule boolean, request_key` | Refused if balance > 0, if a held line is pending (G1-D7), or if an enabled rule exists and the caller is Staff or `disable_rule = false`. Admin with `disable_rule = true` disables the rule in the same transaction. The balance row is **never deleted** |
+| `put_away_inventory_stock` | `org, item, to_loc, quantity, request_key` | Source is Unassigned. Destination is active storage (not Unassigned). Quantity > 0, ≤ 6 dp, ≤ Unassigned on hand. Calls `inventory_transfer_internal(..., 'put_away')`. Auto-assigns (`stock_arrived`). `stock_put_away` event. Returns `{transferId, unassignedQuantity, locationQuantity, unit, replayed}` |
+| `list_inventory_location_tree` | `org, include_archived boolean` | For each node: id, parent_id, name, path, type, kind, active, depth, child_count, assigned_count, stocked_count, under_review_count, last_counted_at, active_label_count. Unassigned is returned as a separate root flagged `kind='unassigned'` with stocked_count |
+| `get_inventory_location_home` | `org, loc` | Location (path breadcrumb ids and names, type, active, archived_at, label count, last counted). Direct children (id, name, type, counts). Items (expected set ∪ assigned-inactive-item rows marked archived): item id, name, sku, manufacturer, unit, quantity (exact text), version, assigned, underReview / recountRequested, min/target/enabled, unassigned_on_hand. **No price, vendor, cost or budget fields** |
+| `search_inventory_stock` (S5) | `org, q, location_id \| null, unassigned_only boolean, limit ≤ 50, after` | One staff-safe item search for three uses: the Add product picker (`location_id` → `assigned_here`), Put away (`unassigned_only`) and "Where is it?". Per active item: id, name, sku, manufacturer, unit, `assigned_here`, `unassigned_quantity`, `last_receipt_unit` (the last posted `invoice_items.unit_of_measure`, display only, ADR §12 interim warning) and `locations` (path, quantity) for storage locations with stock |
+| `list_inventory_location_events` | `org, loc, limit ≤ 50, before` | Setup history for Cabinet Home and Admin. Actor display names via `list_organization_member_identities` |
+| `request_inventory_item` (G1-D11) | `org, loc, name, details, request_key` | §17.5. No item, catalog, stock or purchasing write. Rate limit 20 per actor per hour |
+
+### 4.2 Admin-only (`is_org_admin`)
+
+- `revoke_inventory_location_labels`, `replace_inventory_location_labels` (D-6).
+- `approve_inventory_count_lines_as_additional`, `list_inventory_additional_stock_approvals` (G1-D9 C6).
+- `list_inventory_item_requests`, `resolve_inventory_item_request` (G1-D11).
+- `move_inventory_stock`, the general move including into Unassigned (D-7).
+- `archive_inventory_location` with `destination = Unassigned`.
+- `unassign_inventory_location_item` with `disable_rule = true`.
+- `list_inventory_location_count_status`.
+- Existing `is_org_admin` reads, unchanged.
+
+### 4.3 Unchanged owner-only
+
+- Invoice post and removal.
+- Item create and edit (`saveInventoryItemFn`; also changes the unit).
+- `adjust_inventory_location_quantity` and `adjust_inventory_quantity`. These move to Admin plus an idempotent overload in **7G.1c**.
+- Categories.
+- `set_inventory_count_policy`.
+
+### 4.4 Server functions (TanStack)
+
+- Add `assertInventoryMember` next to `assertInventoryAdmin` in `src/inventory/owner-access.ts`, and rename the file to `access.ts` with a re-export for compatibility.
+- New `src/lib/inventory-locations.functions.ts` for the member RPCs. Every handler re-checks the role (Staff or Admin as the table says) **before** the RPC; the DB re-checks again.
+- Switch label issue to `assertInventoryMember`; label revoke/replace and move to `assertInventoryAdmin`; rule set/enable to `assertInventoryMember`.
+- Server functions never read inventory tables directly for Staff.
+
+---
+
+## 5. Inventory-ledger safety model
+
+### 5.1 Invariants (each is a test)
+
+| # | Invariant |
+|---|---|
+| I1 | Creating, renaming, typing, re-parenting, restoring, assigning, unassigning, setting a rule or issuing/revoking a label changes **no** `inventory_items.quantity`, **no** balance quantity, **no** existing balance version, **no** `inventory_adjustments` row and **no** `inventory_transfers` row. The only allowed balance change is a new row with quantity 0 and version 1 for a newly assigned pair (G1-D1) |
+| I2 | Put-away, archive-resolution and Admin move write only `inventory_transfers` plus two balance changes. The org total is unchanged. No `inventory_adjustments` row |
+| I3 | No 7G.1 main-PR path writes `inventory_adjustments`. Adjustments still come only from invoice posting, counts and approvals (7G.4), and owner adjust. G1-D9 adds only a guard on inserting positive `physical_count` rows and two recorded fields on decisions; it writes no ledger row of its own (§16) |
+| I4 | Quantities are never negative. Every quantity path goes through `inventory_apply_balance_delta` |
+| I5 | No new UI reads `inventory_adjustments.previous_quantity`/`new_quantity` (ADR §14A option B condition) |
+| I6 | Every stock-moving RPC is idempotent: same key + same payload replays; a different payload → `23505`; concurrent identical retries → exactly one transfer |
+| I7 | The archive-resolution result is either "all stock moved and the location archived" or "nothing" |
+
+### 5.2 Shared transfer body
+
+`inventory_transfer_internal(org, item, from, to, qty, key, source, actor)` is the 7D `move_inventory_stock` body minus the role check, with `source` validated against the new CHECK list. It is not client-callable.
+- `move_inventory_stock` = Admin check + internal call.
+- `put_away_inventory_stock` = member check + Unassigned-source and storage-destination checks + internal call.
+- Archive resolution loops the internal call.
+
+The lock order stays **item → locations `FOR SHARE` (id order) → balances (location-id order)**.
+
+The internal body sets `inventory_transfers.created_at = clock_timestamp()`, read after the item lock is held, rather than the column default `now()` (transaction start). Transfer times are then ordered consistently with count `submitted_at` (also `clock_timestamp()` under the item lock), which G1-D9's put-away-after-count check relies on (§16.4). Replay semantics are unchanged.
+
+### 5.3 Lock order for new tree operations
+
+**org tree advisory lock (trigger) → location `FOR UPDATE`.** No tree operation locks items or balances, except archive (§5.5). Assign takes:
+- the location `FOR SHARE` (so archive waits);
+- then the items `FOR SHARE` in id order;
+- then an upsert into the registry (unique `(loc, item)`).
+
+### 5.4 Interaction with counts (7G.4)
+
+| Event during an open count page | Result |
+|---|---|
+| Assign or unassign an item | The countable set changes → submit `55000` "Inventory changed…" → reload. Intended |
+| Put-away into the location | The balance version moves → stale → reload |
+| Re-parent or rename | No effect (id-keyed). The page shows the old name until reload |
+| Archive | Submit refused ("not available"). Archive itself is refused while a held line is pending (7G.4 guard) |
+| Approval of an opening count (O) at a location | The item stays assigned while its line is pending (G1-D7), so approval needs no auto-assign (S2). G1-D9 (§16) decides whether the approval may apply |
+
+**Onboarding double-count risk.** A Staff member may count, at a cabinet, invoiced stock that is still recorded in Unassigned. Applying that gain would duplicate it. G1-D9 enforces this in the database (§16). The display measures stay as a first layer:
+- (a) Cabinet Home shows "N in Unassigned · Put away" on assigned items with Unassigned stock.
+- (b) The count Review step shows the preview's `U` code: "N are still in Unassigned. If these came from there, use Put away instead; an admin must check this gain."
+- (c) The Admin review queue shows Unassigned on hand for every gain line and the resolution actions of §16.6. The figure comes from a client-side join with the existing admin item-balances read; the 7G.4 review reads are unchanged.
+
+### 5.5 Archive with stock resolution
+
+`archive_inventory_location(org, loc, dest, key)`:
+1. Role check. If the location is already archived and every derived transfer key exists, return the stored outcome (replay).
+2. Tree advisory lock.
+3. Read the item ids with a balance > 0 at `loc`, then lock those **items** `FOR UPDATE` in id order.
+4. Lock `loc` `FOR UPDATE`. Re-read the stocked items. If any item is not in the locked set → `55000` "Stock just arrived here; try again", and roll back.
+5. Validate:
+   - no active children;
+   - no pending held line (the 7G.4 guard would refuse anyway, but give a clear message first);
+   - when stock exists, `dest` must be active, ≠ `loc` and storage, or Unassigned for an Admin.
+6. For each item: `inventory_transfer_internal(org, item, loc, dest, qty, key||':'||item, 'archive_resolution', actor)`. Auto-assign `dest` when it is storage.
+7. `UPDATE … SET active = false`. The trigger stamps `archived_*`, and the 7G.4 guard re-checks zero stock.
+8. Events: one `archive_resolution` event per item at both locations, then `archived`. A retry replays through the per-item transfer keys, and archiving an already-archived location is a no-op (S1).
+
+Assignments at an archived location stay `active` and dormant. The location is not countable, and a restore brings them back as they were. Rules at an archived location are already "not live" in 7D rows.
+
+### 5.6 Auto-assignment
+
+| Source | Trigger point |
+|---|---|
+| `rule` | Rule set or enable RPC |
+| `stock_arrived` | `inventory_transfer_internal` when the destination is storage (put-away, Admin move, archive resolution) |
+| `manual` | Assign RPC |
+
+Each writes a `product_assigned` event with `details.reason`. Re-assigning an inactive row re-activates it.
+
+### 5.7 Posted-invoice removal before 7G.R
+
+Behavior is unchanged. More put-away means more removals refused with "Move N … back to Unassigned". The Admin guidance text (UI help on the removal dialog error) says: "Don't fake moves. Wait for 7G.R, or contact support." Removals are rare. This is the accepted interim risk of ADR option B.
+
+---
+
+## 6. QR-label model
+
+| Topic | 7G.1 rule |
+|---|---|
+| Identity | Location `id`. A label = 256-bit token, SHA-256 hash stored. **Existing labels are untouched.** The postcheck proves every active hash resolves to the same location id |
+| URL | `${PUBLIC_APP_ORIGIN}/count/<token>`. `PUBLIC_APP_ORIGIN` is a build-time env (`VITE_PUBLIC_APP_ORIGIN`, default `https://app.sport-spend.com`) and **never** `window.location.origin`. Labels printed on a preview Worker therefore still point at production. The scanner keeps accepting tokens from either production host (`countTokenFromScan`) |
+| Issue | Any member, active storage only, cap **10 active** per location checked under location `FOR UPDATE`. `label_issued` event |
+| Reprint | The token cannot be re-shown, so a reprint means "Print another label" (a new token, which counts toward the cap). At the cap, the UI says "This location has 10 working labels. Ask an admin to replace them." |
+| Sheet print | The client calls `issue_inventory_location_label` once per selected location (S3) and builds the printable sheet (A4/Letter grid, 70 mm cells) from `qrLabelSvg`. If a call fails part-way, the labels already issued stay valid and are printed; the rest can be retried |
+| Printed text | Leaf name, large, plus the path in small text, plus "Scan to open this location". Detecting a label printed under an old name is deferred (S6, D-13) |
+| Revoke / replace | Admin only. Revoke is permanent. Replace is atomic (revoke all + issue one) |
+| Archive | Labels are suspended (the resolver gives `location_unavailable` + `archived: true` + id for members). Restore re-enables them |
+| Landing | `/count/<token>` → resolve → switch org → **`navigate({ to: '/inventory/l/$locationId', replace: true })`** (Cabinet Home). The count lives at `/inventory/l/$locationId/count`. `/count/location/$locationId` redirects there. The `/count` index (scanner + picker) stays, with a path-aware picker |
+| Archived label (member) | "This location is archived." With a Restore button (any member) when the parent is active |
+| Unknown / other org / removed member | The same bare "not available" (unchanged) |
+| Status values | Unchanged (`available`, `replaced`, `location_unavailable`, `unavailable`). New information goes in extra keys only, so old tabs never show `undefined` |
+| Idempotency | Issue is deliberately non-idempotent. The cap bounds double-taps |
+
+---
+
+## 7. Location hierarchy rules
+
+1. **Optional:** NULL parent = top level. Any storage type may nest under any storage type.
+2. **Depth ≤ 6**, counting the root as 1, enforced for the whole moved subtree.
+3. **Names:** 1–120 chars after whitespace collapse. Unique among siblings, case-insensitive, archived siblings included. "Shelf 1" may exist in many cabinets. Duplicates under one parent → `23505` "There is already a location called X in Y."
+4. **Cycles:** refused for self, descendant and under concurrency (the tree lock serializes opposite moves).
+5. **Unassigned:** never a parent or child, never renamed, archived or labeled; always shown separately.
+6. **Moves** never change quantities, labels, counts, rules or assignments. Children follow.
+7. **Stock at non-leaf nodes** is allowed (e.g., a room with a floor case). Rollups are display-only ("12 items in 3 cabinets").
+8. **Archive:** no active children. Stock is resolved first (§5.5). No pending held count lines. Archived locations cannot be a parent, a move target or a put-away destination.
+9. **Restore:** the parent must be active. Restore the ancestors first (the UI offers "Restore Cabinet A first").
+10. **Type** is descriptive. It drives an icon and the default child type in the UI only, never permissions.
+11. **Deletion:** none (as today). Locations are archived.
+
+---
+
+## 8. Staff and Admin workflows
+
+| Flow | Who | Steps / RPCs |
+|---|---|---|
+| Create a room, then a cabinet in it | Staff, Admin | Inventory → Add location → type → name → (parent) → Create. `create_inventory_location` (6-arg) |
+| Add shelves fast | Staff, Admin | Cabinet → ⋯ → Add inside → "Shelf" → name, with "Add another" that keeps the sheet open and auto-increments "Shelf 2" |
+| Assign products at zero | Staff, Admin | Cabinet → Add product → search → multi-select → Assign. `assign_inventory_location_items`. Rows show **0** and "Not yet counted" |
+| Set Min/Target | Staff, Admin | Item row → Min/Target sheet. 7D RPC (widened) |
+| Print QR | Staff, Admin | Cabinet → ⋯ → QR label → Print. Or Inventory → select several → Print labels (sheet) |
+| Put away invoiced stock | Staff, Admin | Inventory → **Put away (N items)** → item → destination (recent, search, scan) → qty → "Put 12 rolls of Leukotape P in First Team ATR › Cabinet A". `put_away_inventory_stock` |
+| Opening count for never-invoiced stock | Staff (held, rule O) → Admin approves | Cabinet → Count → enter → Review shows "N lines need an admin's review" → Submit. Admin → Inventory → Review (7G.4) |
+| Rename / move / change type | Staff, Admin | ⋯ → Rename / Move to… (tree picker excluding self and descendants) / Type |
+| Archive (empty) | Staff, Admin | ⋯ → Archive → confirm |
+| Archive with stock | Staff (to storage), Admin (also Unassigned) | ⋯ → Archive → "Cabinet A holds 3 items. Move them to…" → destination → Confirm. `archive_inventory_location` |
+| Restore | Staff, Admin | Show archived → ⋯ → Restore |
+| Unassign | Staff (balance 0, no rule), Admin (may disable rule) | Item row → ⋯ → Remove from this location |
+| Find an item | Staff, Admin | Cabinets search "leuko" → item → locations with quantities |
+| Can't find an item | Staff → Admin | Add items → no match → **Can't find it?** → name prefilled → send. Admin → Inventory → Item requests → create the item (existing flows) → **Mark added** (optionally add it to that cabinet), or **Decline** with a note. `request_inventory_item`, `resolve_inventory_item_request` |
+| Resolve a `U` hold | Staff, Admin | Default: put away the stock that is not put away yet → recount the cabinet (the recount replaces the held line). Exception: an Admin chooses **Approve as additional stock** with a reason (§16.6) |
+| Revoke / replace labels | Admin | Cabinet → ⋯ → Labels → Replace / Revoke |
+| Admin general move | Admin | Existing workspace Move dialog, widened from owner to admin |
+
+---
+
+## 9. Mobile UX specification (375 px first)
+
+### 9.1 Navigation
+
+> §17.3 and §17.4 supersede §9.1–§9.3 where they differ (Scan tab, contents first, bottom action bar, Staff vocabulary).
+
+- **Staff bottom nav:** Home · Request · **Inventory** · My Requests · Profile. That is 5 tabs; the current shell fits 4 at equal width, so verify ≥ 64 px per tab at 375 px.
+- Admins reach the same Inventory browse and Cabinet Home from the Admin workspace (a Locations tab row → Cabinet Home) and from a "Cabinets" link in the Admin nav. Admin keeps the existing desktop workspace.
+- Routes:
+
+| Route | Contents |
+|---|---|
+| `/inventory/l` | Browse (tree) |
+| `/inventory/l/$locationId` | Cabinet Home |
+| `/inventory/l/$locationId/count` | Count |
+| `/inventory/put-away` | Put away |
+
+  All four are in both route lists.
+
+### 9.2 Inventory (browse)
+
+Top to bottom:
+- a **Scan** button (full width, primary);
+- a search box ("Find a location or item");
+- a **Put away · N items waiting** banner when Unassigned holds stock;
+- a collapsible tree:
+  - each row shows the type icon, name, a secondary "12 items · 2 under review" line and a chevron;
+  - tapping the row opens Cabinet Home; tapping the disclosure expands it;
+- a floating **+ Add location** button.
+- Archived locations are hidden behind "Show archived".
+- Empty org: "Start with a room or cabinet. You can add shelves and bins inside it later." with one button.
+
+### 9.3 Cabinet Home
+
+- **Header:** breadcrumb path, where each ancestor is a link that truncates from the left ("… › ATR › Cabinet A"). Then the type chip and "Last counted 3 days ago" / "Never counted".
+- **Actions row (44 px buttons):**
+  - **Count**;
+  - **Add product**;
+  - **Put away here** (when any assigned item has Unassigned stock);
+  - **⋯**: Add inside, Rename, Move, Type, QR label, Archive.
+  - (Use, Move and Restock arrive in 7G.2/7G.3; their slots stay hidden, not disabled.)
+- **Children first:** cards ("Shelf 1 · 6 items"), horizontally scrollable when > 3.
+- **Items:** one row per item with:
+  - name (2 lines max) and SKU · manufacturer in small text;
+  - right-aligned **big quantity** with the unit ("**12** rolls");
+  - badges: *Not yet counted*, *Under review*, *Recount requested*, *Below Min* (computed from rule and balance; display only in 7G.1), *N in Unassigned*.
+- Search appears at 8+ items.
+- **Never shown to Staff:** prices, vendors, costs, budgets, invoice numbers, org totals across other locations.
+- **Setup history** (collapsed): the last 10 location events.
+
+### 9.4 Sheets (bottom sheets, keep values on error)
+
+- **Add location:** type chips (Room, Cabinet, Shelf, Bin, Cart, Bag, Fridge, Kit, Facility, Other) → name → "Inside: <current>" (changeable) → **Create Cabinet A** (the button states the type and name). Checkbox "Add another".
+- **Add product:** search (debounced 250 ms, `search_inventory_stock` with `location_id`). Rows have checkboxes, and already-assigned rows are greyed "Already here". Footer: **Assign 3 products to Cabinet A**. Empty result: "**Can't find it?** Ask an admin to add it" → the item request sheet, prefilled (G1-D11, §17.5).
+- **Put away:**
+  - item → destination → quantity stepper (max = Unassigned on hand);
+  - an inline unit warning when `last_receipt_unit ≠ unit`: "Received as BX; stocked in rolls. Enter rolls.";
+  - confirm: **Put 12 rolls of Leukotape P in Cabinet A**;
+  - success toast: "Cabinet A now has 12 rolls · 8 left in Unassigned".
+- **Archive with stock:** a list of what will move. The destination picker excludes this location, its descendants and archived locations; Unassigned shows for Admin only. Confirm: **Move 3 items and archive Cabinet A**.
+- **QR label:** a preview of the printed label → **Print** (opens the print page) and "Print several…" → multi-select of locations in this subtree.
+
+### 9.5 Rules
+
+- Touch targets ≥ 44 px.
+- No tables under 768 px.
+- Every write button states quantity, unit, item and location.
+- Errors keep the sheet open with its values and show the server message.
+- A camera failure falls back to the location list.
+- A request key is created when the sheet opens and reused on retry.
+
+---
+
+## 10. Existing-stock migration strategy
+
+1. **No quantity moves in the migration.** All FCC stock stays in Unassigned.
+2. **Backfill assignments** (§3.8). The postcheck proves: for every storage location, the new expected set equals the old set from `inventory_countable_balances`, plus live rule pairs (expected 0 in FCC; the precheck reports the exact number).
+3. **Existing flat locations** (e.g., First Team ATR, FCC2 ATR, Academy ATR) become top-level `other`. After release, Staff set the types (Room) and create cabinets inside them. There is no automatic restructuring.
+4. **Onboarding path after release:**
+   - (a) invoiced stock in Unassigned → **Put away**;
+   - (b) physical stock never invoiced → assign at zero → **opening count** (held, O) → Admin approves;
+   - (c) residue left in Unassigned after put-away (unit mismatch) → Admin correction (owner today; Admin in 7G.1c).
+5. **Read-only production precheck** (SQL Editor, before the window). It reports:
+   - counts per org: storage and archived locations, balance rows by (qty > 0, item active), rules, rule pairs lacking a balance row, active labels per location (max must be ≤ 10, or the cap is grandfathered: issuing is refused until below the cap, and existing labels are never revoked);
+   - any name collision under the new normalization (should be 0, since the new index is weaker);
+   - pending held lines;
+   - the 7G.4 fingerprint.
+6. **In-migration postcheck**, same transaction:
+   - item, adjustment, transfer, count, decision, evaluation, rule, receipt and removal hashes identical;
+   - balance hash identical **except** the new zero rows, which are listed and verified quantity 0, version 1, each matched to a new assignment;
+   - `quantity = Σ balances` for all items;
+   - label hash → location map identical;
+   - one Unassigned per org;
+   - every new function SECURITY DEFINER with the expected grants;
+   - no client grants on the new tables and no TRUNCATE.
+7. **Rollback** (`rollback.sql`): allowed only while no 7G.1 data exists beyond the backfill (no events, no parent set, no non-`other` type, no requests, no `put_away`/`archive_resolution` transfers, no materialized rows beyond the backfill). After that, rollback is application-only: the old app works against the new schema (§11).
+
+---
+
+## 11. Compatibility risks
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| The old app (open tabs, cached bundle) during the window between migration and Worker deploy | Calls old signatures | Every old signature is kept (§3.9). Status values are unchanged. Old count pages keep working, since versions stay positive (G1-D1) |
+| The old Admin UI shows flat names after nesting starts | "Shelf 1" ambiguous in old pickers | Nesting happens only through the new app. The release order is migration → deploy within the same window |
+| 7G.4 `fingerprint.sql` hashes `inventory_locations` rows (`r::text`) | New columns change the hash | Expected. Re-baseline in the 7G.1 release evidence and document it in the README |
+| `list_countable_inventory_locations`, `list_receiving_destinations` | Flat names after nesting | Both stay **unchanged** (S4). The new app decorates them with paths from the tree read |
+| G1-D9 new rule code `U` | The deployed 7G.4 app does not know it | Its labels fall back to the raw code (`countReviewRuleLabel` returns `code`), so it shows "U", not `undefined`. The pre-7G.4 four-argument submit refuses a count that holds anything, `U` included, with the existing refresh message. A 7G.4-app approval of a gain blocked by `U` gets the guard's plain-language error. The new app ships in the same window |
+| G1-D10 rule version `count-review-v2` | Old and new evaluations carry different labels | Verified in §16.10. No code compares the value; reads pass it through; cumulative sums ignore it; v1 history is kept. The deployed app's review intro shows "Rule set: count-review-v1" until the new app ships (cosmetic) |
+| Widening owner → member on `create/update/set_active` | Staff could call the old 3-arg create through the API | That is the intended permission (ADR §1). The old signature writes an event and obeys every trigger. The rate limit applies to both overloads |
+| PostgREST overload ambiguity | A call could match two overloads | New overloads have **no defaults** and distinct parameter-name sets. Integration tests call every overload by name |
+| Rule writes widened to Staff | Staff can edit an Admin's Min/Target | ADR §13 approves this. Events record it |
+| Staff 5th nav tab | Crowding at 320 px | Measure at 320/375. Label text can shrink to 11 px. Icons stay |
+| `count.$token` behavior change (count → Cabinet Home) | One more tap to count | Cabinet Home puts **Count** first. Approved in the ADR (§5) |
+| The auth `redirect` resume for `/count/<token>` | Must survive the new redirect | The token route still resolves first. Test the sign-in → resume → Cabinet Home path |
+| The pre-existing org-deletion bug with count sessions (`tg_guard_inventory_count_history`) | Unchanged | Not fixed here. New guards allow org cascade explicitly |
+| Lovable sync | Pushed commits sync to the editor | Branch from main. No force-push. Keep the branch building |
+| Cloudflare preview Worker builds point at production Supabase | A preview tab can write production | Do not open preview Workers logged in. QA uses the disposable DB and the isolated Vite harness (memory: `.env.test.local` is production) |
+
+---
+
+## 12. Regression-test plan
+
+### 12.1 SQL behavior (`supabase/tests/phase7g1_staff_locations_behavior.sql`, disposable DB)
+
+- **Hierarchy:**
+  - create at the top and nested;
+  - sibling duplicate refused, including across case and space and against an archived sibling;
+  - the same name under different parents is allowed;
+  - depth 6 OK and 7 refused, for both create and moving a subtree of height 3 under depth 4;
+  - cycles: self, two-node, deep chain;
+  - Unassigned as parent or child refused;
+  - archive with an active child refused;
+  - restore under an archived parent refused;
+  - archived as a parent or move target refused.
+- **I1 invariant:** after each of create, rename, type, re-parent, archive (empty), restore, assign, unassign, rule set, label issue, revoke and replace, the hashes of items, adjustments, transfers and existing balances are identical. The only allowed diff is the new zero rows from assignments.
+- **Assignment:**
+  - creates a zero row only when absent;
+  - re-assign re-activates;
+  - unassign refused with balance > 0, with a Staff-held rule, or with a pending held line (G1-D7);
+  - Admin `disable_rule` works.
+- **Expected set:** with assignment + active item, at zero, the item is countable; an archived item with qty > 0 is countable; an unassigned item with qty 0 is not. Backfill equality per location.
+- **Put-away:**
+  - Unassigned → storage OK;
+  - to Unassigned, from storage, or to archived refused;
+  - over on-hand refused;
+  - fractional ≤ 6 dp;
+  - replay and payload-mismatch `23505`;
+  - destination auto-assigned;
+  - `source='put_away'`;
+  - org total unchanged;
+  - no adjustment row.
+- **Archive resolution:**
+  - Staff → storage OK; Staff → Unassigned refused; Admin → Unassigned OK;
+  - atomic rollback on a mid-loop failure (induced);
+  - a held line pending refuses;
+  - `archived_at/by` set.
+- **Labels:**
+  - Staff issue OK;
+  - the 11th refused;
+  - Staff revoke/replace refused; Admin OK;
+  - the resolver's extra keys; an archived location gives `location_unavailable` + id for members only; other org → `unavailable`.
+- **Rules:** Staff set OK; auto-assign; events; the stale `_expected_updated_at` → `55000`.
+- **Count interplay:**
+  - assign during an open page → stale;
+  - an O line's item cannot be unassigned while pending (G1-D7);
+  - the 7G.4 suite (`phase7g4_*`) re-runs green. Any fixture that G1-D9 forces to change is listed and reviewed (§16.9); no assertion is weakened.
+- **Phantom-stock guard (G1-D9):** every case in §16.9.
+- **Rate limit:** the 51st create in an hour is refused.
+- **Events:** append-only (UPDATE/DELETE refused); org cascade allowed.
+- **Item requests (G1-D11):**
+  - create needs a member and an active storage location;
+  - replay and a payload mismatch with the same key;
+  - a duplicate open request is returned, not inserted;
+  - the 21st in an hour is refused;
+  - `added` needs an active item of the same org, and with `add_to_location` assigns it;
+  - `declined` needs a note;
+  - a second resolution is refused; UPDATE and DELETE are otherwise refused;
+  - the I1 hashes (items, catalog, balances, adjustments, transfers, supply requests) are unchanged by create and resolve.
+- **Count-review v2 and the phantom-stock guard:** §16.9.
+
+### 12.2 Authorization over real PostgREST (`tests/phase7g1-locations-integration.test.ts`)
+
+- Roles: owner, admin, staff, other-org owner, other-org staff, removed member, non-member, anon.
+- Every new and widened RPC × every role, against the matrix in §4.
+- Foreign ids → not found.
+- Grant audit: no `anon` EXECUTE, and no client privilege on the new tables, including TRUNCATE.
+- **Price leakage:** a key allowlist for every member read payload (no `price`, `cost`, `vendor`, `budget`, `invoice`, `last_purchase`).
+
+### 12.3 Races (`supabase/tests/phase7g1_race_check.sh`, two sessions)
+
+- Concurrent opposite re-parents (A→B and B→A) → exactly one succeeds, no cycle.
+- Concurrent same-name creates under one parent → one row.
+- 20 concurrent label issues → exactly 10 active.
+- Archive vs an incoming put-away → either the put-away lands and the archive aborts with `55000`, or the archive commits and the put-away is refused. Never stock at an archived location.
+- Archive vs a concurrent child create → serialized by the tree lock.
+- Concurrent identical put-away retries → one transfer.
+- Put-away vs count submit → no deadlock; the count goes stale.
+- G1-D9 races: §16.9.
+
+### 12.4 Mutation and release checks
+
+- `phase7g1_mutation_check.sh`: disable the cycle check, the depth check, the cap `FOR UPDATE`, the Staff Unassigned refusal, the I1 guard and each G1-D9 component (rule `U`, the ledger guard, the put-away-after-count check, the acknowledgment requirement), one at a time. Each mutant must be caught by the suite.
+- `phase7g1_release_check.sh`: precheck → migration → postcheck → induced-failure rollback → refused re-application → `rollback.sql` round trip on a fresh DB.
+- `tests/phase7g1-release-files.test.ts` pins the checksums.
+
+### 12.5 Existing suites that must stay green
+
+7A.1, 7A.2, 7B.1–7B.5, 7C, 7D, 7E, 7G.4, the admin order prep check, the old-app compatibility test (`phase7a1-old-app-compat.test.ts` plus a new 7G.1 old-signature test), and `npm test` and `npm run build`. The 7G.4 suites run with the §16.7 fixture change and the four v1→v2 assertion updates of §16.10, and nothing else. The known pre-existing failures stay as listed in memory: the Henry Schein fixtures and the 6C.4/7A race scripts on the posted-document message.
+
+### 12.6 UI (Vitest + isolated Vite harness, no production Supabase)
+
+- Pure helpers: path building, tree from flat, depth/cycle client pre-checks, put-away validation, write-button copy, `countLabelUrl` uses the configured origin.
+- **Staff standard (§17.6):**
+  - a Staff-copy lint over Staff components and strings (§17.2 forbidden terms; no money fields);
+  - tap-budget scripts for UA-1 and UA-3 to UA-6 in the harness;
+  - target-size, font-size and contrast checks at 320 and 375 px;
+  - the action registry hides 7G.2/7G.3 actions while `capabilities` say false;
+  - rule `U` labels for Admin and Staff.
+- Route gate: Staff reach `/inventory/l…` and `/inventory/put-away` and stay bounced from `/inventory` (the workspace). Admins are never bounced.
+- `count.$token` → Cabinet Home redirect, including the auth-resume path.
+- 375 px and 320 px layout snapshots: nav, Cabinet Home, sheets.
+
+---
+
+## 13. Implementation sequence (approved order)
+
+0. **Kickoff checks** (no code):
+   - confirm G1-D11;
+   - agree the order of the Staff nav change against Staff Workspace v2 (R-3);
+   - re-run the §1.7 production precheck reads.
+1. **Branch** `feature/inventory-staff-locations-7g1` from the then-current `main`, in `~/Projects/MedSpend`.
+2. **Migration**, one file, in this order:
+   1. preflight and snapshot;
+   2. DDL (§3.1–3.6, including `inventory_item_requests`);
+   3. tree and registry triggers; helpers;
+   4. redefined `inventory_countable_balances`;
+   5. `inventory_transfer_internal` and the replaced location, label and rule functions;
+   6. **count review:**
+      - evaluation CHECK swaps (v2, `U`);
+      - amended `inventory_count_review_evaluate` (C1);
+      - `inventory_count_submit` and `preview_inventory_count` with the v2 literal only;
+      - decision columns and CHECKs (C4);
+      - triggers C3 and C5;
+      - C6 RPC and read;
+   7. new location and item-request RPCs;
+   8. backfill; grants;
+   9. postcheck (including the §16.10 body-equivalence proof and the §16.11 grant audit).
+3. **SQL suites** on a disposable DB: 7G.1 behavior, race and mutation, then the 7G.4 suites (with the §16.7 fixture change and the §16.10 assertion updates). Iterate until green.
+4. **Release package** `supabase/release/phase7g1/`: README (notes that the 7G.4 postcheck is superseded), precheck, postcheck, fingerprint, rollback. Pin it with the release-files test.
+5. **Regenerate** `src/integrations/supabase/types.ts` from the disposable DB (never run prettier on it).
+6. **Server functions:** member and admin asserts, `inventory-locations.functions.ts`, item requests, the C6 approval, widened label, rule and move functions.
+7. **Staff experience (§17):**
+   - action registry and `capabilities`;
+   - Cabinet Home (contents first);
+   - Scan tab and scan flow;
+   - Cabinets browse; sheets (add location → print, add items, put away, can't find it);
+   - Staff vocabulary;
+   - label print and `PUBLIC_APP_ORIGIN`.
+8. **Routes and gate:** `/inventory/l…`, `/inventory/put-away`; `/count/$token` → Cabinet Home; the `/count/location/$id` redirect.
+9. **Admin workspace:**
+   - Locations tree and paths;
+   - Admin label controls;
+   - review queue: Unassigned on hand, the `U` label, the three resolution actions, additional-stock history;
+   - item-request queue;
+   - the Admin Move dialog.
+10. **Integration and UI tests** (PostgREST roles, Staff-copy lint, tap budgets, accessibility), build, full `npm test`.
+11. **Independent review** (as for 7G.4), then the user's review.
+12. **Release** (only when the user says so): precheck → migration → postcheck → merge → Worker deploy → read-only acceptance → live Staff and Admin smoke, including UA-11 and UA-12.
+13. **7G.1c** (separate PR, after acceptance):
+    - Admin opening balance and idempotent Admin adjust, both adopting the G1-D9 acknowledgment at storage locations;
+    - unit-change guard.
+
+## 14. Explicit exclusions
+
+- **7G.2:** consumption, use, return, waste, undo/reversal, the location activity feed of ledger movements, Low/Restock badges as actionable, `allow_fractional`.
+- **7G.3:** general Staff storage↔storage transfers, the Restock action, scan-to-destination for transfers, transfer reversal.
+- **7G.5:** unit conversions, unit confirmation, restate unit, put-away destination hints from requests/receipts, Needs-purchasing summary, notifications.
+- **7G.R:** posted-invoice removal changes, ledger immutability trigger, location snapshot columns on adjustments, count-session path snapshots (G1-D4).
+- **7G.1c** (separate PR): Admin opening balance, idempotent Admin adjust, unit-change guard.
+- **Other:**
+  - Staff creating inventory items (G1-D5);
+  - offline mode;
+  - multi-item put-away baskets;
+  - location deletion;
+  - bulk import of a location tree;
+  - printing on label printers beyond the browser print dialog;
+  - prices, vendors or budgets on any Staff surface;
+  - changes to `public.locations`, purchasing, receiving or budgets;
+  - fixing the pre-existing org-deletion bug;
+  - detecting labels printed under an old name (S6);
+  - product-barcode (GTIN) scanning to identify items. Location QR scanning is in scope; item barcodes are a later candidate under the ToteScan standard;
+  - notifications for item requests.
+
+---
+
+## 15. Recommended PR scope and acceptance gates
+
+### PR 7G.1 (one PR: migration + release package + app)
+
+**Contents:** §3–§9, §12, §16 and §17. Its ledger-table changes are the `inventory_transfers.source` CHECK and G1-D9's insert guard on positive `physical_count` rows. It replaces no 7E function. Of the 7G.4 functions it replaces `inventory_count_review_evaluate` (rule `U`) and, for the version literal only, `inventory_count_submit` and `preview_inventory_count` (§16.10).
+
+### Gates
+
+| Gate | Pass condition |
+|---|---|
+| G0 Decisions | G1-D1 to G1-D10 and S1–S6 locked (2026-12-11). G1-D11 confirmed at kickoff |
+| G1 Build | `npm run build` and `npm test` green (known pre-existing failures listed); SQL behavior, race and mutation suites green on a disposable DB; the 7G.4 suite unchanged and green |
+| G2 Invariants | I1–I7 and D9-1 to D9-5 (§16.2) tests pass. Every migration postcheck assertion passes, including backfill set equality and label-resolution equality |
+| G3 Security | Role × RPC matrix over PostgREST; grant audit; price-leakage allowlist; cross-org and removed-member refusals |
+| G4 Compatibility | Old signatures exercised by the old-app test; old count page submit OK; `/count/<token>` printed labels resolve to the same location |
+| G5 Staff standard | §17.6 UA-1 to UA-10 pass in the isolated harness at 320 and 375 px. Screenshots reviewed: Scan → Cabinet Home, Cabinets, Add location → Print, Add items, Can't find it, Put away, Remove location with stock. No prices on Staff screens |
+| G6 Independent review | Verdict A or B, with no blocking items |
+| G7 Release | Precheck matches the expected production counts; migration + postcheck in the SQL Editor; fingerprint re-baselined; merge; Worker deployed |
+| G8 Acceptance (live) | See below |
+
+**G8 acceptance (live):**
+- **Staff on a phone:**
+  - creates *First Team ATR* (Room) › *Cabinet A* (Cabinet) › *Shelf 1*;
+  - assigns *Leukotape P* at 0;
+  - sets Min 5 / Target 20;
+  - prints a label; scanning it opens **Cabinet Home**;
+  - opening-counts 20 of an item with **no** Unassigned stock, which is **held** (O, G, CG);
+  - the Owner approves → 20.
+- **Phantom guard:** for an item that still has stock in Unassigned:
+  - an opening count at a cabinet is held with `U`;
+  - a plain approval is refused;
+  - Staff put the stock away, then recount; the recount supersedes the held line and applies with no difference;
+  - the organization total is unchanged throughout.
+- **Staff puts away** invoiced stock from Unassigned. The org total is unchanged and one `put_away` transfer is recorded.
+- **Old labels** open Cabinet Home for the same location.
+- **Staff standard (live):**
+  - UA-11: Cabinet Home within 2 s of a scan;
+  - UA-12: first use without help;
+  - a "Can't find it" request is resolved by the Owner as added and assigned to the cabinet;
+  - the version check: the first live evaluation stores `count-review-v2`, and earlier rows still read `count-review-v1`.
+- A **Staff archive** with stock goes to a storage destination; Staff cannot pick Unassigned.
+- **Snapshot fingerprints** are otherwise unchanged.
+
+Admin-role (non-owner) live smoke stays pending while production has 0 admin memberships, the same as the 7G.4 closeout. Use the rolled-back SQL impersonation probes for it.
+
+### PR 7G.1c (follow-up, small)
+
+- Opening balance, idempotent Admin adjust, unit guard.
+- **G1-D9 extension:** an Admin opening balance or upward correction at a **storage** location while the item has Unassigned stock requires the same additional-stock acknowledgment (§16.7). Corrections **of Unassigned itself** are the §16.6 route B and need none.
+- Gates G1–G4 and G6–G7 for those paths, plus the double-apply regression test (same key twice → one row).
+
+---
+
+## 16. G1-D9: Phantom-stock guard (LOCKED 2026-12-11)
+
+### 16.1 Problem and objective
+
+**Phantom stock** is invoiced stock that sits in Unassigned (owned, not yet located) and is physically on a cabinet shelf. If a count at that cabinet adds it as a gain, the organization total counts it twice. Unassigned is never counted, so nothing would ever detect the duplicate.
+
+There are two paths to it today:
+- **Held gains.** Rules O and G and CG hold the line; approval adds the difference.
+- **Small automatic gains.** A gain of 1–2 that fires no rule is applied at submit. Repeated, these build up duplicates (CG limits the build-up to under 3 per 30 days per item and location, but does not stop it).
+
+**Objective (approved):** no count may increase stock at a storage location while the same item holds stock in Unassigned, unless an Admin explicitly records the increase as additional stock.
+
+### 16.2 Database invariants
+
+| # | Invariant |
+|---|---|
+| **D9-1** | A `physical_count` adjustment with `adjustment_amount > 0` is written only if, when it is written (the item row is locked), the item's Unassigned balance is 0. The one exception is an approval recorded as additional stock: `additional_stock_acknowledged = true`, a reason of at least 10 characters, and the Unassigned quantity at decision time all stored on the decision. |
+| **D9-2** | A count line whose counted quantity exceeds the system quantity is never applied automatically while the item's Unassigned balance is > 0. It is held with rule code `U`. |
+| **D9-3** | A held gain is never approved if stock was transferred **from Unassigned** into the same item and location after that line was submitted. The counted shelf may already include that stock, so the line must be recounted. |
+| **D9-4** | Decreases and zero differences are evaluated exactly as under count-review-v1. `U` never fires for them. |
+| **D9-5** | No G1-D9 path moves stock, writes a ledger row of its own or changes an existing row. A refusal rolls back the whole submit or decision. |
+
+### 16.3 Components (smallest database-enforced design)
+
+| # | Component | Kind | 7G.4 impact |
+|---|---|---|---|
+| C1 | **Rule `U`** in `inventory_count_review_evaluate`: if `_gain > 0` and the item's Unassigned balance is > 0, add code `U`. Because the line then has a code, it is held (the existing `held := cardinality(codes) > 0`). The function looks the balance up itself through the org's `kind = 'unassigned'` location. | Replaces one internal function. Same signature, grants and return shape. Two added statements | `inventory_count_submit` (both submit signatures) and `preview_inventory_count` call it as before. Their logic is unchanged; only the version literal changes (§16.10) |
+| C2 | The `inventory_count_line_evaluations.rule_codes` CHECK is swapped to allow `U`. | Constraint swap; validates existing rows (small) | Existing rows are unaffected |
+| C3 | **Ledger guard**, trigger `inventory_adjustments_unassigned_gain_guard` (function `tg_guard_inventory_count_gain`): `BEFORE INSERT ON inventory_adjustments`, only for `source_type = 'physical_count' AND adjustment_amount > 0`. If the item's Unassigned balance is > 0 and the transaction-local setting `medspend.count_additional_stock` is not `'on'`, it raises `55000`: "N <unit> of <item> are still in Unassigned. Put them away (or correct Unassigned) and recount, or approve this count as additional stock." | New trigger. Its name sorts after the existing `inventory_adjustments_default_location`, so it fires second (PostgreSQL fires same-event triggers in name order) | This is the structural backstop for D9-1, independent of C1. Normally C1 holds such lines, so the automatic path never reaches it. The approval path hits it unless acknowledged |
+| C4 | **Decision fields:** `inventory_count_line_decisions` gains `unassigned_quantity numeric NULL` and `additional_stock_acknowledged boolean NOT NULL DEFAULT false`, plus two CHECKs: (1) `NOT additional_stock_acknowledged OR (decision = 'approved' AND applied_delta > 0 AND char_length(btrim(coalesce(reason,''))) >= 10)`; (2) `decision <> 'approved' OR applied_delta <= 0 OR unassigned_quantity IS NOT NULL`, added **`NOT VALID`**. It binds every new gain approval to record the Unassigned quantity without asserting anything about pre-7G.1 rows. | `ADD COLUMN` with a constant default: no rewrite and no UPDATE, so the append-only guard does not fire | Old rows: `NULL` / `false` |
+| C5 | **Decision trigger** `inventory_count_line_decisions_unassigned_gain` (function `tg_check_inventory_count_gain_decision`): `BEFORE INSERT ON inventory_count_line_decisions` when `decision = 'approved' AND applied_delta > 0`. (a) D9-3: refuse with `55000` "Stock was put away at <location> after this count. Reject it or let a recount replace it." if any `inventory_transfers` row for the item has `to = line location`, `from = the org's Unassigned` and `created_at > evaluation.submitted_at`. (b) Set `NEW.unassigned_quantity` to the current Unassigned balance. (c) Set `NEW.additional_stock_acknowledged = (setting = 'on' AND unassigned > 0)`. | New trigger. Its name sorts after the existing `inventory_count_line_decisions_check`, so the 7G.4 shape checks run first | `decide_inventory_count_lines` body unchanged |
+| C6 | **Admin RPC** `approve_inventory_count_lines_as_additional(org, count_line_ids, reason, exceptional, request_key, expected_versions)`, `is_org_admin`, plus the Admin read `list_inventory_additional_stock_approvals(org, limit ≤ 50, before)` (item, location path, applied delta, Unassigned quantity, reason, approver, time). The 7G.4 history read stays unchanged. It requires a reason of at least 10 characters, sets `medspend.count_additional_stock = 'on'` for the transaction only, calls `decide_inventory_count_lines(org, ids, 'approve', reason, exceptional, 'additional:' || request_key, expected_versions)`, then resets the setting. | New RPC | Every 7G.4 approval rule is inherited unchanged: a different Admin must approve, the single-Admin flagged exception, expected versions, "Recount needed", all-or-nothing, idempotent replay. The `additional:` key prefix keeps its replays apart from plain approvals |
+| C7 | `inventory_transfer_internal` stamps `created_at = clock_timestamp()` (§5.2). | Part of the 7G.1 extraction | Makes C5(a)'s time comparison follow lock order |
+
+**Why the setting cannot be forged:** PostgREST exposes only `public` functions, and `set_config` is not one of them. No public RPC sets `medspend.count_additional_stock` except C6. This is the same trust model as `medspend.inventory_sync` (7A.1).
+
+### 16.4 Lock order and concurrency
+
+No new lock is acquired. Every G1-D9 check reads under locks the 7G.4 and 7A.1 paths already hold:
+
+| Path | Locks already held when the check runs | Check |
+|---|---|---|
+| Count submit | Every counted item `FOR UPDATE` (id order), then the location `FOR UPDATE` | C1 reads the Unassigned balance per line; C3 if a gain is applied |
+| Approval (`decide…` or C6) | Items `FOR UPDATE`, locations `FOR UPDATE`, memberships `FOR SHARE` | C3 on the adjustment insert, then C5 on the decision insert |
+| Invoice posting into Unassigned | The item `FOR UPDATE` (primitive) | — |
+| Put-away / Admin move | Item `FOR UPDATE` → locations `FOR SHARE` → balances | — |
+
+Every writer that can change an item's Unassigned balance (posting, put-away, move, owner adjust, invoice removal) holds that item's row lock. So, for the same item:
+- the check and the competing write are serialized;
+- the Unassigned value read is the committed truth at that point in lock order;
+- C5's `created_at` comparison is consistent, because both timestamps are `clock_timestamp()` taken under the item lock (C7).
+
+No new lock edges means no new deadlock cycles.
+
+### 16.5 Behavior matrix
+
+| Situation (same item) | Unassigned | Result |
+|---|---|---|
+| Count, difference 0 | any | Auto-applied (unchanged) |
+| Count, loss | any | As before (auto or held by L1/L2/Z/CL) |
+| Count, gain of 1–2, no other rule | 0 | Auto-applied (unchanged) |
+| Count, gain of 1–2 | > 0 | **Held, `U`** |
+| Count, gain ≥ 3 or from 0 | > 0 | Held, `G`/`O`/`CG` **plus `U`** |
+| Count, gain ≥ 3 or from 0 | 0 | Held, `G`/`O`/`CG` (unchanged) |
+| Approve a held gain, plain | 0 at decision, no put-away into here after submission | Applied (unchanged) |
+| Approve a held gain, plain | > 0 at decision | **Refused (C3)**; nothing written |
+| Approve as additional (C6) | > 0 at decision | Applied; decision records the acknowledgment, reason and Unassigned quantity |
+| Approve, either way | stock put away from Unassigned into here after submission | **Refused (C5a)**; recount |
+| Bulk approval containing one blocked line | — | Whole batch refused (7G.4 all-or-nothing); the error names the item. The review UI marks blocked lines and leaves them out of "Approve all" |
+| Reject a held gain | any | Unchanged: no stock change, recount requested |
+| Recount after a put-away | — | Supersedes the pending line (unchanged); evaluated afresh |
+
+The **pre-7G.4 four-argument submit** refuses a whole count that would hold any line, `U` included. That is the existing behavior for every hold.
+
+### 16.6 Admin resolution workflow
+
+The review queue shows, for each gain line: Unassigned on hand, the `U` label "N still in Unassigned. Check that this is not the same stock", and three actions.
+
+| Route | When | Steps | Ledger effect |
+|---|---|---|---|
+| **A. Put away, then recount** (default) | The counted stock is, or may be, the Unassigned stock | 1. Staff or Admin **put away** the Unassigned quantity into the cabinet (or wherever it really is). 2. Staff **recount** the cabinet; the recount supersedes the held line. No Admin decision is needed. Alternatively an Admin **rejects** the line first ("recount requested") | One `put_away` transfer (total unchanged). The recount writes the normal `physical_count` row (usually a difference of 0) |
+| **B. Correct Unassigned, then approve** | Unassigned is wrong: an invoice for goods never received, or unit residue (2 BX recorded, rolls on the shelf) | 1. Owner corrects Unassigned with the existing location adjustment (reason Correction); in 7G.1c an Admin can, idempotently. 2. Approve the held line normally (Unassigned is now 0) | One correction adjustment at Unassigned, then the approved `physical_count` row |
+| **C. Approve as additional stock** | The Unassigned stock is real and elsewhere, and this cabinet's gain is genuinely different stock | Another Admin (or the single-Admin flagged exception) uses **Approve as additional stock**, with a reason of at least 10 characters | The approved `physical_count` row. The decision stores `additional_stock_acknowledged`, the reason and the Unassigned quantity. The review history lists these approvals |
+
+None of the routes moves stock because of a count: a put-away is always a separate, explicit act (requirement: "no automatic movement from a count alone"). Each route writes exactly the rows its acts imply, so there are no duplicate ledger entries.
+
+### 16.7 Compatibility with 7G.4 and R3.1
+
+| 7G.4 / R3.1 rule | Effect of G1-D9 |
+|---|---|
+| Four separate records (observation, evaluation, decision, adjustment) | Unchanged. `U` is an evaluation code; acknowledgment fields sit on the decision |
+| Approval applies the observed difference to today's balance; refused below zero | Unchanged. C3 and C5 only add refusals; they never change the amount |
+| Different Admin approves; flagged single-Admin exception | Unchanged and inherited by C6 |
+| Cumulative CL/CG sums count **auto-applied lines only** | Unchanged. A `U`-held gain never joins `prior_gain`, the same as every other held line. While Unassigned > 0, gains for that item cannot pile up unreviewed |
+| R3.1: rejection and supersession never restart a sum; an approval restarts only its own direction | Unchanged. An additional-stock approval is an approval and restarts the gain window only, as any approved gain does |
+| Losses and zero differences | Untouched (D9-4) |
+| Archive refused while a line is pending; G1-D7 unassign refusal | Unchanged; a `U` line is an ordinary pending line |
+| Rule labels in the deployed app | `U` shows as the raw code until the 7G.1 app adds "Stock still in Unassigned" |
+| Old submit (4-arg) | Refuses counts that would hold, as today |
+| 7G.4 test fixtures (checked 2026-12-11) | **One fixture changes.** `pg_temp.stock` in `phase7g4_count_review_behavior.sql:130–151` builds a zero-stock shelf (`s = 0`) by moving 1 unit in from Unassigned and back out. That leaves **1 unit in Unassigned**, so every `s = 0` matrix case (`0 → 5`, `0 → 1`, …) would gain `U`, and approving it would be refused. Fix: return that unit to a separate fixture shelf instead of Unassigned (a transfer only; the scenario shelf and its version history are unchanged). No assertion changes. The `move_out` scenarios (NEG, EXPECT, BATCH2) test losses, which `U` never affects. The race script's `shelf()` moves all stock out of Unassigned. Integration and TypeScript suites: the `CountReviewRuleCode` union and `COUNT_REVIEW_RULES` gain `U` |
+| 7G.4 release package and fingerprint | `supabase/release/phase7g4/*` stays unchanged (its pinned checksums hold). The production fingerprint of `inventory_count_review_evaluate` changes by design and is re-baselined in the 7G.1 release (gate G7). The 7G.4 postcheck's security and grant assertions on that function still hold (SECURITY DEFINER, no client EXECUTE) |
+
+### 16.8 Trade-offs and residual risks
+
+1. **Rule-version label: resolved as `count-review-v2`** (G1-D10, §16.10).
+2. **More held lines while Unassigned is non-empty.** Every gain of that item is held, even +1. That is the point, but it means put-away hygiene matters, and leftover unit residue in Unassigned holds gains until corrected (route B). At FCC the only Admin is the Owner, who can correct today; 7G.1c makes Admin corrections idempotent. 7G.1c should follow 7G.1 closely.
+3. **Additional-stock approval is a deliberate override.** It is controlled by the 7G.4 different-Admin rule, a mandatory reason, the recorded Unassigned quantity and a visible history. It is not silent.
+4. **Out of scope:** mislocated stock between two storage locations. That is not Unassigned duplication, and the count rules govern it (residual: just under 3 per 30 days per item and location).
+5. **Manual adjustments.** Owner/Admin manual increases at a storage location are explicit, reasoned acts, not count reconciliations. In 7G.1c they adopt the same acknowledgment when Unassigned > 0.
+6. **Preview is advisory.** A delivery posted between preview and submit can add `U` at submit. The submit result reports the held lines, as for any hold.
+
+**Was a material rewrite needed?** No. Automatic gains are covered by amending the one internal rule function (C1) that both count paths already call. Submit and preview change only their version literal (§16.10). The decision and review bodies stay as released.
+
+### 16.9 Tests (disposable DB plus PostgREST and two-session races)
+
+- **Automatic gains:**
+  - +1 and +2 with Unassigned 0 → auto-applied;
+  - with Unassigned > 0 → held `U`, no ledger row, version bumped;
+  - a mixed session (loss auto, zero auto, gain `U`) applies the others;
+  - the 4-arg submit refuses with the refresh message.
+- **Held approvals:**
+  - plain approval refused while Unassigned > 0, with nothing written (balances, ledger and decisions hashes identical);
+  - approved after route A (put-away + recount supersedes) and after route B (correction);
+  - route C records the acknowledgment, reason and Unassigned quantity;
+  - C6 with reason < 10 refused; C6 by Staff refused; C6 on own line refused unless single-Admin exceptional;
+  - C6 replay with the same key returns the same result; key namespaces stay separate from plain decide.
+- **D9-3:** put-away from Unassigned into the location after submission → approval refused, even with the acknowledgment; put-away before submission → not affected.
+- **Bulk approvals:** a batch with one blocked line → whole batch refused, zero rows; the same batch without it → applied.
+- **R3.1:**
+  - `U`-held gains never enter `prior_gain`;
+  - additional-stock approval restarts only the gain window;
+  - rejection restarts neither;
+  - loss rules unchanged across the full 7G.4 rules matrix (31 cases) re-run.
+- **Backstop (C3):** a direct insert of a positive `physical_count` row while Unassigned > 0 is refused. The setting cannot be set through any public RPC except C6 (grant and function audit).
+- **Races (two sessions):**
+  - submit with a +1 gain vs invoice posting into Unassigned → either posting first (held `U`) or count first (auto-applied, then posting), never auto-applied after Unassigned became positive;
+  - approval vs put-away into the same location → serialized, with C5 refusing when the put-away wins;
+  - approval vs invoice posting → serialized, with C3 refusing when posting wins;
+  - 20 concurrent C6 calls on one line → one decision;
+  - no deadlock with counts or transfers.
+- **Mutants:** remove C1, C3, C5a or the C4 CHECK, one at a time. Each must be caught.
+- **Rule version (G1-D10):**
+  - every new evaluation stores `count-review-v2`;
+  - a pre-migration v1 row is unchanged after the migration;
+  - a `U` code on a v1 row is refused by the new CHECK;
+  - a +2 auto-applied v1 gain followed by a +1 v2 gain is held `CG` (cumulative continuity across versions);
+  - preview returns `ruleVersion = 'count-review-v2'`;
+  - the release check proves the function bodies are equivalent (§16.10).
+
+### 16.10 Rule version: `count-review-v2` (G1-D10, verified 2026-12-11)
+
+The user prefers `count-review-v2`, provided the change is small and safe. The audit below finds it is.
+
+**Every reference to the version, at `92a7784`:**
+
+| Where | Use | Effect of v2 |
+|---|---|---|
+| `inventory_count_line_evaluations` CHECK `rule_version = 'count-review-v1'` (7G.4 migration :139) | Constrains stored values | Swap for `rule_version IN ('count-review-v1','count-review-v2')`. Add CHECK `rule_version = 'count-review-v2' OR NOT ('U' = ANY (rule_codes))`, so `U` can appear only on v2 rows. Existing rows validate unchanged |
+| `inventory_count_submit` (:649) | The only writer of evaluations; inserts the literal | `CREATE OR REPLACE`, body identical except this literal |
+| `preview_inventory_count` (:838) | Returns `'ruleVersion'` as a literal | `CREATE OR REPLACE`, body identical except this literal |
+| Session, queue and history reads (:1099, :1165, :1296) | Pass `evaluation.rule_version` through | None. Each line shows its own stored version; v1 history stays v1 |
+| `inventory_count_review_evaluate` prior sums (:388–396) | Do **not** filter on version | Cumulative continuity across the boundary: v1 auto-applied lines still count toward v2 `CL`/`CG`. R3.1 is untouched |
+| `tg_check_inventory_count_decision`, decide, replay | No reference | None |
+| Other phases' reads (7B.2, 7B.3, 7B.4, 7B.5, 7E) and server functions | No reference (grep) | None |
+| `src/inventory/count-review.ts:6` `COUNT_REVIEW_RULE_VERSION` | Shown as text in the review intro (`CountReviewTab.tsx:168`). No comparison anywhere; `ruleVersion` is typed `string` | The new app sets `"count-review-v2"`. The deployed app shows the old label in one sentence until the new app ships (cosmetic) |
+| Tests | `tests/phase7g4-count-review.test.ts:144`; SQL `phase7g4_count_review_behavior.sql:322, :805, :836` assert v1 on **new** rows | These four assertions change to v2 because new rows are v2; that is a correction, not a weakening. A new assertion proves pre-existing rows keep v1. TS fixtures at :49, :193, :302 are data only |
+| `supabase/release/phase7g4/*` | Pins 7G.4's release-time state (postcheck :74 pins the old CHECK) | Files unchanged; the release-files test still passes. The 7G.4 postcheck is release-time only and is superseded by the 7G.1 postcheck. The 7G.1 release README says so |
+| Rollback | — | `rollback.sql` restores the v1 bodies, but keeps the widened CHECK if any v2 row exists: append-only history is never deleted |
+
+**Why the body change is safe (mechanical proof):** the release check and a repository test both verify that, for `inventory_count_submit` and `preview_inventory_count`:
+- substituting `'count-review-v2'` → `'count-review-v1'` in the new `pg_get_functiondef` gives the same md5 as the 7G.4 production fingerprint;
+- the migration text equals the 7G.4 migration's text for that function under the same substitution.
+
+Security, `search_path`, owner and grants are asserted unchanged. No reconciliation algorithm is rewritten.
+
+**Decision:** use `count-review-v2`. No separate amendment identifier is needed. The effective time is the migration's commit time, recorded in the release evidence, and the first v2 evaluation's `submitted_at` marks it in the data.
+
+### 16.11 Independent integrity verification (2026-12-11, against `92a7784`)
+
+| Requirement | Finding | Evidence |
+|---|---|---|
+| **Rule U and the guard cover every automatic and reviewed gain** | Only two code paths write `physical_count` adjustments: the auto path of `inventory_count_submit` (7G.4 :639) and the approval path of `decide_inventory_count_lines` (7G.4 :1721). The 7A.2 four-argument submit was replaced by a 7G.4 wrapper (:663). C1 holds automatic gains at evaluation. C3 refuses **every** positive `physical_count` insert while Unassigned > 0 without the flag, whichever function writes it, including future ones. C5 covers reviewed gains after a put-away | grep of every `INSERT INTO public.inventory_adjustments` with `physical_count` |
+| **Ordinary put-away is not blocked** | Put-away, Admin move and archive resolution write `inventory_transfers` and balances only (I2), never `inventory_adjustments`, so C3 never fires. C5 runs only on decisions. Invoice posting (`invoice`) and owner corrections (`manual`) are outside C3's filter. A put-away into a location with a pending line succeeds; that line then needs a recount (intended) | §5.2, C3 filter |
+| **The additional-stock exception cannot be forged** | (1) Only C6 sets `medspend.count_additional_stock`, and only for its own transaction (`set_config(…, true)`), so it vanishes on commit or error. (2) PostgREST exposes only `public` functions; `pg_catalog.set_config` is not callable. Every existing `set_config` call in the migrations uses a literal name, so none sets a caller-chosen setting. (3) Direct writes are impossible: `INSERT` on `inventory_adjustments` is revoked from `anon` and `authenticated` (7A.1 :177); evaluations and decisions have no client grants (7G.4 :245–247); balances and transfers are `SELECT`-only (7A.1 :160–164); TRUNCATE is revoked (20261210). (4) C6 requires `is_org_admin`; Staff and old clients cannot reach it. (5) The decision's acknowledgment is **computed by C5** from the flag and the live Unassigned balance, never taken from client input | grants and `set_config` audit |
+| **Evidence is durable and auditable** | `reason`, `unassigned_quantity` and `additional_stock_acknowledged` are stored on `inventory_count_line_decisions`, which is append-only (7G.4 guard refuses UPDATE/DELETE). The C4 CHECKs bind acknowledgment to an approval with a positive delta and a reason of at least 10 characters, and require the quantity on every new gain approval. The C6 read lists these approvals | C4, 7G.4 guard |
+| **Bulk approvals cannot bypass blocked lines** | `decide…` runs one transaction over the whole id list. Any C3 or C5 refusal raises and rolls back every line (the 7G.4 batch-atomicity behavior, section 12 of its suite). C6 passes the same list, so the acknowledgment applies only to lines blocked by Unassigned and never overrides C5 | 7G.4 batch test |
+| **No duplication under concurrency** | Every writer of an item's Unassigned balance (posting, put-away, move, owner adjust, invoice removal) and both count paths take the item row lock first. Under READ COMMITTED each later statement sees what committed before the lock was granted, so C1, C3 and C5 read the true Unassigned balance and transfer history. Example: a delivery posted while a +5 gain waits for review makes the approval refuse, because the counted units may be that delivery | §16.4 |
+| **Atomic failures** | Every check raises inside the calling function's transaction; no G1-D9 path commits partially. Tests compare full state hashes before and after each refusal | §16.9 |
+| **Old clients** | The pre-7G.4 four-argument submit refuses counts that would be held, as today. The deployed 7G.4 app shows `U` as the raw code and the old rule-set sentence. No old RPC can express or set an acknowledgment | §11, §16.7 |
+| **7G.4/R3.1 cumulative protections** | Unchanged. `U`-held lines never enter sums; approvals restart only their own direction; rejection and supersession restart nothing; sums ignore the version | §16.7, §16.10 |
+
+## 17. Staff experience: the ToteScan replacement standard
+
+**Source:** the user's ToteScan replacement standard, established 2026-12-11 (no separate standard document exists in the repository; this section is its 7G.1 statement).
+
+**Benchmark:** ToteScan is the usability benchmark for routine Staff work: scan a location and see what is in it. SportSpend must match that simplicity task for task, measured in taps and seconds, and in addition deliver what ToteScan does not:
+- purchasing and replenishment (Min/Target, requests, receiving);
+- accountability (put-away from deliveries, reviewed counts, the phantom-stock guard, an append-only history).
+
+We benchmark the workflow, not ToteScan's interface. No ToteScan name, artwork or layout is copied.
+
+### 17.1 Principles (apply to every Staff screen in 7G.1)
+
+| # | Principle | 7G.1 rule |
+|---|---|---|
+| P1 | **Scan → contents** | A scanned label opens Cabinet Home directly. There is no intermediate "label found" screen (the history entry is replaced). The first view shows what is in the location. |
+| P2 | **Simple setup** | Creating a location needs a type and a name, nothing else. The success screen offers **Print label** as its primary action. |
+| P3 | **Fast identification** | One search box matches name, SKU and manufacturer. Items delivered but not yet put away are listed first. Results show the unit and "Already here". |
+| P4 | **Minimal navigation and plain words** | At most two levels below a tab. No administrative terms on Staff screens (§17.2). |
+| P5 | **Clear quantity and place** | Every item shows a big quantity with its unit. Every location shows its path. Every write button states quantity, unit, item and location. |
+| P6 | **Mobile first, accessible** | 320–375 px first; touch targets ≥ 44 × 44 px; inputs ≥ 16 px (no iOS zoom); WCAG 2.1 AA contrast; primary actions in the bottom of the screen for one-handed use. |
+| P7 | **Never a dead end** | When an item cannot be found, "Can't find it?" sends an item request (§17.5). |
+
+### 17.2 Staff vocabulary
+
+| System term | Staff sees |
+|---|---|
+| Inventory location; storage location | The location's type: Room, Cabinet, Shelf, Bin, … ("Location" when generic) |
+| Unassigned | **Not put away yet** |
+| Assign / unassign | **Add to this cabinet** / **Remove from this cabinet** |
+| Physical count; count session | **Count** |
+| Held line; evaluation; rule codes (L1…U) | **Waiting for an admin to check**. Codes are never shown to Staff. `U` reads "Some of this item has not been put away yet" |
+| Archive / restore | **Remove location** ("History is kept. You can bring it back.") / **Bring back** |
+| Replenishment rule Min / Target | **Keep at least** / **Fill up to** |
+| Request key, version, stale | Never shown. A stale submit reads "Someone changed this cabinet. Check the numbers and save again." |
+
+Admin screens keep the precise terms. A Staff-copy lint test enforces this list (§12.6).
+
+### 17.3 Navigation and scan flow
+
+- **Staff bottom nav:** Home · Request · **Scan** (centre, primary) · Cabinets · My Requests. Profile moves to the avatar in the Home header. This touches the Staff Workspace v2 shell; the nav change lands after that branch, or is rebased onto it (§17.8 risk R-3).
+- **Scan:** the camera opens immediately. A decoded SportSpend label goes to `/inventory/l/$locationId` with `replace: true`. Other QR codes show "This isn't a SportSpend location label." If the camera is unavailable, Cabinets opens with its search focused.
+- **Phone camera:** a printed label opened from the phone's own camera goes to `/count/<token>` → Cabinet Home, surviving the sign-in round trip (G1-D6).
+- **Cabinets** (`/inventory/l`): a search box ("Find a location or item"), then a "**N items not put away yet** · Put away" banner when Unassigned holds stock, then the tree, then **+ Add location**.
+
+### 17.4 Cabinet Home: contents first, built to grow
+
+**Layout, top to bottom:**
+1. **Header:** location name (large), path breadcrumb (truncated from the left), "Last counted 3 days ago".
+2. **Inside here:** one compact row of chips (Shelf 1 · Shelf 2 · +), shown only when there are sub-locations.
+3. **Items**, filling the first view: name; big quantity and unit; status chips (Not yet counted · Waiting for an admin to check · Count again · Below "keep at least" · N not put away yet). A search box appears at 8+ items. Empty: "Nothing here yet" with **Add items**.
+4. **Bottom action bar** (sticky, thumb zone): **Count** · **Add items** · ⋯ (Add location inside, Print label, Rename, Move, Remove location). **Put away here** joins the bar when an item here has stock not yet put away.
+
+**Tapping an item** opens the item sheet:
+- "Here: 12 rolls · Cabinet B: 4 · Not put away yet: 8";
+- Keep at least / Fill up to;
+- actions: Put away here, Remove from this cabinet.
+
+**Extension contract** (so 7G.2 and 7G.3 add actions without a redesign):
+
+| Seam | 7G.1 | 7G.2 adds | 7G.3 adds |
+|---|---|---|---|
+| Bottom action bar: an ordered action registry (`id, label, scope cabinet/item, visible(ctx)`); at most 3 primary slots plus ⋯ | Count · Add items · ⋯ | **Use** becomes the first slot | **Move** in ⋯, then Restock |
+| Item sheet action list (same registry, item scope) | Put away here · Remove | Use · Return · Waste · Undo | Move to… |
+| Item row trailing slot | Status chips | Quick **−1** stepper | — |
+| Child routes under `/inventory/l/$locationId/` | `count` | `use` | `move` |
+| Read `get_inventory_location_home` | Per item: exact quantity, **version**, unit, assignment, status; plus `capabilities` `{count, addItems, putAway, manageLocation, use:false, move:false}` computed from role server-side | Sets `use:true`; the version feeds optimistic concurrency | Sets `move:true` |
+
+Hidden actions are absent, not disabled, so 7G.1 shows nothing that does not work yet.
+
+### 17.5 "Can't find it?": the Staff item request (G1-D11, recommended)
+
+**Requirement:** official item creation stays Admin-controlled (DV-5), but Staff must not hit a dead end.
+
+**Options considered:**
+
+| Option | Verdict |
+|---|---|
+| Reuse the supply-request custom-item line | **No.** It enters purchasing: request commitments, budgets and order prep. "Track what we already have" would read as "buy this", distorting the very purchasing accountability SportSpend must beat ToteScan on |
+| An `item_requested` event on the location | No. It has no resolvable state and gives Admins no queue |
+| **A small dedicated request table** | **Recommended.** One table, three RPCs. It touches no catalog, item, stock or purchasing row |
+
+**Design:**
+- **Table `inventory_item_requests`:**
+  - `id`, `organization_id`, `inventory_location_id` (FK, same org), `requested_name` (1–200), `details` (≤ 500: brand, size, "about 10 boxes");
+  - `status` (`open` | `added` | `declined`), `resolved_inventory_item_id` (FK, same org, required for `added`), `resolution_note` (required for `declined`);
+  - `requested_by`, `created_at`, `resolved_by`, `resolved_at`, `request_key` (unique per org).
+  - A guard allows exactly one transition, `open` → `added`/`declined`, and refuses every other UPDATE and every DELETE except the org cascade.
+  - RLS on, no client grants.
+- **Staff RPC `request_inventory_item(org, loc, name, details, request_key)`:**
+  - member only; the location must be active storage;
+  - idempotent by key;
+  - an open request with the same normalized name at the same location is returned, not duplicated;
+  - limited to 20 per member per hour.
+  - Cabinet Home shows "Requested · waiting for an admin" chips for open requests at that location.
+- **Admin RPCs:**
+  - `list_inventory_item_requests(org, status, limit, before)`;
+  - `resolve_inventory_item_request(org, id, outcome, item_id | null, add_to_location boolean, note, request_key)`:
+    - `added` links an existing active org item. The Admin creates the item first through the existing catalog stocking or owner flows; there is no new creation path. With `add_to_location`, the RPC also assigns the item to the requesting location (a zero row per G1-D1, `product_assigned` event).
+    - `declined` requires a note, which the requester sees.
+- **Entry point:** the Add items search's empty state and footer: "**Can't find it?** Ask an admin to add it". The sheet is prefilled with the search text. Confirm: "**Ask an admin to add 'Leukotape P 38 mm'**".
+- **No stock and no count.** Staff can describe how many in `details`. The quantity is counted after the item exists (or put away, if it arrives on an invoice). This keeps the phantom-stock guard intact.
+
+### 17.6 Usability acceptance criteria (gate G5 harness; G8 live)
+
+| # | Criterion | Measure |
+|---|---|---|
+| UA-1 | Scan to contents | From Staff Home: **2 taps** (Scan, then point), no intermediate screen. At 375 × 667 the first view shows the location name and ≥ 4 item rows with quantities |
+| UA-2 | Phone-camera label | Opens Cabinet Home directly when signed in, and after sign-in when not |
+| UA-3 | Create a cabinet and print its label | ≤ **4 taps** plus typing the name, from Cabinets to the print dialog |
+| UA-4 | Add 3 items to a cabinet | ≤ **7 taps** plus search text |
+| UA-5 | Can't find it | Request sent in ≤ **3 taps** from an empty search, name prefilled |
+| UA-6 | Put away a delivery | ≤ **5 taps** plus quantity, from the banner to confirmation |
+| UA-7 | Plain words | No forbidden term from §17.2 and no price, vendor, cost, budget or invoice field on any Staff screen (lint test plus payload allowlist) |
+| UA-8 | Quantity and place | Every item row shows quantity and unit; every location view shows its path; every write button names quantity, unit, item and location (component tests) |
+| UA-9 | Accessibility | Targets ≥ 44 × 44; inputs ≥ 16 px; AA contrast; works at 320 px; labelled controls (automated checks in the harness) |
+| UA-10 | No lost input | A failed write keeps the sheet open with its values |
+| UA-11 | Speed (live) | Cabinet Home is interactive within 2 s of a scan on a mid-range phone on LTE (G8 measurement) |
+| UA-12 | First use without help (live) | A Staff member new to the feature completes scan → contents, create + print, add items, put away and a "Can't find it" request without help (G8) |
+
+### 17.7 Effect on earlier sections
+
+§17.3 and §17.4 supersede the navigation, browse and Cabinet Home layout in §9.1–§9.3 where they differ: the Scan tab, contents first, the bottom action bar, Staff vocabulary. §9.4–§9.5 still apply, with the §17.2 words.
+
+### 17.8 Risks specific to the Staff standard
+
+- **R-1:** Tap budgets are design targets measured in the harness. A failure is a G5 finding, not an automatic redesign trigger.
+- **R-2:** Item requests add Admin workload during onboarding. The Admin Inventory tab shows the open count as a badge; there are no notifications in 7G.1.
+- **R-3:** The Scan tab changes the Staff bottom nav that Staff Workspace v2 (uncommitted work in the other checkout) also changes. The order of those two changes must be agreed before 7G.1 UI work starts.
