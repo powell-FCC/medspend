@@ -4,12 +4,13 @@
 
 - **Status:** FINAL — APPROVED FOR IMPLEMENTATION (2026-12-11).
   - G1-D1 to G1-D9, G1-D10 (`count-review-v2`) and simplifications S1–S6 were approved and locked by the user.
-  - G1-D11 (Staff item request, §17.5) is the recommended design that answers the user's ToteScan-standard requirement. Confirm it at implementation kickoff.
+  - G1-D11 (Staff item request, §17.5) was approved on 2026-12-11.
+  - Staff navigation was reconciled with the merged Staff Workspace v2 (§17.3).
   - No code, migration, merge or deploy has been made.
 - **Revision:** R2 final, 2026-12-11. R1 (2026-12-10) was the read-only audit draft.
 - **Staff experience standard:** the ToteScan replacement standard (§17) governs every Staff screen in this phase.
 - **Baseline:** `powell-FCC/medspend` main `92a7784` (Admin Order Prep merge). The tree read was `2bb9e87`, which is byte-identical to `92a7784`. Production: Worker `c4200cdf`. 7G.4 (count review) and the TRUNCATE remediation are released.
-- **Authority:** `docs/inventory/phase7g0-inventory-operating-model-adr.md`, FINAL — APPROVED, R3 plus R3.1. Wherever this spec departs from the ADR, it says so in §0 and asks for a decision.
+- **Authority:** `docs/inventory/phase7g0-inventory-operating-model-adr.md`, FINAL — APPROVED, R3 plus R3.1. Every departure from the ADR is listed in §0 and traced in the ADR's "Phase 7G.1 deviation record" (DV-1 to DV-12, S1–S6).
 - **Prior art reused:**
   - 7A.1 quantity primitive and moves;
   - 7A.2 labels and counts;
@@ -24,7 +25,8 @@
 The user approved and locked all of the following on 2026-12-11, including every documented departure from the Phase 7G.0 ADR:
 - G1-D1 to G1-D8 as recommended;
 - G1-D9 with components C1–C6;
-- G1-D10 (`count-review-v2`, after the compatibility check in §16.10).
+- G1-D10 (`count-review-v2`, after the compatibility check in §16.10);
+- G1-D11 (Staff item request).
 
 The ADR's "Phase 7G.1 deviation record" (appended to `phase7g0-inventory-operating-model-adr.md`) traces each one.
 
@@ -40,7 +42,7 @@ The ADR's "Phase 7G.1 deviation record" (appended to `phase7g0-inventory-operati
 | **G1-D8** | **Legacy archive dates stay empty.** `archived_at` stays NULL for locations archived before 7G.1 and displays as "Archived (date not recorded)". | LOCKED | Minor departure from §15 step 3. |
 | **G1-D9** | **Phantom-stock guard, components C1–C6.** No count may increase stock at a storage location while the same item holds stock in Unassigned. This covers both held approvals and automatically applied small gains. The default resolution is **put away existing stock → recount → reconcile**. Approving as additional stock is the documented exception. Full design in §16; integrity verification in §16.11. | LOCKED | Amends the §10 count rules (new rule code `U`) and "Applying a held line". Consistent with §11. |
 | **G1-D10** | **Rule version `count-review-v2`.** Every evaluation from the 7G.1 migration onward stores `count-review-v2`. Historical evaluations keep `count-review-v1`; they are append-only and never rewritten. The change is two string literals plus a constraint swap, proven byte-equivalent otherwise (§16.10). | LOCKED (verified safe) | Supersedes the fixed `count-review-v1` label of §10 and D-2 for new evaluations. |
-| **G1-D11** | **Staff item request.** When Staff cannot find an item, they send a "Can't find it" request from the cabinet. It creates **no** item, catalog entry or stock. An Admin resolves it by linking an existing (or newly Admin-created) item, optionally adding it to that cabinet, or by declining with a note (§17.5). | RECOMMENDED (confirm at kickoff) | Consistent with DV-5 (item creation stays Admin-controlled). |
+| **G1-D11** | **Staff item request.** When Staff cannot find an item, they send a "Can't find it?" request. It is scoped to the organization and linked to a location when sent from one. It creates **no** item, catalog product, stock balance, purchasing commitment or budget entry. Duplicate open requests are returned, not repeated. The original Staff text is immutable. An Admin resolves it by linking an existing item (created first, if needed, through the existing authorized flows), optionally adding it to that location, or by declining with a note. It is not a procurement path (§17.5). | LOCKED (2026-12-11) | Consistent with DV-5 (item creation stays Admin-controlled). |
 
 ### Approved simplifications (locked 2026-12-11)
 
@@ -163,7 +165,7 @@ The ADR's "Phase 7G.1 deviation record" (appended to `phase7g0-inventory-operati
 
 ---
 
-## 3. Proposed database changes (one migration: `2026121xxxxxxx_phase7g1_staff_locations.sql`)
+## 3. Database changes (one migration: `2026121xxxxxxx_phase7g1_staff_locations.sql`)
 
 All of it is additive. It writes **no** quantity, version of an existing row, ledger row, transfer, count, label or rule. It reuses the 7G.4 single-transaction preflight, hash snapshot and in-migration postcheck pattern. It creates no temp tables (SQL Editor).
 
@@ -324,7 +326,7 @@ Because of G1-D1, every active assignment has a balance row, so the expected set
 
 ---
 
-## 4. Proposed RPCs and authorization
+## 4. RPCs and authorization
 
 Every function is SECURITY DEFINER with `SET search_path = pg_catalog, public, pg_temp`. EXECUTE is revoked from PUBLIC and anon and granted to authenticated. The role is checked first, then same-org existence. Foreign ids → `P0002` "not found" (no oracle). Stale or retryable conditions → `55000`, never `40001` (PostgREST retries 40001).
 
@@ -344,7 +346,7 @@ Every function is SECURITY DEFINER with `SET search_path = pg_catalog, public, p
 | `get_inventory_location_home` | `org, loc` | Location (path breadcrumb ids and names, type, active, archived_at, label count, last counted). Direct children (id, name, type, counts). Items (expected set ∪ assigned-inactive-item rows marked archived): item id, name, sku, manufacturer, unit, quantity (exact text), version, assigned, underReview / recountRequested, min/target/enabled, unassigned_on_hand. **No price, vendor, cost or budget fields** |
 | `search_inventory_stock` (S5) | `org, q, location_id \| null, unassigned_only boolean, limit ≤ 50, after` | One staff-safe item search for three uses: the Add product picker (`location_id` → `assigned_here`), Put away (`unassigned_only`) and "Where is it?". Per active item: id, name, sku, manufacturer, unit, `assigned_here`, `unassigned_quantity`, `last_receipt_unit` (the last posted `invoice_items.unit_of_measure`, display only, ADR §12 interim warning) and `locations` (path, quantity) for storage locations with stock |
 | `list_inventory_location_events` | `org, loc, limit ≤ 50, before` | Setup history for Cabinet Home and Admin. Actor display names via `list_organization_member_identities` |
-| `request_inventory_item` (G1-D11) | `org, loc, name, details, request_key` | §17.5. No item, catalog, stock or purchasing write. Rate limit 20 per actor per hour |
+| `request_inventory_item` (G1-D11) | `org, loc \| null, name, details, request_key` | §17.5. No item, catalog, stock, purchasing or budget write. Duplicate open request → returned. Rate limit 20 per actor per hour |
 
 ### 4.2 Admin-only (`is_org_admin`)
 
@@ -685,14 +687,16 @@ Top to bottom:
 - **Rate limit:** the 51st create in an hour is refused.
 - **Events:** append-only (UPDATE/DELETE refused); org cascade allowed.
 - **Item requests (G1-D11):**
-  - create needs a member and an active storage location;
+  - create needs a member; a given location must be active storage of the same org; no location is allowed;
   - replay and a payload mismatch with the same key;
-  - a duplicate open request is returned, not inserted;
+  - a duplicate open request (same normalized name, same location or both none) is returned with `duplicate: true` and not inserted. After resolution the same name may be requested again. Two concurrent identical requests → one row (unique index);
+  - the original `requested_name` and `details` cannot be changed by any path, including resolution;
   - the 21st in an hour is refused;
   - `added` needs an active item of the same org, and with `add_to_location` assigns it;
   - `declined` needs a note;
   - a second resolution is refused; UPDATE and DELETE are otherwise refused;
-  - the I1 hashes (items, catalog, balances, adjustments, transfers, supply requests) are unchanged by create and resolve.
+  - the I1 hashes (items, catalog products, catalog vendor products, balances, adjustments, transfers, supply requests and their items, budget tables) are unchanged by create and by `declined`. `added` with `add_to_location` changes only the registry and the zero row (G1-D1);
+  - no procurement coupling: no foreign key between `inventory_item_requests` and purchasing or budget tables (catalog audit), and the Staff payload has no money fields.
 - **Count-review v2 and the phantom-stock guard:** §16.9.
 
 ### 12.2 Authorization over real PostgREST (`tests/phase7g1-locations-integration.test.ts`)
@@ -742,8 +746,7 @@ Top to bottom:
 ## 13. Implementation sequence (approved order)
 
 0. **Kickoff checks** (no code):
-   - confirm G1-D11;
-   - agree the order of the Staff nav change against Staff Workspace v2 (R-3);
+   - G1-D11 is approved, and Staff Workspace v2 is already on main (§17.3), so no decision is pending;
    - re-run the §1.7 production precheck reads.
 1. **Branch** `feature/inventory-staff-locations-7g1` from the then-current `main`, in `~/Projects/MedSpend`.
 2. **Migration**, one file, in this order:
@@ -810,7 +813,7 @@ Top to bottom:
 
 ---
 
-## 15. Recommended PR scope and acceptance gates
+## 15. PR scope and acceptance gates
 
 ### PR 7G.1 (one PR: migration + release package + app)
 
@@ -820,7 +823,7 @@ Top to bottom:
 
 | Gate | Pass condition |
 |---|---|
-| G0 Decisions | G1-D1 to G1-D10 and S1–S6 locked (2026-12-11). G1-D11 confirmed at kickoff |
+| G0 Decisions | G1-D1 to G1-D11 and S1–S6 locked (2026-12-11) |
 | G1 Build | `npm run build` and `npm test` green (known pre-existing failures listed); SQL behavior, race and mutation suites green on a disposable DB; the 7G.4 suite unchanged and green |
 | G2 Invariants | I1–I7 and D9-1 to D9-5 (§16.2) tests pass. Every migration postcheck assertion passes, including backfill set equality and label-resolution equality |
 | G3 Security | Role × RPC matrix over PostgREST; grant audit; price-leakage allowlist; cross-org and removed-member refusals |
@@ -1093,7 +1096,33 @@ Admin screens keep the precise terms. A Staff-copy lint test enforces this list 
 
 ### 17.3 Navigation and scan flow
 
-- **Staff bottom nav:** Home · Request · **Scan** (centre, primary) · Cabinets · My Requests. Profile moves to the avatar in the Home header. This touches the Staff Workspace v2 shell; the nav change lands after that branch, or is rebased onto it (§17.8 risk R-3).
+**Findings (2026-12-11, read-only):**
+- **Staff Workspace v2 is already in production code.** It was committed as `9242b2a` and merged to main by PR #7 (`5ddfe8a`, 2026-10-20). Main `92a7784` contains it.
+- The uncommitted changes in `~/Documents/Projects/MedSpend` (branch `feature/staff-workspace-v2`, at `f640b9e`, 99 commits behind main) are an **earlier draft of that same work**:
+  - file times are 2026-10-19 15:32–16:08, before the 21:20 commit;
+  - the differences from `9242b2a` are formatting plus a few refinements that the commit made, such as the cart's `initialItems` and the `absolute` sign-out position;
+  - `StaffBottomNav.tsx` is identical.
+  - They are not pending work and need not land. They were left untouched; discarding them needs the user's say-so.
+- **Current Staff nav on main:** 4 tabs: Home · Request · My Requests · Profile. A "Sign out" button sits in the top-right corner. Home has a **Scan Inventory QR** card that links to `/count`.
+- **No Scan tab exists.** `docs/staff-workspace-v2.md` already plans one: "Scan Inventory QR … as a bottom-nav tab". 7G.1 delivers that plan, so there is one navigation system, not a second one.
+
+**7G.1 Staff navigation (one system, Scan primary):**
+- **Bottom nav (5 tabs, same `StaffBottomNav` component):** Home · Request · **Scan** · Cabinets · My Requests.
+  - **Scan** sits in the centre, raised and filled in the brand orange; it is the most prominent target.
+  - **Profile** leaves the nav and joins the top-right account control, which becomes an avatar menu (Profile, Sign out) in place of the bare "Sign out".
+  - At 375 px each tab is 75 px wide (≥ 64 px).
+- **Routes:**
+
+| Tab / entry | Route | Active when |
+|---|---|---|
+| Scan | `/count`: the existing scanner index, already in both route lists, so old bookmarks keep working. Rebuilt as camera-first; on decode it goes to Cabinet Home | `/count`, `/count/…` |
+| Cabinets | `/inventory/l` | `/inventory/l…`, `/inventory/put-away` |
+| Printed labels | `/count/<token>` → `/inventory/l/$locationId` (replace) | — |
+| Count | `/inventory/l/$locationId/count`. The legacy `/count/location/$id` redirects there | Cabinets |
+
+- **Staff Home:** the existing Scan Inventory QR card stays, now worded "**Scan a cabinet** · See what's inside and count it", and opens the same scanner. The card and the tab are the same action, as the v2 doc planned.
+- **Route gate:** `/inventory/l` and `/inventory/put-away` join `STAFF_ROUTES` (G1-D6). `/inventory` (the Admin workspace) stays Admin-only.
+
 - **Scan:** the camera opens immediately. A decoded SportSpend label goes to `/inventory/l/$locationId` with `replace: true`. Other QR codes show "This isn't a SportSpend location label." If the camera is unavailable, Cabinets opens with its search focused.
 - **Phone camera:** a printed label opened from the phone's own camera goes to `/count/<token>` → Cabinet Home, surviving the sign-in round trip (G1-D6).
 - **Cabinets** (`/inventory/l`): a search box ("Find a location or item"), then a "**N items not put away yet** · Put away" banner when Unassigned holds stock, then the tree, then **+ Add location**.
@@ -1123,38 +1152,72 @@ Admin screens keep the precise terms. A Staff-copy lint test enforces this list 
 
 Hidden actions are absent, not disabled, so 7G.1 shows nothing that does not work yet.
 
-### 17.5 "Can't find it?": the Staff item request (G1-D11, recommended)
+### 17.5 "Can't find it?": the Staff item request (G1-D11, APPROVED 2026-12-11)
 
-**Requirement:** official item creation stays Admin-controlled (DV-5), but Staff must not hit a dead end.
+**Requirement (user, 2026-12-11):**
+- Staff can describe an item that is missing from inventory.
+- The request belongs to the organization and, where appropriate, to a location.
+- Nothing is created automatically: no inventory item, catalog product, balance, purchasing commitment or budget entry.
+- Admins resolve it by linking, or creating through the existing authorized workflows, the right inventory item.
+- Duplicate submissions are prevented where reasonably possible.
+- The original Staff description is preserved.
+- The workflow stays lightweight and mobile-first.
+- It must **not** become a second procurement request system.
 
 **Options considered:**
 
 | Option | Verdict |
 |---|---|
-| Reuse the supply-request custom-item line | **No.** It enters purchasing: request commitments, budgets and order prep. "Track what we already have" would read as "buy this", distorting the very purchasing accountability SportSpend must beat ToteScan on |
+| Reuse the supply-request custom-item line | **No.** It enters purchasing: request commitments, budgets and order prep. "Track what we already have" would read as "buy this" |
 | An `item_requested` event on the location | No. It has no resolvable state and gives Admins no queue |
-| **A small dedicated request table** | **Recommended.** One table, three RPCs. It touches no catalog, item, stock or purchasing row |
+| **A small dedicated request table** | **Approved.** One table, three RPCs. It writes no catalog, item, stock, purchasing or budget row |
 
-**Design:**
-- **Table `inventory_item_requests`:**
-  - `id`, `organization_id`, `inventory_location_id` (FK, same org), `requested_name` (1–200), `details` (≤ 500: brand, size, "about 10 boxes");
-  - `status` (`open` | `added` | `declined`), `resolved_inventory_item_id` (FK, same org, required for `added`), `resolution_note` (required for `declined`);
-  - `requested_by`, `created_at`, `resolved_by`, `resolved_at`, `request_key` (unique per org).
-  - A guard allows exactly one transition, `open` → `added`/`declined`, and refuses every other UPDATE and every DELETE except the org cascade.
-  - RLS on, no client grants.
-- **Staff RPC `request_inventory_item(org, loc, name, details, request_key)`:**
-  - member only; the location must be active storage;
-  - idempotent by key;
-  - an open request with the same normalized name at the same location is returned, not duplicated;
-  - limited to 20 per member per hour.
-  - Cabinet Home shows "Requested · waiting for an admin" chips for open requests at that location.
-- **Admin RPCs:**
-  - `list_inventory_item_requests(org, status, limit, before)`;
-  - `resolve_inventory_item_request(org, id, outcome, item_id | null, add_to_location boolean, note, request_key)`:
-    - `added` links an existing active org item. The Admin creates the item first through the existing catalog stocking or owner flows; there is no new creation path. With `add_to_location`, the RPC also assigns the item to the requesting location (a zero row per G1-D1, `product_assigned` event).
-    - `declined` requires a note, which the requester sees.
-- **Entry point:** the Add items search's empty state and footer: "**Can't find it?** Ask an admin to add it". The sheet is prefilled with the search text. Confirm: "**Ask an admin to add 'Leukotape P 38 mm'**".
-- **No stock and no count.** Staff can describe how many in `details`. The quantity is counted after the item exists (or put away, if it arrives on an invoice). This keeps the phantom-stock guard intact.
+**Not procurement, by construction:**
+- there is no quantity, vendor, price, urgency, delivery or cost-centre field;
+- no foreign key to or from `supply_requests`, order prep or budgets;
+- requests never appear in purchasing screens, commitments, digests or Order Prep;
+- the Staff sheet says: "This asks an admin to add the item to inventory. To order more of something, use Request."
+
+**Table `inventory_item_requests`:**
+
+```
+id uuid PK,
+organization_id uuid NOT NULL → organizations ON DELETE CASCADE,
+inventory_location_id uuid NULL,      -- FK (loc, org) → inventory_locations; set when asked from a location
+requested_name text NOT NULL CHECK (char_length(btrim(requested_name)) BETWEEN 1 AND 200),
+details text NULL CHECK (char_length(details) <= 500),     -- brand, size, "about 10 boxes"; free text only
+normalized_name text GENERATED ALWAYS AS (lower(regexp_replace(btrim(requested_name), '\s+', ' ', 'g'))) STORED,
+status text NOT NULL DEFAULT 'open' CHECK (status IN ('open','added','declined')),
+resolved_inventory_item_id uuid NULL, -- FK (item, org) → inventory_items; required when 'added'
+resolution_note text NULL CHECK (char_length(resolution_note) <= 500),  -- required when 'declined'
+requested_by uuid NULL → auth.users ON DELETE SET NULL,
+created_at timestamptz NOT NULL DEFAULT now(),
+resolved_by uuid NULL → auth.users ON DELETE SET NULL, resolved_at timestamptz NULL,
+request_key text NOT NULL, request_hash text NOT NULL,
+UNIQUE (organization_id, request_key),
+UNIQUE NULLS NOT DISTINCT (organization_id, inventory_location_id, normalized_name) WHERE status = 'open'
+CHECK shape: open ⇒ no resolution fields; added ⇒ item set; declined ⇒ note set; resolved ⇒ resolved_at set
+```
+
+- **The original description is preserved.** A guard trigger makes `requested_name`, `details`, `inventory_location_id`, `requested_by`, `created_at` and the key immutable. It allows exactly one transition, `open` → `added`/`declined`, which sets only the resolution columns. It refuses DELETE except the org cascade, and the `auth.users` SET NULL. The Admin's words go in `resolution_note`, never over the Staff text.
+- **RLS and grants:** RLS on, no client grants; reads and writes go through RPCs only.
+
+**RPCs:**
+
+| RPC | Who | Behavior |
+|---|---|---|
+| `request_inventory_item(org, loc \| null, name, details, request_key)` | Member | `loc`, when given, must be an active storage location of the org. Duplicates: same key and payload → replay; same key, different payload → `23505`; an **open request with the same normalized name at the same location (or org-wide when no location)** → that request is returned with `duplicate: true`, nothing inserted. Rate limit: 20 per member per hour (`55000`). Writes an `item_requested` location event when `loc` is set. Returns `{requestId, status, duplicate, replayed}` |
+| `list_inventory_item_requests(org, status, limit ≤ 50, before)` | Admin | Original name and details, location path, requester display name, age, resolution |
+| `resolve_inventory_item_request(org, id, outcome, item_id \| null, add_to_location boolean, note, request_key)` | Admin | `added`: `item_id` must be an **existing active item of the org**. The Admin creates it first through the existing authorized flows (catalog stocking `stock_catalog_vendor_product`, or Owner item creation); this RPC creates nothing. With `add_to_location` and a request location, it assigns the item there (zero row per G1-D1, `product_assigned` event). `declined`: a note is required. Idempotent by key; a second resolution → `55000` "Already resolved". Writes an `item_request_resolved` event when the request has a location |
+
+**Staff surfaces** (mobile-first, one sheet):
+- **Entry points:** the empty state and footer of Add items, and Cabinets search: "**Can't find it?** Ask an admin to add it".
+- **Sheet:** "What is it?" (prefilled from the search text) and an optional "Anything that helps (brand, size)". The location is shown and prefilled when the sheet is opened from a cabinet. Confirm: **Ask an admin to add "Leukotape P 38 mm"**.
+- **Duplicate:** "Already asked by Jamie on 3 Dec · waiting for an admin". No second row is created.
+- **Status:** Cabinet Home shows chips for open requests at that location, and for requests resolved there in the last 7 days ("Added · Leukotape P is now here", or "Not added: <note>").
+- **Admin:** an **Item requests** list in the Inventory workspace (badge with the open count), with three actions: Link an item · Create item (opens the existing creation flow and returns) · Decline.
+
+**No stock, no count.** Quantities in `details` are free text. Stock is recorded only after the item exists, by count, put-away or Admin opening balance, so the phantom-stock guard (§16) applies normally.
 
 ### 17.6 Usability acceptance criteria (gate G5 harness; G8 live)
 
@@ -1181,4 +1244,4 @@ Hidden actions are absent, not disabled, so 7G.1 shows nothing that does not wor
 
 - **R-1:** Tap budgets are design targets measured in the harness. A failure is a G5 finding, not an automatic redesign trigger.
 - **R-2:** Item requests add Admin workload during onboarding. The Admin Inventory tab shows the open count as a badge; there are no notifications in 7G.1.
-- **R-3:** The Scan tab changes the Staff bottom nav that Staff Workspace v2 (uncommitted work in the other checkout) also changes. The order of those two changes must be agreed before 7G.1 UI work starts.
+- **R-3 (resolved 2026-12-11):** Staff Workspace v2 is already merged (PR #7), so there is no ordering conflict. 7G.1 extends the merged nav. The stale draft in the other checkout must never be committed over main; that is a housekeeping item for the user.

@@ -873,9 +873,9 @@ R1 §20 has **15** default rows, not 20; the 20 refers to the ADR's sections. Al
   - G1-D1 to G1-D8 as recommended;
   - simplifications S1–S6;
   - G1-D9 (DV-9, components C1–C6);
-  - G1-D10 (DV-10, `count-review-v2`).
+  - G1-D10 (DV-10, `count-review-v2`);
+  - G1-D11 (DV-11, Staff item request).
 - The ToteScan replacement standard (DV-12) was established by the user the same day.
-- DV-11 (Staff item request) is the recommended design under that standard, to be confirmed at implementation kickoff.
 
 Every entry names the ADR text it changes. Text elsewhere in this ADR that these entries contradict is superseded for 7G.1 and later.
 
@@ -897,7 +897,7 @@ Every entry names the ADR text it changes. Text elsewhere in this ADR that these
 | **S6** | Detecting labels printed under an old name (D-13 `printed_name`) is deferred. | D-13 | **Deferral** | LOCKED |
 | **DV-9** | **Phantom-stock guard (G1-D9).** (1) **Rule `U`** added to the §10 rules: a gain is held while the item has Unassigned stock, so small gains no longer auto-apply in that state. (2) **Amends "Applying a held line":** a held gain cannot be approved while the item has Unassigned stock unless an Admin approves it **as additional stock** (D-3 approver rules unchanged; reason ≥ 10 characters; the Unassigned quantity recorded on the append-only decision). It is never approved after stock was put away from Unassigned into that location following the count; a recount is required. (3) A database guard refuses any positive `physical_count` ledger row while the item has Unassigned stock, outside that acknowledged approval. The acknowledgment is computed in the database and cannot be set by clients. (4) Resolution: **put away → recount → reconcile** (default); correct Unassigned and approve; or approve as additional stock (exception). No count moves stock. | §10 rules table and "Applying a held line"; §11 put-away guidance (consistent) | **Amendment.** R3.1 is unchanged: `U`-held lines never join cumulative sums; any approval, including additional-stock, restarts only its own direction; rejection and supersession restart nothing. Integrity verified (spec §16.11) | **LOCKED** |
 | **DV-10** | **Rule version `count-review-v2`.** Every evaluation from the 7G.1 migration onward stores `count-review-v2`; `U` is valid only on v2 rows. Historical evaluations keep `count-review-v1` (append-only, never rewritten). The change is two string literals (submit, preview) plus a constraint swap, proven byte-equivalent otherwise. Cumulative sums span both versions. | §10 heading; D-2 "explicit rules `count-review-v1`" | **Amendment (versioned).** Verified: no code compares the value; reads pass it through; no reporting depends on it (spec §16.10) | **LOCKED** |
-| **DV-11** | **Staff item request.** When Staff cannot find an item, they send a "Can't find it" request from a cabinet (`inventory_item_requests`). It creates no item, catalog, stock or purchasing row. An Admin links an existing or newly Admin-created item (optionally adding it to that cabinet) or declines with a note. The supply-request custom line is **not** used, because it would enter purchasing commitments and budgets. | §4 (Staff assign existing items); DV-5 | Addition, consistent with DV-5 | RECOMMENDED (confirm at kickoff) |
+| **DV-11** | **Staff item request ("Can't find it?").** Staff describe an item missing from inventory (`inventory_item_requests`). The request is scoped to the organization and linked to a location when sent from one. It creates no item, catalog product, stock balance, purchasing commitment or budget entry. Duplicate open requests are returned, not repeated. The original Staff text is immutable. An Admin links an existing item (created first, if needed, through the existing authorized flows), optionally adds it to that location, or declines with a note. It has no quantity, vendor or price field and no link to supply requests: **not a procurement path**. | §4 (Staff assign existing items); DV-5 | Addition, consistent with DV-5 | **LOCKED** (2026-12-11) |
 | **DV-12** | **ToteScan replacement standard for Staff screens** (spec §17): scan → contents with no intermediate screen; simple create and print; fast identification; plain words (Staff vocabulary); clear quantity and place; mobile first and accessible; never a dead end. Cabinet Home has an action registry and server `capabilities` so 7G.2 (Use) and 7G.3 (Move) plug in without a redesign. Measurable usability criteria UA-1 to UA-12 join the acceptance gates. | §17 mobile UX (extends it); §18 7G.1 UI and acceptance | Extension | **ESTABLISHED by the user 2026-12-11** |
 
 **Contradiction check (2026-12-11):**
@@ -908,7 +908,7 @@ Every entry names the ADR text it changes. Text elsewhere in this ADR that these
 - R3.1 is preserved exactly.
 
 - DV-11 keeps item creation Admin-controlled (DV-5) and never touches purchasing.
-- DV-12 changes no data rule; it constrains the Staff interface only.
+- DV-12 changes no data rule; it constrains the Staff interface only. Its Scan tab realizes the bottom-nav tab already planned in `docs/staff-workspace-v2.md` (merged in PR #7), so Staff keep one navigation system.
 
-No unresolved contradiction remains. DV-11 needs confirmation at kickoff only.
+No unresolved contradiction remains.
 
