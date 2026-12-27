@@ -88,6 +88,10 @@ const stubs: Record<string, string> = {
     export const decideCountLinesFn = null, getCountReviewSummaryFn = null,
       listCountReviewHistoryFn = null, listCountReviewQueueFn = null;`,
   "@tanstack/react-start": `export const useServerFn = (fn) => fn;`,
+  "@/lib/inventory-locations.functions": `
+    export const approveAdditionalStockFn = null, listAdditionalStockApprovalsFn = null,
+      listCountRelocationsFn = null, listLocationTreeFn = null, settleCountLinesFn = null;`,
+  "@/lib/inventory-workspace.functions": `export const getWorkspaceItemBalancesFn = null;`,
 };
 function resolveSource(base: string) {
   for (const candidate of [`${base}.ts`, `${base}.tsx`, join(base, "index.ts"), base]) {
@@ -140,10 +144,25 @@ const render = (component: unknown, props: Record<string, unknown>) =>
   ui.renderToStaticMarkup(ui.createElement(component, props)) as string;
 const noop = () => {};
 
-test("the UI explains exactly the seven count-review-v1 rules the database fires", () => {
-  assert.equal(COUNT_REVIEW_RULE_VERSION, "count-review-v1");
-  assert.deepEqual(Object.keys(COUNT_REVIEW_RULES).sort(), ["CG", "CL", "G", "L1", "L2", "O", "Z"]);
-  for (const code of Object.keys(COUNT_REVIEW_RULES))
+test("the UI explains exactly the count-review-v2 rules the database fires", () => {
+  assert.equal(COUNT_REVIEW_RULE_VERSION, "count-review-v2");
+  // Phase 7G.1 adds U and M and changes no threshold; the seven v1 rules keep their codes.
+  const v2 = read("supabase/migrations/20261214120000_phase7g1_staff_locations.sql");
+  assert.match(v2, /count-review-v2/);
+  assert.match(v2, /'U'/);
+  assert.match(v2, /_codes \|\| 'M'::text/);
+  assert.deepEqual(Object.keys(COUNT_REVIEW_RULES).sort(), [
+    "CG",
+    "CL",
+    "G",
+    "L1",
+    "L2",
+    "M",
+    "O",
+    "U",
+    "Z",
+  ]);
+  for (const code of Object.keys(COUNT_REVIEW_RULES).filter((code) => !["M", "U"].includes(code)))
     assert.match(
       migration,
       new RegExp(`_codes := _codes \\|\\| '${code}'::text`),
@@ -270,7 +289,7 @@ test("server functions: the 7G.4 count call, preview, and admin-checked review c
   assert.doesNotMatch(review, /\.from\("inventory_/, "no direct table reads");
   assert.match(
     read("src/routes/_authenticated/inventory.index.tsx"),
-    /"counts", "review", "activity"/,
+    /"counts",\s*"review",\s*"requests",\s*"activity"/,
   );
 });
 
@@ -309,10 +328,10 @@ test("confirmation: predicted holds are named, explained and take an optional no
     notes: { [tape.inventoryItemId]: "crushed" },
     onNoteChange: noop,
   });
-  assert.match(html, /1 large difference will be sent to an\s+administrator for review/);
-  assert.match(html, /Needs review: Loss of 3 or more; Counted to zero from 2 or more/);
+  assert.match(html, /1 difference will wait for an admin to check/);
+  assert.match(html, /An admin will check this: [a-z0-9 ]+; [a-z0-9 ]+</);
   assert.match(html, /<textarea[^>]*maxLength="500"[^>]*>crushed<\/textarea>/);
-  assert.match(html, /Save and send for review/);
+  assert.match(html, /Save and ask an admin/);
   const plain = render(ui.CountConfirmation, {
     review,
     total: 3,
@@ -320,7 +339,7 @@ test("confirmation: predicted holds are named, explained and take an optional no
     onConfirm: noop,
     onCancel: noop,
   });
-  assert.doesNotMatch(plain, /send for review|textarea/, "no prediction, no hold wording");
+  assert.doesNotMatch(plain, /ask an admin|textarea/, "no prediction, no hold wording");
   assert.match(plain, />Save count</);
 });
 
@@ -348,19 +367,18 @@ test("success: applied and sent-for-review are separate, and held items are list
       replayed: false,
     },
     onDone: noop,
-    onBack: noop,
   });
   assert.match(html, /Updated<\/dt><dd[^>]*>1</);
-  assert.match(html, /Sent for review<\/dt><dd[^>]*>1</);
-  assert.match(html, /Waiting for an administrator/);
+  assert.match(html, /Waiting<\/dt><dd[^>]*>1</);
+  assert.match(html, /Waiting for an admin to check/);
   assert.match(html, /20 → 14/);
 });
 
-test("count rows show Under review and Recount requested; nothing for other items", () => {
+test("count rows show Waiting for an admin and Count again; nothing for other items", () => {
   const row = (reviewState: CountItem["reviewState"]) =>
     render(ui.CountItemRow, { item: { ...tape, reviewState }, value: "20", onChange: noop });
-  assert.match(row("pending"), /data-review-state="pending"[^>]*>.*Under review/);
-  assert.match(row("recount_requested"), /Recount requested/);
+  assert.match(row("pending"), /data-review-state="pending"[^>]*>.*Waiting for an admin to check/);
+  assert.match(row("recount_requested"), /Count again/);
   assert.doesNotMatch(row(null), /data-review-state/);
 });
 

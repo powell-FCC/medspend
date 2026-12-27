@@ -14,11 +14,13 @@ export function LocationStockTab({
   organizationId,
   location,
   canManage,
+  canAdjust,
   onAction,
 }: {
   organizationId: string;
   location: WorkspaceLocation;
   canManage: boolean;
+  canAdjust: boolean;
   onAction: (action: ItemStockAction) => void;
 }) {
   const list = useServerFn(listWorkspaceLocationStockFn);
@@ -47,6 +49,7 @@ export function LocationStockTab({
         location={location}
         rows={rows}
         canManage={canManage}
+        canAdjust={canAdjust}
         onAction={onAction}
       />
       {stock.hasNextPage && (

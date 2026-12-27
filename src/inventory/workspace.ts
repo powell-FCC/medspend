@@ -10,6 +10,7 @@ export type WorkspaceTab =
   | "replenishment"
   | "counts"
   | "review"
+  | "requests"
   | "activity";
 export const workspaceTabs: WorkspaceTab[] = [
   "overview",
@@ -18,6 +19,7 @@ export const workspaceTabs: WorkspaceTab[] = [
   "replenishment",
   "counts",
   "review",
+  "requests",
   "activity",
 ];
 export type LocationDetailTab = "stock" | "labels" | "counts" | "activity";
@@ -28,10 +30,13 @@ export const workspaceQueryKey = (organizationId: string) => [
   organizationId,
 ];
 
-// Owners manage inventory; admins read it. Staff never reach the workspace.
+// canOperate (owners and admins, Phase 7G.1): locations, labels, stock moves, Minimum and
+// Target, item requests. canManage (owners): items, quantity adjustments, count schedule.
+// Staff never reach the workspace; they use Cabinets.
 export function inventoryWorkspaceAccess(role: string | undefined) {
   return {
     canRead: role === "owner" || role === "admin",
+    canOperate: role === "owner" || role === "admin",
     canManage: role === "owner",
   };
 }

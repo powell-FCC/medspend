@@ -32,6 +32,22 @@ BEGIN
 END;
 $$;
 
+-- Phase 7G.1: a call that is now permitted. It must succeed; its effects are rolled back so
+-- the fixtures later checks rely on are unchanged.
+CREATE FUNCTION pg_temp.allowed(_statement text)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  BEGIN
+    EXECUTE _statement;
+    RAISE EXCEPTION USING ERRCODE = 'P7G1A', MESSAGE = 'phase7g1 allowed rollback';
+  EXCEPTION WHEN SQLSTATE 'P7G1A' THEN
+    NULL;
+  END;
+END;
+$$;
+
 CREATE FUNCTION pg_temp.as_user(_user_id uuid)
 RETURNS void LANGUAGE sql AS $$ SELECT pg_catalog.set_config('request.jwt.claim.sub', _user_id::text, true) $$;
 
@@ -166,8 +182,10 @@ SELECT public.move_inventory_stock('7a200000-0000-4000-8000-000000000101', '7a20
 -- The zero item was stocked here once and ran out: its balance row stays at zero.
 SELECT public.move_inventory_stock('7a200000-0000-4000-8000-000000000101', '7a200000-0000-4000-8000-000000000503',
   pg_temp.unassigned('7a200000-0000-4000-8000-000000000101'), pg_temp.loc('cabinet'), 1, 'fx-3');
-SELECT public.move_inventory_stock('7a200000-0000-4000-8000-000000000101', '7a200000-0000-4000-8000-000000000503',
-  pg_temp.loc('cabinet'), pg_temp.unassigned('7a200000-0000-4000-8000-000000000101'), 1, 'fx-4');
+-- Phase 7G.1: the unit is corrected away, not moved, so the cabinet's later gain on this item is
+-- not stock that may still be in Unassigned or on another shelf (rules U and M, G1-D9 and R-3).
+SELECT public.adjust_inventory_location_quantity('7a200000-0000-4000-8000-000000000101', '7a200000-0000-4000-8000-000000000503',
+  pg_temp.loc('cabinet'), -1, 'Correction');
 SELECT public.move_inventory_stock('7a200000-0000-4000-8000-000000000101', '7a200000-0000-4000-8000-000000000504',
   pg_temp.unassigned('7a200000-0000-4000-8000-000000000101'), pg_temp.loc('cabinet'), 5, 'fx-5');
 SELECT public.move_inventory_stock('7a200000-0000-4000-8000-000000000101', '7a200000-0000-4000-8000-000000000505',
@@ -198,18 +216,19 @@ INSERT INTO phase7a2_values VALUES
 SELECT pg_temp.expect_error(format($$SELECT public.issue_inventory_location_label('7a200000-0000-4000-8000-000000000101', %L)$$,
   pg_temp.unassigned('7a200000-0000-4000-8000-000000000101')), 'Unassigned is not a physical location');
 SELECT pg_temp.expect_error(format($$SELECT public.issue_inventory_location_label('7a200000-0000-4000-8000-000000000102', %L)$$,
-  pg_temp.loc('other')), 'Forbidden: owner access required');
+  pg_temp.loc('other')), 'Forbidden: organization membership required');
+-- Phase 7G.1: any member issues labels; revoking and the label status list are for admins.
 SELECT pg_temp.as_user('7a200000-0000-4000-8000-000000000002');
-SELECT pg_temp.expect_error(format($$SELECT public.issue_inventory_location_label('7a200000-0000-4000-8000-000000000101', %L)$$,
-  pg_temp.loc('cabinet')), 'Forbidden: owner access required');
+SELECT pg_temp.allowed(format($$SELECT public.issue_inventory_location_label('7a200000-0000-4000-8000-000000000101', %L)$$,
+  pg_temp.loc('cabinet')));
 SELECT pg_temp.as_user('7a200000-0000-4000-8000-000000000003');
-SELECT pg_temp.expect_error(format($$SELECT public.issue_inventory_location_label('7a200000-0000-4000-8000-000000000101', %L)$$,
-  pg_temp.loc('cabinet')), 'Forbidden: owner access required');
+SELECT pg_temp.allowed(format($$SELECT public.issue_inventory_location_label('7a200000-0000-4000-8000-000000000101', %L)$$,
+  pg_temp.loc('cabinet')));
 SELECT pg_temp.expect_error(format($$SELECT public.revoke_inventory_location_labels('7a200000-0000-4000-8000-000000000101', %L)$$,
-  pg_temp.loc('cabinet')), 'Forbidden: owner access required');
+  pg_temp.loc('cabinet')), 'Forbidden: owner or admin access required');
 SELECT pg_temp.expect_error($$SELECT * FROM public.inventory_location_labels$$, 'permission denied');
 SELECT pg_temp.expect_error($$SELECT * FROM public.list_inventory_location_count_status('7a200000-0000-4000-8000-000000000101')$$,
-  'Forbidden: owner access required');
+  'Forbidden: owner or admin access required');
 RESET ROLE;
 
 DO $check_labels$
@@ -234,9 +253,10 @@ $check_labels$;
 -- ---------------------------------------------------------------------------------------
 SET LOCAL ROLE authenticated;
 SELECT pg_temp.as_user('7a200000-0000-4000-8000-000000000003');
+-- Phase 7G.1 adds the location's path; every 7A.2 key is unchanged.
 SELECT pg_temp.assert(public.resolve_inventory_count_label(pg_temp.val('label1')->>'token')
   = jsonb_build_object('status', 'available', 'organizationId', '7a200000-0000-4000-8000-000000000101',
-      'locationId', pg_temp.loc('cabinet'), 'locationName', 'Cabinet A'), 'staff member resolves own label');
+      'locationId', pg_temp.loc('cabinet'), 'locationName', 'Cabinet A', 'locationPath', 'Cabinet A'), 'staff member resolves own label');
 SELECT pg_temp.as_user('7a200000-0000-4000-8000-000000000006');
 SELECT pg_temp.assert(public.resolve_inventory_count_label(pg_temp.val('label1')->>'token')->>'organizationId'
   = '7a200000-0000-4000-8000-000000000101', 'multi-organization member resolves to the label''s organization');
@@ -269,7 +289,11 @@ SELECT public.set_inventory_location_active('7a200000-0000-4000-8000-00000000010
 SELECT pg_temp.expect_error(format($$SELECT public.issue_inventory_location_label('7a200000-0000-4000-8000-000000000101', %L)$$,
   pg_temp.loc('cart')), 'Restore Away Cart before issuing a QR label');
 SELECT pg_temp.as_user('7a200000-0000-4000-8000-000000000003');
-SELECT pg_temp.assert(public.resolve_inventory_count_label(pg_temp.val('label_cart')->>'token') = '{"status": "location_unavailable"}',
+-- Phase 7G.1: members also learn which location it is, so it can be brought back.
+SELECT pg_temp.assert(public.resolve_inventory_count_label(pg_temp.val('label_cart')->>'token')
+  = jsonb_build_object('status', 'location_unavailable', 'archived', true,
+      'organizationId', '7a200000-0000-4000-8000-000000000101', 'locationId', pg_temp.loc('cart'),
+      'locationName', 'Away Cart', 'parentActive', true),
   'archived location''s label is unavailable to members');
 SELECT pg_temp.expect_error(format($$SELECT public.get_inventory_count_location('7a200000-0000-4000-8000-000000000101', %L)$$,
   pg_temp.loc('cart')), 'not available for counting');
@@ -341,9 +365,9 @@ BEGIN
     = ARRAY['id', 'lastCountedAt', 'name', 'pendingReviewCount'], 'location fields (7G.4 adds pendingReviewCount)');
   FOR _item IN SELECT value FROM jsonb_array_elements(_page->'items') LOOP
     PERFORM pg_temp.assert((SELECT array_agg(key ORDER BY key) FROM jsonb_object_keys(_item) key)
-      = ARRAY['archived', 'inventoryItemId', 'manufacturer', 'name', 'quantity', 'reviewSince', 'reviewState',
-              'sku', 'underReview', 'unit', 'version'],
-      'item fields are exactly the staff-safe set (7G.4 adds the review state)');
+      = ARRAY['archived', 'inventoryItemId', 'manufacturer', 'name', 'needsEntry', 'quantity', 'reviewSince', 'reviewState',
+              'sku', 'unassignedLeftAt', 'underReview', 'unit', 'version'],
+      'item fields are exactly the staff-safe set (7G.4 adds the review state, 7G.1 when stock last left Unassigned and whether to state the number)');
   END LOOP;
   PERFORM pg_temp.assert(position('Secret Vendor' IN _page::text) = 0 AND position('9.87' IN _page::text) = 0
     AND position('3.21' IN _page::text) = 0, 'no vendor or price leaks into the page');

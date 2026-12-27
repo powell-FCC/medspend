@@ -157,10 +157,31 @@ test("staff on Catalog Vendors keep the existing redirect to /staff", () => {
 });
 
 test("staff on any admin navigation route are redirected to /staff", () => {
-  for (const path of navPaths) {
+  // Phase 7G.1: Cabinets is the one admin navigation entry that Staff use too.
+  assert.ok(navPaths.includes("/inventory/l"));
+  for (const path of navPaths.filter((path) => path !== "/inventory/l")) {
     const { navigations } = asRole("staff", path);
     assert.deepEqual(navigations, ["/staff"], `staff on ${path}`);
   }
+});
+
+const cabinetId = "00000000-0000-4000-8000-000000000201";
+test("Cabinets and Put away open for every role; the rest of Inventory stays admin-only", () => {
+  for (const path of [
+    "/inventory/l",
+    `/inventory/l/${cabinetId}`,
+    `/inventory/l/${cabinetId}/count`,
+    "/inventory/put-away",
+  ])
+    for (const role of ["owner", "admin", "staff"] as const) {
+      const { html, navigations } = asRole(role, path);
+      assert.deepEqual(navigations, [], `${role} on ${path} was redirected`);
+      assert.match(html, new RegExp(`data-shell="${role === "staff" ? "staff" : "admin"}"`));
+      assert.match(html, new RegExp(`data-outlet="${path}"`), `${role} on ${path}`);
+    }
+  // "/inventory/locations" starts with "/inventory/l" but is not under it.
+  for (const path of ["/inventory", `/inventory/locations/${cabinetId}`, "/inventory/counts/x"])
+    assert.deepEqual(asRole("staff", path).navigations, ["/staff"], path);
 });
 
 // /count is in both allowlists. Phase 7A.2 production acceptance found staff bounced from

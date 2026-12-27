@@ -14,11 +14,11 @@ export function CountUnavailable({
   return (
     <div className="space-y-4" data-count-state="unavailable">
       <p className="pr-16 text-[0.7rem] font-semibold uppercase tracking-[0.18em] text-[#5c6878]">
-        Physical inventory count
+        Scan
       </p>
       <div role="alert" className="rounded-3xl border border-[#e1e6ec] bg-white p-5 text-center">
         <ShieldAlert className="mx-auto size-9 text-[#8a96a3]" aria-hidden="true" />
-        <h1 className="mt-2 text-lg font-semibold text-[#071d38]">Can't open this count</h1>
+        <h1 className="mt-2 text-lg font-semibold text-[#071d38]">Can't open this label</h1>
         <p className="mt-1 text-sm text-[#4d5b6c]">{message}</p>
       </div>
       <button

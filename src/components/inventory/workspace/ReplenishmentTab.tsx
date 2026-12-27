@@ -21,9 +21,10 @@ import { ReadOnlyBadge } from "./ReadOnlyBadge";
 import { ReplenishmentRowCard, type ReplenishmentRowActions } from "./ReplenishmentRowCard";
 import { ReplenishmentRuleDialog } from "./ReplenishmentRuleDialog";
 import { editState, useReplenishmentRuleActions } from "./useReplenishmentRuleActions";
+import { useLocationPaths } from "./useLocationPaths";
 
-// Phase 7D Replenishment. Computed live from current balances and rules. Owners can open a
-// prefilled Move Stock (they still confirm it) and manage rules; admins read. Nothing here
+// Phase 7D Replenishment. Computed live from current balances and rules. Owners and
+// admins can open a prefilled Move Stock (they still confirm it) and manage rules. Nothing here
 // creates a request or a purchase: needing purchasing is information only.
 export function ReplenishmentTab({
   organizationId,
@@ -46,6 +47,12 @@ export function ReplenishmentTab({
   const ok = useReplenishmentList(organizationId, "ok", okOpen);
   const inactive = useReplenishmentList(organizationId, "inactive", inactiveOpen);
   const actions = useReplenishmentRuleActions(organizationId);
+  const { pathOf } = useLocationPaths(organizationId);
+  const withPaths = (rows: ReplenishmentRow[]) =>
+    rows.map((row) => ({
+      ...row,
+      locationName: pathOf(row.inventoryLocationId, row.locationName),
+    }));
 
   if (summary.isLoading)
     return <p className="py-8 text-center text-sm text-muted-foreground">Loading replenishment…</p>;
@@ -89,13 +96,13 @@ export function ReplenishmentTab({
       <ReplenishmentView
         summary={summary.data}
         canManage={canManage}
-        attention={attention.rows}
+        attention={withPaths(attention.rows)}
         attentionMore={attention.more}
-        ok={ok.rows}
+        ok={withPaths(ok.rows)}
         okMore={ok.more}
         okOpen={okOpen}
         onToggleOk={() => setOkOpen((open) => !open)}
-        inactive={inactive.rows}
+        inactive={withPaths(inactive.rows)}
         inactiveMore={inactive.more}
         inactiveOpen={inactiveOpen}
         onToggleInactive={() => setInactiveOpen((open) => !open)}
@@ -205,7 +212,7 @@ export function ReplenishmentView({
           reports. Quantities are in each item&apos;s own unit, not vendor packs.
           {canManage
             ? " Set rules on a location's Stock tab."
-            : " Only owners can change rules or move stock."}
+            : " You can view these but not change them."}
         </p>
       </header>
       {error && (

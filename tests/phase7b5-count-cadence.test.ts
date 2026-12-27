@@ -338,7 +338,10 @@ test("wiring: Settings for owners/admins, Overview section, active storage locat
   );
   const gate = read("src/routes/_authenticated/route.tsx");
   assert.match(gate, /const ADMIN_ROUTES = \[[^\]]*"\/settings"/, "staff never reach Settings");
-  assert.match(gate, /const STAFF_ROUTES = \["\/staff", "\/profile", "\/count"\];/);
+  assert.match(
+    gate,
+    /const STAFF_ROUTES = \["\/staff", "\/profile", "\/count", "\/inventory\/l", "\/inventory\/put-away"\];/,
+  );
 });
 
 // ---------------------------------------------------------------------------------------

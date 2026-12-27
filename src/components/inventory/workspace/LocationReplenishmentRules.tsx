@@ -13,8 +13,8 @@ import { ReplenishmentRuleDialog } from "./ReplenishmentRuleDialog";
 import type { RuleDialogItem, RuleDialogState } from "@/types/inventory-replenishment";
 import { editState, useReplenishmentRuleActions } from "./useReplenishmentRuleActions";
 
-// Phase 7D: Minimum and Target for items at one storage location, on its Stock tab. Owners set,
-// edit and turn rules off or on; admins read. An item needs no stock here to get a rule, and
+// Phase 7D: Minimum and Target for items at one storage location, on its Stock tab. Owners
+// and admins set, edit and turn rules off or on. An item needs no stock here to get a rule, and
 // setting one never creates stock or a balance.
 export function LocationReplenishmentRules({
   organizationId,

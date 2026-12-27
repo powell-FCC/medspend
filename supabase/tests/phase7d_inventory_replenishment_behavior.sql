@@ -32,6 +32,22 @@ BEGIN
 END;
 $$;
 
+-- Phase 7G.1: a call that is now permitted. It must succeed; its effects are rolled back so
+-- the fixtures later checks rely on are unchanged.
+CREATE FUNCTION pg_temp.allowed(_statement text)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  BEGIN
+    EXECUTE _statement;
+    RAISE EXCEPTION USING ERRCODE = 'P7G1A', MESSAGE = 'phase7g1 allowed rollback';
+  EXCEPTION WHEN SQLSTATE 'P7G1A' THEN
+    NULL;
+  END;
+END;
+$$;
+
 CREATE FUNCTION pg_temp.as_user(_user_id uuid)
 RETURNS void LANGUAGE sql AS $$ SELECT pg_catalog.set_config('request.jwt.claim.sub', coalesce(_user_id::text, ''), true) $$;
 
@@ -92,8 +108,10 @@ CREATE FUNCTION pg_temp.state()
 RETURNS jsonb LANGUAGE sql SECURITY DEFINER AS $$
   SELECT jsonb_build_object(
     'items', (SELECT md5(coalesce(string_agg(id::text || ':' || quantity::text || ':' || active::text, ',' ORDER BY id), '')) FROM public.inventory_items),
+    -- Phase 7G.1: a rule assigns its product, which may add a zero, version-1 balance row (never
+    -- stock). Such rows are left out; any change to an existing row still shows.
     'balances', (SELECT md5(coalesce(string_agg(to_jsonb(b)::text, ',' ORDER BY inventory_item_id, inventory_location_id), ''))
-                 FROM public.inventory_location_balances b),
+                 FROM public.inventory_location_balances b WHERE b.quantity <> 0 OR b.version <> 1),
     'locations', (SELECT md5(coalesce(string_agg(to_jsonb(l)::text, ',' ORDER BY id), '')) FROM public.inventory_locations l),
     'adjustments', (SELECT md5(coalesce(string_agg(to_jsonb(a)::text, ',' ORDER BY id), '')) FROM public.inventory_adjustments a),
     'transfers', (SELECT md5(coalesce(string_agg(to_jsonb(t)::text, ',' ORDER BY id), '')) FROM public.inventory_transfers t),
@@ -203,22 +221,22 @@ RESET ROLE;
 INSERT INTO phase7d_values VALUES ('before_rules', pg_temp.state());
 
 -- ---------------------------------------------------------------------------------------
--- 1. Rule writes: owner only, validation, Unassigned, cross-organization.
+-- 1. Rule writes: any member (Phase 7G.1; was owner only), validation, Unassigned, cross-organization.
 -- ---------------------------------------------------------------------------------------
 SET LOCAL ROLE authenticated;
 SELECT pg_temp.as_user('7d000000-0000-4000-8000-000000000002');
-SELECT pg_temp.expect_error(format('SELECT public.set_inventory_replenishment_rule(%L, %L, %L, 5, 10)',
-  '7d000000-0000-4000-8000-000000000101', pg_temp.item(501), pg_temp.loc('first')), 'Forbidden: owner access required', '42501');
+SELECT pg_temp.allowed(format('SELECT public.set_inventory_replenishment_rule(%L, %L, %L, 5, 10)',
+  '7d000000-0000-4000-8000-000000000101', pg_temp.item(501), pg_temp.loc('first')));
 SELECT pg_temp.as_user('7d000000-0000-4000-8000-000000000003');
-SELECT pg_temp.expect_error(format('SELECT public.set_inventory_replenishment_rule(%L, %L, %L, 5, 10)',
-  '7d000000-0000-4000-8000-000000000101', pg_temp.item(501), pg_temp.loc('first')), 'Forbidden: owner access required', '42501');
+SELECT pg_temp.allowed(format('SELECT public.set_inventory_replenishment_rule(%L, %L, %L, 5, 10)',
+  '7d000000-0000-4000-8000-000000000101', pg_temp.item(501), pg_temp.loc('first')));
 SELECT pg_temp.as_user('7d000000-0000-4000-8000-000000000007');
 SELECT pg_temp.expect_error(format('SELECT public.set_inventory_replenishment_rule(%L, %L, %L, 5, 10)',
-  '7d000000-0000-4000-8000-000000000101', pg_temp.item(501), pg_temp.loc('first')), 'Forbidden: owner access required', '42501');
+  '7d000000-0000-4000-8000-000000000101', pg_temp.item(501), pg_temp.loc('first')), 'Forbidden: organization membership required', '42501');
 -- Owner of B against A's item and location, and A's owner against B's item.
 SELECT pg_temp.as_user('7d000000-0000-4000-8000-000000000004');
 SELECT pg_temp.expect_error(format('SELECT public.set_inventory_replenishment_rule(%L, %L, %L, 5, 10)',
-  '7d000000-0000-4000-8000-000000000101', pg_temp.item(501), pg_temp.loc('first')), 'Forbidden: owner access required', '42501');
+  '7d000000-0000-4000-8000-000000000101', pg_temp.item(501), pg_temp.loc('first')), 'Forbidden: organization membership required', '42501');
 SELECT pg_temp.expect_error(format('SELECT public.set_inventory_replenishment_rule(%L, %L, %L, 5, 10)',
   '7d000000-0000-4000-8000-000000000102', pg_temp.item(501), pg_temp.loc('first')), 'Inventory item not found', 'P0002');
 SELECT pg_temp.as_user('7d000000-0000-4000-8000-000000000001');
@@ -300,8 +318,8 @@ SELECT pg_temp.eq((SELECT minimum_quantity::text || '/' || target_quantity::text
 SELECT pg_temp.assert(pg_temp.rule_ts(505, 'fcc2') > (pg_temp.val('ice_ts') #>> '{}')::timestamptz, 'an edit moves updated_at');
 SET LOCAL ROLE authenticated;
 SELECT pg_temp.as_user('7d000000-0000-4000-8000-000000000002');
-SELECT pg_temp.expect_error(format('SELECT public.set_inventory_replenishment_rule_enabled(%L, %L, false, %L)',
-  '7d000000-0000-4000-8000-000000000101', pg_temp.rule_id(505, 'fcc2'), pg_temp.rule_ts(505, 'fcc2')), 'Forbidden: owner access required', '42501');
+SELECT pg_temp.allowed(format('SELECT public.set_inventory_replenishment_rule_enabled(%L, %L, false, %L)',
+  '7d000000-0000-4000-8000-000000000101', pg_temp.rule_id(505, 'fcc2'), pg_temp.rule_ts(505, 'fcc2')));
 SELECT pg_temp.as_user('7d000000-0000-4000-8000-000000000001');
 SELECT pg_temp.expect_error(format('SELECT public.set_inventory_replenishment_rule_enabled(%L, %L, false, %L)',
   '7d000000-0000-4000-8000-000000000101', pg_temp.rule_id(505, 'fcc2'), pg_temp.val('ice_ts') #>> '{}'),
@@ -342,8 +360,9 @@ SELECT pg_temp.eq((pg_temp.calc(501, 'first')->>'not_stocked_here')::boolean, fa
 -- Two short locations of one item: each sees the full spare and the other.
 SELECT pg_temp.eq((pg_temp.calc(501, 'first')->>'other_short_location_count')::int, 1, 'Tape short elsewhere (First)');
 SELECT pg_temp.eq(pg_temp.calc(501, 'academy')->>'category', 'move_available', 'Tape@Academy category');
-SELECT pg_temp.eq((pg_temp.calc(501, 'academy')->>'not_stocked_here')::boolean, true, 'no balance row at Academy');
-SELECT pg_temp.eq(pg_temp.calc(501, 'academy')->>'current_quantity', '0', 'no balance row reads as 0');
+-- Phase 7G.1: a rule assigns its product to the location (ADR §4), which creates a zero balance row.
+SELECT pg_temp.eq((pg_temp.calc(501, 'academy')->>'not_stocked_here')::boolean, false, 'the rule assigned Tape to Academy');
+SELECT pg_temp.eq(pg_temp.calc(501, 'academy')->>'current_quantity', '0', 'the assigned zero row reads as 0');
 SELECT pg_temp.eq(pg_temp.calc(501, 'academy')->>'shortage_quantity', '6', 'Tape@Academy shortage');
 SELECT pg_temp.eq((pg_temp.calc(501, 'academy')->>'other_short_location_count')::int, 1, 'Tape short elsewhere (Academy)');
 SELECT pg_temp.eq(pg_temp.donor_names(pg_temp.calc(501, 'academy')), 'Unassigned=20,FCC2 ATR=15', 'same donors for Academy');
@@ -372,7 +391,7 @@ SELECT pg_temp.eq(pg_temp.donor_takes(pg_temp.calc(503, 'first')), 'Unassigned=1
 -- Pads: nothing anywhere: needs purchasing. Ice: exactly at Minimum counts as below.
 SELECT pg_temp.eq(pg_temp.calc(504, 'first')->>'category', 'needs_purchasing', 'Pads category');
 SELECT pg_temp.eq(pg_temp.calc(504, 'first')->>'external_quantity', '6', 'Pads external');
-SELECT pg_temp.eq((pg_temp.calc(504, 'first')->>'not_stocked_here')::boolean, true, 'Pads not stocked here');
+SELECT pg_temp.eq((pg_temp.calc(504, 'first')->>'not_stocked_here')::boolean, false, 'Pads assigned to First by its rule (Phase 7G.1)');
 SELECT pg_temp.eq(pg_temp.calc(505, 'first')->>'category', 'needs_purchasing', 'Ice at its Minimum is below');
 SELECT pg_temp.eq(pg_temp.calc(505, 'first')->>'shortage_quantity', '3', 'Ice shortage');
 -- Ice at FCC2 (re-enabled, 4/9, no stock): First holds 5 but its own Minimum is 5, so it has
@@ -495,14 +514,20 @@ SELECT pg_temp.eq((pg_temp.val('summary')->'categories'->>'moveAvailable')::int
   'every rule has exactly one category');
 SELECT pg_temp.eq(pg_temp.val('summary')->'items', '{"active": 8, "withRule": 8, "withoutRule": 0}'::jsonb, 'item coverage');
 SELECT pg_temp.eq(pg_temp.val('summary')->'locations', '{"activeStorage": 5, "withRule": 4, "withoutRule": 1}'::jsonb, 'location coverage');
-SELECT pg_temp.eq((pg_temp.val('summary')->>'notStockedHere')::int, 6,
-  'not stocked here: Tape@Academy, Pads, Spray, Strips@First, Ice@FCC2, Ice@Old Room');
+-- Phase 7G.1: each of these six rules (Tape@Academy, Pads, Spray, Strips@First, Ice@FCC2,
+-- Ice@Old Room) assigned its product, creating a zero balance row, so none reads "not stocked".
+SELECT pg_temp.eq((pg_temp.val('summary')->>'notStockedHere')::int, 0, 'every rule location has an assigned row');
 
 -- ---------------------------------------------------------------------------------------
 -- 5. Rule writes and reads changed nothing else: no balance, total, adjustment, transfer,
---    count, request, commitment, receipt, invoice or notification.
+--    count, request, commitment, receipt, invoice or notification. (Phase 7G.1: zero
+--    assignment rows aside.)
 -- ---------------------------------------------------------------------------------------
 SELECT pg_temp.eq(pg_temp.state(), pg_temp.val('before_rules'), 'rule writes and reads have no side effects');
+SELECT pg_temp.assert(NOT EXISTS (SELECT 1 FROM public.inventory_location_balances b
+  JOIN public.inventory_location_items a ON a.inventory_location_id = b.inventory_location_id AND a.inventory_item_id = b.inventory_item_id
+  WHERE b.organization_id = '7d000000-0000-4000-8000-000000000101' AND b.quantity = 0 AND b.version = 1 AND NOT a.active),
+  'every zero row a rule added is an active assignment');
 
 -- ---------------------------------------------------------------------------------------
 -- 6. Open-request note: organization level, inventory-backed approved/ordered lines only,
@@ -599,9 +624,8 @@ SELECT pg_temp.eq(pg_temp.val('summary2')->'locations', '{"activeStorage": 4, "w
 SELECT pg_temp.assert(NOT EXISTS (SELECT 1 FROM public.inventory_transfers WHERE source <> 'manual'), 'existing transfers are manual');
 SET LOCAL ROLE authenticated;
 SELECT pg_temp.as_user('7d000000-0000-4000-8000-000000000002');
-SELECT pg_temp.expect_error(format('SELECT public.move_inventory_stock(%L, %L, %L, %L, 1, %L, %L)',
-  '7d000000-0000-4000-8000-000000000101', pg_temp.item(501), pg_temp.unassigned(), pg_temp.loc('first'), 'p7d-admin', 'replenishment'),
-  'Forbidden: owner access required', '42501');
+SELECT pg_temp.allowed(format('SELECT public.move_inventory_stock(%L, %L, %L, %L, 1, %L, %L)',
+  '7d000000-0000-4000-8000-000000000101', pg_temp.item(501), pg_temp.unassigned(), pg_temp.loc('first'), 'p7d-admin', 'replenishment'));
 SELECT pg_temp.as_user('7d000000-0000-4000-8000-000000000001');
 -- An old caller: six positional arguments, then six named arguments (what PostgREST sends).
 SELECT public.move_inventory_stock('7d000000-0000-4000-8000-000000000101', pg_temp.item(501), pg_temp.unassigned(),

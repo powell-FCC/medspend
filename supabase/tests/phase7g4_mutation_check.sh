@@ -4,11 +4,14 @@
 # only: never point this at production.
 #
 # Usage:
-#   supabase/tests/phase7g4_mutation_check.sh <database>
+#   supabase/tests/phase7g4_mutation_check.sh <database> [<shard>/<shards>]
 #
-# <database> must have every migration applied, through the 7G.4 migration. Each mutant
-# re-creates the 7G.4 functions (with one rule broken) inside one transaction, runs the suite
-# there, and rolls everything back.
+# Mutants run one after another. To go faster, run shards at the same time, each on its own
+# copy of the database (1/4, 2/4, ...); together they cover every mutant.
+#
+# <database> must have every migration applied, through the 7G.1 migration. Each mutant
+# re-creates the 7G.4 functions as 7G.1 left them (with one rule broken) inside one
+# transaction, runs the suite there, and rolls everything back.
 #
 # A mutant counts as killed only when a behavioral assertion catches it: the suite's
 # "Check failed", "Expected error ... got" or "unexpectedly succeeded". Any other error (a
@@ -18,22 +21,45 @@
 # constraint is a second line of defence, and it is listed, not counted as a kill.
 set -euo pipefail
 
-database="${1:?usage: $0 <database>}"
+database="${1:?usage: $0 <database> [<shard>/<shards>]}"
+shard="${2:-1/1}"
+[[ "$shard" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]] || { echo "bad shard: $shard" >&2; exit 2; }
+export PGUSER="${PGUSER:-postgres}"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 migration="$root/supabase/migrations/20261208120000_phase7g4_inventory_count_review.sql"
 suite="$root/supabase/tests/phase7g4_count_review_behavior.sql"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-python3 - "$migration" "$suite" "$work" <<'PY'
+python3 - "$migration" "$suite" "$work" "$root/supabase/migrations/20261214120000_phase7g1_staff_locations.sql" <<'PY'
 import json, re, sys
-migration, suite, work = sys.argv[1:4]
+migration, suite, work, later = sys.argv[1:5]
 text = open(migration).read()
 functions = "\n".join(block for block, _ in re.findall(
     r"(CREATE (?:OR REPLACE )?FUNCTION .*?\nAS (\$\$|\$function\$)\n.*?\n\2;)", text, re.S))
 if functions.count("CREATE") < 20:
     sys.exit("expected the migration's functions")
 functions = functions.replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION")
+# Phase 7G.1 replaced the evaluation (rule U) and, in the two callers, only the version literal.
+evaluate = r"CREATE OR REPLACE FUNCTION public\.inventory_count_review_evaluate\(.*?\nAS (\$\$|\$function\$)\n.*?\n\1;"
+new = re.search(evaluate, open(later).read(), re.S)
+old = re.search(evaluate, functions, re.S)
+if not new or not old:
+    sys.exit("inventory_count_review_evaluate not found in both migrations")
+functions = functions.replace(old.group(0), new.group(0))
+if functions.count("'count-review-v1'") != 2:
+    sys.exit("expected the version literal in submit and preview only")
+functions = functions.replace("'count-review-v1'", "'count-review-v2'")
+# It also inserted text into the page, the save, the preview and the decision (the $observed$ block).
+observed = re.search(r"DO \$observed\$\n.*?\n\$observed\$;", open(later).read(), re.S)
+changes = re.findall(r"::regprocedure,\n\s*'((?:[^']|'')*)',\n\s*'((?:[^']|'')*)'\)", observed.group(0)) if observed else []
+if len(changes) != 6:
+    sys.exit("expected six insertions")
+for anchor, replacement in changes:
+    anchor, replacement = anchor.replace("''", "'"), replacement.replace("''", "'")
+    if functions.count(anchor) != 1:
+        sys.exit(f"insertion point found {functions.count(anchor)} times: {anchor}")
+    functions = functions.replace(anchor, replacement)
 
 ADMIN = """IF auth.uid() IS NULL OR NOT public.is_org_admin(_organization_id, auth.uid()) THEN
     RAISE EXCEPTION 'Forbidden: owner or admin access required' USING ERRCODE = '42501';
@@ -170,7 +196,7 @@ psql -q -v ON_ERROR_STOP=1 -d "$database" -f "$work/control.sql" >/dev/null 2>"$
   || { echo "control run failed: $(grep -m1 'ERROR' "$work/err")"; exit 1; }
 
 survived=0; setup=0; schema=0; killed=0
-for ((i = 0; i < count; i++)); do
+for ((i = ${shard%/*} - 1; i < count; i += ${shard#*/})); do
   name=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['mutants'][int(sys.argv[2])][0])" "$work/plan.json" "$i")
   build "$i" "$work/mutant.sql"
   if psql -q -v ON_ERROR_STOP=1 -d "$database" -f "$work/mutant.sql" >/dev/null 2>"$work/err"; then
@@ -189,4 +215,4 @@ if [ "$survived" -ne 0 ] || [ "$setup" -ne 0 ]; then
   echo "$survived survived, $setup failed outside an assertion (of $count)"
   exit 1
 fi
-echo "$killed of $count mutants killed by behavioral assertions, $schema stopped by review-table constraints; control passed"
+echo "shard $shard: $killed of $((killed + schema)) mutants run ($count in all) killed by behavioral assertions, $schema stopped by review-table constraints; control passed"

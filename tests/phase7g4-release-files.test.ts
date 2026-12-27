@@ -61,8 +61,8 @@ const STOCK_ENTRY_POINTS: Record<string, { guard: RegExp; why: string }> = {
     why: "owner adjustment",
   },
   "move_inventory_stock(uuid,uuid,uuid,uuid,numeric,text,text)": {
-    guard: OWNER_ONLY,
-    why: "owner move",
+    guard: /inventory_assert_admin\(_organization_id\)/,
+    why: "owner/admin move (owner only until Phase 7G.1)",
   },
   "post_reviewed_invoice(uuid,uuid)": { guard: OWNER_ONLY, why: "owner posting" },
   "receive_invoice_inventory_item(uuid,text,text,text,numeric,text,text,numeric)": {

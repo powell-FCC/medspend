@@ -335,6 +335,7 @@ test("Activity joins the workspace and every location page, Unassigned included"
     "replenishment",
     "counts",
     "review",
+    "requests",
     "activity",
   ]);
   const workspace = read("src/components/inventory/workspace/InventoryWorkspacePage.tsx");

@@ -23,11 +23,15 @@ export function LocationStockTable({
   location,
   rows,
   canManage,
+  canAdjust = canManage,
   onAction,
 }: {
   location: WorkspaceLocation;
   rows: WorkspaceStockRow[];
+  // Move stock (owners and admins).
   canManage: boolean;
+  // Adjust quantities (owners).
+  canAdjust?: boolean;
   onAction?: (action: StockRowAction) => void;
 }) {
   const storage = location.kind === "storage";
@@ -60,7 +64,7 @@ export function LocationStockTable({
                 {formatQuantity(row.quantity)} {row.unit}
               </span>
             </div>
-            <p className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
               <span className="whitespace-nowrap font-mono">{row.sku || "No SKU"}</span>
               <Badge className={inventoryStatusTones[row.organizationStockStatus]}>
                 {inventoryStatusLabel[row.organizationStockStatus]}
@@ -72,8 +76,8 @@ export function LocationStockTable({
                     : "Not counted yet"}
                 </span>
               )}
-            </p>
-            {canManage && <StockActions row={row} onAction={onAction} />}
+            </div>
+            {canManage && <StockActions row={row} canAdjust={canAdjust} onAction={onAction} />}
           </li>
         ))}
       </ul>
@@ -128,7 +132,7 @@ export function LocationStockTable({
                 )}
                 {canManage && (
                   <TableCell>
-                    <StockActions row={row} onAction={onAction} />
+                    <StockActions row={row} canAdjust={canAdjust} onAction={onAction} />
                   </TableCell>
                 )}
               </TableRow>
@@ -140,12 +144,14 @@ export function LocationStockTable({
   );
 }
 
-// Owner actions for one row: move it elsewhere or adjust it here.
+// One row: move it elsewhere or adjust it here.
 function StockActions({
   row,
+  canAdjust,
   onAction,
 }: {
   row: WorkspaceStockRow;
+  canAdjust: boolean;
   onAction?: (action: StockRowAction) => void;
 }) {
   const item = {
@@ -164,14 +170,16 @@ function StockActions({
       >
         Move
       </Button>
-      <Button
-        size="sm"
-        variant="ghost"
-        aria-label={`Adjust ${row.name}`}
-        onClick={() => onAction?.({ kind: "adjust", item })}
-      >
-        Adjust
-      </Button>
+      {canAdjust && (
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-label={`Adjust ${row.name}`}
+          onClick={() => onAction?.({ kind: "adjust", item })}
+        >
+          Adjust
+        </Button>
+      )}
     </div>
   );
 }

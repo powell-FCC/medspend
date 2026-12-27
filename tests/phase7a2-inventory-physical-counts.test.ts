@@ -141,7 +141,6 @@ writeFileSync(
   export { createElement } from "react";
   export * from "@/components/count/InventoryCountForm";
   export { QrScannerView, PhoneCameraHelp } from "@/components/count/QrScanner";
-  export { CountLocationPicker } from "@/components/count/CountLocationPicker";
   export { CountUnavailable } from "@/components/count/CountUnavailable";
   export { LocationLabelsPanel } from "@/components/inventory/workspace/LocationLabelsPanel";
   export { LocationsTable } from "@/components/inventory/workspace/LocationsTable";
@@ -243,12 +242,33 @@ test("a count review separates changed, unchanged and invalid lines; submission 
     ],
   );
   assert.equal(review.unchanged, 2);
+  // 7G.1: a changed number is a stated number; an untouched one is not.
   assert.deepEqual(buildCountSubmission(items, entries), [
-    { inventoryItemId: tape.inventoryItemId, observedVersion: 4, countedQuantity: "9" },
+    {
+      inventoryItemId: tape.inventoryItemId,
+      observedVersion: 4,
+      countedQuantity: "9",
+      quantityConfirmed: true,
+    },
     { inventoryItemId: gauze.inventoryItemId, observedVersion: 2, countedQuantity: "2.75" },
-    { inventoryItemId: empty.inventoryItemId, observedVersion: 7, countedQuantity: "3" },
+    {
+      inventoryItemId: empty.inventoryItemId,
+      observedVersion: 7,
+      countedQuantity: "3",
+      quantityConfirmed: true,
+    },
     { inventoryItemId: archived.inventoryItemId, observedVersion: 3, countedQuantity: "5" },
   ]);
+
+  // 7G.1: the page's marker for stock that left Unassigned goes back as it came (null: never).
+  const markers = [null, "2026-12-27T10:00:00.123456Z"];
+  assert.deepEqual(
+    buildCountSubmission(
+      markers.map((unassignedLeftAt) => ({ ...tape, unassignedLeftAt })),
+      entries,
+    ).map((line) => line.observedUnassignedLeftAt),
+    markers,
+  );
 
   entries[archived.inventoryItemId] = "";
   const incomplete = reviewCount(items, entries);
@@ -284,7 +304,8 @@ test("count errors and label states map to plain messages", () => {
   for (const status of ["unavailable", "replaced", "location_unavailable"] as const) {
     const message = labelUnavailableMessage(status);
     assert.ok(message.length > 0);
-    assert.doesNotMatch(message, /organization [A-Z]|Cabinet/);
+    // "Cabinets" is the screen; no location or organization is named.
+    assert.doesNotMatch(message, /organization [A-Z]|Cabinet(?!s)/);
   }
 });
 
@@ -466,9 +487,12 @@ test("a QR deep link survives Google sign-in, once, and only as a same-site path
   assert.match(gate, /redirect\(\{ to: "\/auth", search: \{ redirect: location\.href \} \}\)/);
 });
 
-test("/count works in both shells and a label link skips organization selection", () => {
+test("/count works in both shells; a label link skips organization selection and opens the location", () => {
   assert.match(gate, /const ADMIN_ROUTES = \[[^\]]*"\/count"\]/);
-  assert.match(gate, /const STAFF_ROUTES = \["\/staff", "\/profile", "\/count"\]/);
+  assert.match(
+    gate,
+    /const STAFF_ROUTES = \["\/staff", "\/profile", "\/count", "\/inventory\/l", "\/inventory\/put-away"\]/,
+  );
   const pattern = /^\/count\/[A-Za-z0-9_-]{43}\/?$/;
   assert.match(gate, /return \/\^\\\/count\\\/\[A-Za-z0-9_-\]\{43\}\\\/\?\$\/\.test\(p\);/);
   assert.ok(pattern.test(`/count/${token}`));
@@ -476,11 +500,9 @@ test("/count works in both shells and a label link skips organization selection"
   assert.match(gate, /pathname !== "\/select-organization" && !isCountLabelPath\(pathname\)/);
   assert.match(gate, /if \(isCountLabelPath\(pathname\)\) return <Outlet \/>;/);
   const label = read("src/routes/_authenticated/count.$token.tsx");
-  assert.match(label, /setActiveOrgId\(resolved\.organizationId\)/);
-  assert.match(
-    label,
-    /memberships\.some\(\(m\) => m\.organizationId === resolved\.organizationId\)/,
-  );
+  assert.match(label, /setActiveOrgId\(place\.organizationId\)/);
+  assert.match(label, /to: "\/inventory\/l\/\$locationId",[^}]*\},\s*replace: true/);
+  assert.match(label, /memberships\.some\(\(m\) => m\.organizationId === place\.organizationId\)/);
 });
 
 // ---------------------------------------------------------------------------------------
@@ -490,7 +512,6 @@ test("count server functions use only the membership-checked RPCs", () => {
   assert.doesNotMatch(countServer, /\.from\(/);
   for (const rpc of [
     "resolve_inventory_count_label",
-    "list_countable_inventory_locations",
     "get_inventory_count_location",
     "submit_inventory_count",
     "list_inventory_location_count_status",
@@ -684,11 +705,10 @@ const page: CountPage = {
   location: { id: "loc", name: "Training Room Cabinet A", lastCountedAt: null },
   items: [tape, gauze, empty, archived],
 };
-const formProps = { page, onSubmit: noop, onReload: () => {}, onDone: () => {}, onBack: () => {} };
+const formProps = { page, onSubmit: noop, onReload: () => {}, onDone: () => {} };
 
 test("count form: every item, system quantity prefilled, decimal text inputs, no prices", () => {
   const html = render(ui.InventoryCountForm, formProps);
-  assert.match(html, /Physical inventory count/);
   assert.match(html, /Training Room Cabinet A/);
   assert.match(html, /Not counted yet/);
   for (const name of ["Athletic Tape", "Gauze", "Ice Packs", "Old Splints"])
@@ -697,7 +717,7 @@ test("count form: every item, system quantity prefilled, decimal text inputs, no
   assert.doesNotMatch(html, /type="number"/);
   assert.match(html, /value="2\.75"/);
   assert.match(html, /value="0"/);
-  assert.match(html, /Archived/);
+  assert.match(html, /No longer used/);
   assert.match(html, /Saving confirms you counted all 4/);
   assert.match(html, /0<\/span> changed · <span[^>]*>4<\/span> unchanged/);
   assert.match(html, /Review &amp; save/);
@@ -744,7 +764,7 @@ test("count form: changed lines summarized; blank fields are errors, not zero", 
     onConfirm: () => {},
     onCancel: () => {},
   });
-  assert.match(allSame, /Every quantity matches the system/);
+  assert.match(allSame, /Every quantity matches\./);
   const saving = render(ui.CountConfirmation, {
     review: reviewCount(page.items, initialCountEntries(page.items)),
     total: 4,
@@ -758,14 +778,11 @@ test("count form: changed lines summarized; blank fields are errors, not zero", 
 
 test("count form: stale, empty and saved states", () => {
   const stale = render(ui.InventoryCountForm, { ...formProps, initialPhase: "stale" });
-  assert.match(
-    stale,
-    /Inventory changed while you were counting\. Reload this location and confirm the quantities again\./,
-  );
+  assert.match(stale, /Stock moved while you were counting\. Reload, count again, then save\./);
   assert.match(stale, /Reload this location/);
   assert.doesNotMatch(stale, /Review &amp; save/, "a stale count cannot be saved");
   const nothing = render(ui.InventoryCountForm, { ...formProps, page: { ...page, items: [] } });
-  assert.match(nothing, /Nothing is stocked here/);
+  assert.match(nothing, /Nothing to count yet/);
   assert.doesNotMatch(nothing, /Review &amp; save/);
   const saved = render(ui.CountSuccess, {
     summary: {
@@ -778,16 +795,14 @@ test("count form: stale, empty and saved states", () => {
       replayed: false,
     },
     onDone: () => {},
-    onBack: () => {},
   });
-  assert.match(saved, /Inventory count saved/);
+  assert.match(saved, /Count saved/);
   assert.match(saved, /Training Room Cabinet A/);
   assert.match(saved, /Items counted<\/dt><dd[^>]*>10</);
   // Phase 7G.4: "Adjusted" became "Updated" beside "Sent for review".
   assert.match(saved, /Updated<\/dt><dd[^>]*>3</);
-  assert.match(saved, /Sent for review<\/dt><dd[^>]*>0</);
+  assert.match(saved, /Waiting<\/dt><dd[^>]*>0</);
   assert.match(saved, />Done</);
-  assert.match(saved, /Back to Staff Workspace/);
   const admin = render(ui.CountSuccess, {
     summary: {
       sessionId: "s",
@@ -799,7 +814,6 @@ test("count form: stale, empty and saved states", () => {
       replayed: true,
     },
     onDone: () => {},
-    onBack: () => {},
     backLabel: "Back to dashboard",
   });
   assert.match(admin, /Back to dashboard/);
@@ -830,33 +844,12 @@ test("scanner: start, denied, unsupported and unavailable all leave a way forwar
   );
 });
 
-test("location fallback lists names only; unavailable labels name nothing", () => {
-  const html = render(ui.CountLocationPicker, {
-    locations: [
-      { id: "a", name: "Cabinet A", lastCountedAt: "2026-10-20T12:00:00Z" },
-      { id: "b", name: "Rehab Closet", lastCountedAt: null },
-    ],
-    loading: false,
-    error: null,
-    onRetry: () => {},
-    onSelect: () => {},
-  });
-  assert.match(html, /No label handy\? Choose the location/);
-  assert.match(html, /Cabinet A/);
-  assert.match(html, /Not counted yet/);
-  const none = render(ui.CountLocationPicker, {
-    locations: [],
-    loading: false,
-    error: null,
-    onRetry: () => {},
-    onSelect: () => {},
-  });
-  assert.match(none, /No storage locations are set up yet/);
+test("unavailable labels name nothing", () => {
   const unavailable = render(ui.CountUnavailable, {
     message: labelUnavailableMessage("unavailable"),
     onBack: () => {},
   });
-  assert.match(unavailable, /Can&#x27;t open this count/);
+  assert.match(unavailable, /Can&#x27;t open this label/);
   assert.doesNotMatch(unavailable, /Cabinet|organization [A-Z]/);
 });
 
@@ -931,7 +924,7 @@ test("owner QR labels: issue, print, replace; the locations table shows labels a
   assert.match(table, /Not counted or labeled/, "Unassigned is never counted or labeled");
 });
 
-test("Staff Workspace offers Scan Inventory QR beside Request Supplies, with no inventory data", () => {
+test("Staff Workspace offers Scan beside Request Supplies, with no inventory data", () => {
   const requestSupplies = staffHome.indexOf('id="request-supplies-title"');
   const scan = staffHome.indexOf('to="/count"');
   const myRequests = staffHome.indexOf('aria-labelledby="my-requests-title"');
@@ -939,11 +932,8 @@ test("Staff Workspace offers Scan Inventory QR beside Request Supplies, with no 
     requestSupplies > 0 && scan > requestSupplies && scan < myRequests,
     "right after Request Supplies",
   );
-  assert.match(staffHome, /Scan Inventory QR/);
+  assert.match(staffHome, /Scan a cabinet/);
   assert.doesNotMatch(staffHome, /CountLocationView|getCountLocationFn|inventory_location/);
-  assert.doesNotMatch(
-    read("src/components/staff/StaffBottomNav.tsx"),
-    /"\/count/,
-    "no new bottom-nav item",
-  );
+  // Phase 7G.1: Scan is also the centre of the bottom navigation.
+  assert.match(read("src/components/staff/StaffBottomNav.tsx"), /"\/count"/);
 });

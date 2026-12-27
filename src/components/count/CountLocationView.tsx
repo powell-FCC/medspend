@@ -1,8 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
-import { useState } from "react";
-import { useActiveOrg } from "@/hooks/use-active-org";
+import { useState, type ReactNode } from "react";
 import { countErrorKind, nextPinnedCountPage, type PinnedCountPage } from "@/inventory/count";
 import { getCountLocationFn, previewCountFn, submitCountFn } from "@/lib/inventory-count.functions";
 import { InventoryCountForm } from "@/components/count/InventoryCountForm";
@@ -16,12 +14,21 @@ import { StaffErrorState, StaffListSkeleton } from "@/components/staff/StaffStat
 export function CountLocationView({
   organizationId,
   locationId,
+  path,
+  notice,
+  onSaved,
+  onDone,
+  backLabel,
 }: {
   organizationId: string;
   locationId: string;
+  path?: string;
+  notice?: ReactNode;
+  onSaved?: () => void;
+  // Where to go after the count, or instead of it.
+  onDone: () => void;
+  backLabel: string;
 }) {
-  const navigate = useNavigate();
-  const { active } = useActiveOrg();
   const getPage = useServerFn(getCountLocationFn);
   const submit = useServerFn(submitCountFn);
   const preview = useServerFn(previewCountFn);
@@ -48,8 +55,6 @@ export function CountLocationView({
     setReloadRequestedAt(Date.now());
     void query.refetch();
   };
-  const isStaff = active?.role === "staff";
-  const home = isStaff ? "/staff" : "/dashboard";
 
   if (!next) {
     if (query.error) {
@@ -58,8 +63,9 @@ export function CountLocationView({
       if (countErrorKind(message) === "unavailable" || countErrorKind(message) === "forbidden") {
         return (
           <CountUnavailable
-            message="This inventory location isn't available for counting."
-            onBack={() => navigate({ to: home })}
+            message="This location isn't in use right now."
+            onBack={onDone}
+            backLabel={backLabel}
           />
         );
       }
@@ -72,14 +78,19 @@ export function CountLocationView({
     <InventoryCountForm
       key={next.loadedAt}
       page={next.page}
-      onSubmit={(lines, requestKey, lineNotes) =>
-        submit({ data: { organizationId, locationId, lines, requestKey, lineNotes } })
-      }
+      path={path}
+      notice={notice}
+      onSubmit={async (lines, requestKey, lineNotes) => {
+        const summary = await submit({
+          data: { organizationId, locationId, lines, requestKey, lineNotes },
+        });
+        onSaved?.();
+        return summary;
+      }}
       onPreview={(lines) => preview({ data: { organizationId, locationId, lines } })}
       onReload={reload}
-      onDone={() => navigate({ to: "/count" })}
-      onBack={() => navigate({ to: home })}
-      backLabel={isStaff ? "Back to Staff Workspace" : "Back to dashboard"}
+      onDone={onDone}
+      backLabel={backLabel}
     />
   );
 }

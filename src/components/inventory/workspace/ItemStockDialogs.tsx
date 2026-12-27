@@ -16,9 +16,10 @@ import { workspaceQueryKey } from "@/inventory/workspace";
 import type { InventoryItemRef, LocationAdjustmentReason } from "@/types/inventory";
 import { ItemLocationsDialog, type MoveStockPrefill } from "../ItemLocationsDialog";
 import { replenishmentQueryKey } from "@/inventory/replenishment";
+import { useLocationPaths } from "./useLocationPaths";
 import { QuantityAdjustmentDialog } from "../QuantityAdjustmentDialog";
 
-// Phase 7D: a move opened from a replenishment recommendation carries its prefill; the owner
+// Phase 7D: a move opened from a replenishment recommendation carries its prefill; the person
 // still confirms it, and only that move is recorded with the 'replenishment' source.
 export type ItemStockAction = {
   kind: "move" | "adjust";
@@ -26,9 +27,8 @@ export type ItemStockAction = {
   prefill?: MoveStockPrefill;
 };
 
-// The owner's Move and Adjust dialogs for one item. They read every location and only this
+// The Move (owners and admins) and Adjust (owners) dialogs for one item. They read every location and only this
 // item's balances, so they never depend on loading the organization's whole balance set.
-// Owner only: the workspace renders this only when canManage.
 export function ItemStockDialogs({
   organizationId,
   action,
@@ -65,6 +65,12 @@ export function ItemStockDialogs({
     ]);
 
   const loadError = locations.error ?? balances.error;
+  // By path: two cabinets may both have a "Shelf 1".
+  const { pathOf } = useLocationPaths(organizationId);
+  const named = (locations.data?.locations ?? []).map((location) => ({
+    ...location,
+    name: pathOf(location.id, location.name),
+  }));
 
   return (
     <>
@@ -80,7 +86,7 @@ export function ItemStockDialogs({
       </Dialog>
       <ItemLocationsDialog
         item={ready && action?.kind === "move" ? item : undefined}
-        locations={locations.data?.locations ?? []}
+        locations={named}
         balances={balances.data?.balances ?? []}
         initial={action?.kind === "move" ? action.prefill : undefined}
         onOpenChange={(open) => !open && onClose()}
@@ -102,7 +108,7 @@ export function ItemStockDialogs({
       />
       <QuantityAdjustmentDialog
         item={ready && action?.kind === "adjust" ? item : undefined}
-        locations={locations.data?.locations ?? []}
+        locations={named}
         balances={balances.data?.balances ?? []}
         onOpenChange={(open) => !open && onClose()}
         onAdjust={async (

@@ -67,6 +67,7 @@ const stubs: Record<string, string> = {
     import { createElement } from "react";
     export const Link = ({ children, className }) => createElement("a", { className }, children);`,
   "@tanstack/react-start": `export const useServerFn = (fn) => fn;`,
+  "@/lib/inventory-locations.functions": `export const listLocationTreeFn = ${pending};`,
   "@/lib/inventory.functions": `export const adjustInventoryQuantityFn = ${pending}, moveInventoryStockFn = ${pending};`,
   "@/lib/inventory-workspace.functions": `
     export const listWorkspaceLocationsFn = ${pending}, getWorkspaceItemBalancesFn = ${pending},
@@ -751,23 +752,27 @@ test("migration: one additive file, RLS and grants, owner-only writes, owner+adm
   );
 });
 
-test("server functions: owner checks on writes, source passed to Move Stock, staff blocked by the route", () => {
+test("server functions: member checks on writes, source passed to Move Stock, staff blocked by the route", () => {
   const fns = read("src/lib/inventory-replenishment.functions.ts");
   for (const name of ["setReplenishmentRuleFn", "setReplenishmentRuleEnabledFn"]) {
     const start = fns.indexOf(`export const ${name}`);
     const end = fns.indexOf("export const", start + 10);
-    assert.match(fns.slice(start, end < 0 ? undefined : end), /await assertInventoryOwner\(/, name);
+    assert.match(
+      fns.slice(start, end < 0 ? undefined : end),
+      /await assertInventoryMember\(/,
+      name,
+    );
   }
   const inventory = read("src/lib/inventory.functions.ts");
   assert.match(inventory, /source: z\.enum\(\["manual", "replenishment"\]\)\.default\("manual"\)/);
   assert.match(inventory, /_source: data\.source,/);
   const gate = read("src/routes/_authenticated/route.tsx");
   assert.match(gate, /const ADMIN_ROUTES = \[[^\]]*"\/inventory"/);
-  assert.doesNotMatch(gate.match(/const STAFF_ROUTES = \[[^\]]*\]/)?.[0] ?? "", /inventory/);
+  assert.doesNotMatch(gate.match(/const STAFF_ROUTES = \[[^\]]*\]/)?.[0] ?? "", /"\/inventory"/);
   assert.match(read("src/routes/_authenticated/inventory.index.tsx"), /"replenishment"/);
   assert.match(
     read("src/components/inventory/workspace/InventoryWorkspacePage.tsx"),
-    /<ReplenishmentTab organizationId=\{active\.organizationId\} canManage=\{access\.canManage\} \/>/,
+    /<ReplenishmentTab organizationId=\{active\.organizationId\} canManage=\{access\.canOperate\} \/>/,
   );
   const types = read("src/integrations/supabase/types.ts");
   assert.match(types, /set_inventory_replenishment_rule: \{/);
@@ -876,7 +881,7 @@ test("Replenishment (owner): coverage, the three attention groups in order, full
   assert.doesNotMatch(html, /<table/, "cards, not a dense table");
 });
 
-test("Replenishment (admin): read-only, no actions, same information", () => {
+test("Replenishment without write access: read-only, no actions, same information", () => {
   const html = render(
     ui.ReplenishmentView,
     viewProps({
@@ -888,7 +893,7 @@ test("Replenishment (admin): read-only, no actions, same information", () => {
   );
   const words = text(html);
   assert.match(words, /Read-only/i);
-  assert.match(words, /Only owners can change rules or move stock\./);
+  assert.match(words, /You can view these but not change them\./);
   assert.match(words, /Move 9 from Unassigned/, "the recommendation is still shown");
   assert.doesNotMatch(html, />Move stock<|>Edit<|>Turn off<|>Turn on</);
 });

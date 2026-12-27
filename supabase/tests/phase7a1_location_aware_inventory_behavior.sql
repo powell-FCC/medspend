@@ -37,6 +37,22 @@ BEGIN
 END;
 $$;
 
+-- Phase 7G.1: a call that is now permitted. It must succeed; its effects are rolled back so
+-- the fixtures later checks rely on are unchanged.
+CREATE FUNCTION pg_temp.allowed(_statement text)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  BEGIN
+    EXECUTE _statement;
+    RAISE EXCEPTION USING ERRCODE = 'P7G1A', MESSAGE = 'phase7g1 allowed rollback';
+  EXCEPTION WHEN SQLSTATE 'P7G1A' THEN
+    NULL;
+  END;
+END;
+$$;
+
 CREATE FUNCTION pg_temp.as_user(_user_id uuid)
 RETURNS void
 LANGUAGE sql
@@ -263,14 +279,14 @@ SELECT pg_temp.expect_error(format($$SELECT public.update_inventory_location('7a
 SELECT pg_temp.expect_error(format($$SELECT public.set_inventory_location_active('7a100000-0000-4000-8000-000000000101', %L, false)$$,
   pg_temp.unassigned('7a100000-0000-4000-8000-000000000101')), 'The Unassigned inventory location is protected and cannot be archived');
 
--- Staff and admin cannot administer locations; neither can another organization's owner.
+-- Phase 7G.1: staff and admins set up locations; another organization's owner still cannot.
 SELECT pg_temp.as_user('7a100000-0000-4000-8000-000000000003');
-SELECT pg_temp.expect_error($$SELECT public.create_inventory_location('7a100000-0000-4000-8000-000000000101', 'Staff Closet')$$, 'Forbidden: owner access required');
-SELECT pg_temp.expect_error(format($$SELECT public.update_inventory_location('7a100000-0000-4000-8000-000000000101', %L, 'Staff rename')$$, pg_temp.loc('l1')), 'Forbidden: owner access required');
+SELECT pg_temp.allowed($$SELECT public.create_inventory_location('7a100000-0000-4000-8000-000000000101', 'Staff Closet')$$);
+SELECT pg_temp.allowed(format($$SELECT public.update_inventory_location('7a100000-0000-4000-8000-000000000101', %L, 'Staff rename')$$, pg_temp.loc('l1')));
 SELECT pg_temp.as_user('7a100000-0000-4000-8000-000000000002');
-SELECT pg_temp.expect_error($$SELECT public.create_inventory_location('7a100000-0000-4000-8000-000000000101', 'Admin Closet')$$, 'Forbidden: owner access required');
+SELECT pg_temp.allowed($$SELECT public.create_inventory_location('7a100000-0000-4000-8000-000000000101', 'Admin Closet')$$);
 SELECT pg_temp.as_user('7a100000-0000-4000-8000-000000000004');
-SELECT pg_temp.expect_error($$SELECT public.create_inventory_location('7a100000-0000-4000-8000-000000000101', 'Foreign Closet')$$, 'Forbidden: owner access required');
+SELECT pg_temp.expect_error($$SELECT public.create_inventory_location('7a100000-0000-4000-8000-000000000101', 'Foreign Closet')$$, 'Forbidden: organization membership required');
 SELECT pg_temp.expect_error(format($$SELECT public.update_inventory_location('7a100000-0000-4000-8000-000000000102', %L, 'Hijack')$$, pg_temp.loc('l1')), 'Inventory location not found');
 -- Direct table writes are not granted to application roles.
 SELECT pg_temp.expect_error($$INSERT INTO public.inventory_locations (organization_id, name) VALUES ('7a100000-0000-4000-8000-000000000102', 'Direct')$$, 'permission denied');
@@ -411,16 +427,16 @@ SELECT pg_temp.assert((public.move_inventory_stock('7a100000-0000-4000-8000-0000
 SELECT pg_temp.expect_error(format($$SELECT public.move_inventory_stock('7a100000-0000-4000-8000-000000000101', '7a100000-0000-4000-8000-000000000501', %L, %L, 11, 'move-3')$$,
   pg_temp.loc('l1'), pg_temp.loc('l3')), 'already used for a different move');
 
--- Staff, admin and a foreign owner cannot move stock.
+-- Phase 7G.1: admins move stock; staff and a foreign owner cannot (staff use put-away only).
 SELECT pg_temp.as_user('7a100000-0000-4000-8000-000000000003');
 SELECT pg_temp.expect_error(format($$SELECT public.move_inventory_stock('7a100000-0000-4000-8000-000000000101', '7a100000-0000-4000-8000-000000000501', %L, %L, 1, 'move-staff')$$,
-  pg_temp.loc('l1'), pg_temp.loc('l2')), 'Forbidden: owner access required');
+  pg_temp.loc('l1'), pg_temp.loc('l2')), 'Forbidden: owner or admin access required');
 SELECT pg_temp.as_user('7a100000-0000-4000-8000-000000000002');
-SELECT pg_temp.expect_error(format($$SELECT public.move_inventory_stock('7a100000-0000-4000-8000-000000000101', '7a100000-0000-4000-8000-000000000501', %L, %L, 1, 'move-admin')$$,
-  pg_temp.loc('l1'), pg_temp.loc('l2')), 'Forbidden: owner access required');
+SELECT pg_temp.allowed(format($$SELECT public.move_inventory_stock('7a100000-0000-4000-8000-000000000101', '7a100000-0000-4000-8000-000000000501', %L, %L, 1, 'move-admin')$$,
+  pg_temp.loc('l1'), pg_temp.loc('l2')));
 SELECT pg_temp.as_user('7a100000-0000-4000-8000-000000000004');
 SELECT pg_temp.expect_error(format($$SELECT public.move_inventory_stock('7a100000-0000-4000-8000-000000000101', '7a100000-0000-4000-8000-000000000501', %L, %L, 1, 'move-foreign-owner')$$,
-  pg_temp.loc('l1'), pg_temp.loc('l2')), 'Forbidden: owner access required');
+  pg_temp.loc('l1'), pg_temp.loc('l2')), 'Forbidden: owner or admin access required');
 RESET ROLE;
 
 DO $check_more_moves$

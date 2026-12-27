@@ -78,6 +78,15 @@ INSERT INTO public.inventory_replenishment_rules (organization_id, inventory_ite
   minimum_quantity, target_quantity)
 VALUES ('7d1c0000-0000-4000-8000-000000000102', '7d1c0000-0000-4000-8000-000000000511', '7d1c0000-0000-4000-8000-000000000611', 5, 10);
 
+-- Phase 7G.1: every item is listed where it has a balance, as the migration's backfill does.
+SELECT set_config('medspend.location_registry', 'on', true);
+INSERT INTO public.inventory_location_items (organization_id, inventory_item_id, inventory_location_id, source)
+SELECT balance.organization_id, balance.inventory_item_id, balance.inventory_location_id, 'backfill'
+FROM public.inventory_location_balances balance
+JOIN public.inventory_locations location ON location.id = balance.inventory_location_id AND location.kind = 'storage'
+ON CONFLICT DO NOTHING;
+SELECT set_config('medspend.location_registry', 'off', true);
+
 -- Count history: 5 full counts per location, a week apart, the newest 3 days ago.
 INSERT INTO public.inventory_count_sessions (id, organization_id, inventory_location_id, counted_by, submitted_at,
   line_count, changed_count, idempotency_key, request_hash)

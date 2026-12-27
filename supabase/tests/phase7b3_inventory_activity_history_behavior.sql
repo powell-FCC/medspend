@@ -405,7 +405,8 @@ SELECT pg_temp.assert((
      AND row.from_location_id = pg_temp.loc('training') AND row.from_location_name = 'Training Room'
      AND row.to_location_id = pg_temp.loc('stadium') AND row.to_location_name = 'Stadium'
      AND row.created_by = '7b300000-0000-4000-8000-000000000001' AND row.created_by_name = 'Olivia Owner'
-     AND row.created_at = now()
+     -- Phase 7G.1 (G1-D9 C7): transfers record the statement's clock time, not the transaction start.
+     AND row.created_at BETWEEN now() AND clock_timestamp()
   FROM public.list_inventory_transfer_history('7b300000-0000-4000-8000-000000000101') row
   WHERE row.transfer_id = (pg_temp.val('mv:wrap-out')->>'transferId')::uuid), 'transfer row fields');
 SELECT pg_temp.assert((

@@ -24,6 +24,8 @@ import { LocationStockTab } from "./LocationStockTab";
 import { LocationReplenishmentRules } from "./LocationReplenishmentRules";
 import { UnassignedRecentTransfers } from "./UnassignedRecentTransfers";
 import { useLocationOwnerActions } from "./useLocationOwnerActions";
+import { useLocationPaths } from "./useLocationPaths";
+import { publicAppOrigin } from "@/inventory/public-origin";
 
 export function LocationDetailPage({
   locationId,
@@ -80,7 +82,8 @@ export function LocationDetailPage({
         <LocationDetail
           organizationId={organizationId}
           location={location.data}
-          canManage={access.canManage}
+          canManage={access.canOperate}
+          canAdjust={access.canManage}
           tab={location.data.kind === "unassigned" && tab !== "activity" ? "stock" : tab}
           onTabChange={onTabChange}
         />
@@ -93,12 +96,14 @@ function LocationDetail({
   organizationId,
   location,
   canManage,
+  canAdjust,
   tab,
   onTabChange,
 }: {
   organizationId: string;
   location: WorkspaceLocationDetail;
   canManage: boolean;
+  canAdjust: boolean;
   tab: LocationDetailTab;
   onTabChange: (tab: LocationDetailTab) => void;
 }) {
@@ -107,11 +112,13 @@ function LocationDetail({
   const [error, setError] = useState("");
   const actions = useLocationOwnerActions(organizationId);
   const storage = location.kind === "storage";
+  const { pathOf } = useLocationPaths(organizationId);
 
   return (
     <>
       <LocationHeader
         location={location}
+        path={pathOf(location.id, location.name)}
         canManage={canManage}
         onRename={() => setManage({ kind: "rename", location })}
         onArchive={() => setManage({ kind: "archive", location })}
@@ -161,6 +168,7 @@ function LocationDetail({
             organizationId={organizationId}
             location={location}
             canManage={canManage}
+            canAdjust={canAdjust}
             onAction={setStockAction}
           />
           {/* Phase 7B.4: Unassigned is a workspace of its own, with its recent moves here. */}
@@ -173,7 +181,7 @@ function LocationDetail({
             <LocationLabelsPanel
               location={location}
               canManage={canManage}
-              origin={typeof window === "undefined" ? "" : window.location.origin}
+              origin={publicAppOrigin()}
               onIssue={canManage ? () => actions.issue(location) : undefined}
               onReplace={canManage ? () => actions.replace(location) : undefined}
               onRevoke={canManage ? () => actions.revoke(location) : undefined}

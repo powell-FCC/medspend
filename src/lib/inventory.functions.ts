@@ -3,7 +3,11 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import type { Database } from "@/integrations/supabase/types";
-import { assertInventoryOwner } from "@/inventory/owner-access";
+import {
+  assertInventoryAdmin,
+  assertInventoryMember,
+  assertInventoryOwner,
+} from "@/inventory/access";
 import { setCountPolicy } from "@/inventory/workspace-reads";
 import { getInventoryStatus } from "@/inventory/status";
 import { locationAdjustmentReasons } from "@/types/inventory";
@@ -32,7 +36,8 @@ const itemInput = z.object({
   parLevel: z.number().nonnegative().optional().nullable(),
 });
 
-// Every inventory mutation is owner-only here and again inside its database function.
+// Item and quantity mutations are owner-only here and again inside their database functions.
+// Phase 7G.1: any member manages locations; owners and admins move stock.
 const assertOwner = assertInventoryOwner;
 
 const toLocation = (
@@ -326,28 +331,10 @@ export const deleteInventoryCategoryFn = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
-// ---- Phase 7A.1: physical inventory locations (owner only; the RPCs re-check the role) ----
+// ---- Phase 7A.1: physical inventory locations (any member since 7G.1; the RPCs re-check) ----
 
 const locationName = z.string().trim().min(1).max(120);
 const locationDescription = z.string().trim().max(500).optional().nullable();
-
-export const createInventoryLocationFn = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
-  .inputValidator((value: unknown) =>
-    z
-      .object({ organizationId: uuid, name: locationName, description: locationDescription })
-      .parse(value),
-  )
-  .handler(async ({ data, context }) => {
-    await assertOwner(context.supabase, context.userId, data.organizationId);
-    const { data: id, error } = await context.supabase.rpc("create_inventory_location", {
-      _organization_id: data.organizationId,
-      _name: data.name,
-      _description: data.description || undefined,
-    });
-    if (error) throw new Error(error.message);
-    return { id };
-  });
 
 export const updateInventoryLocationFn = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
@@ -362,7 +349,7 @@ export const updateInventoryLocationFn = createServerFn({ method: "POST" })
       .parse(value),
   )
   .handler(async ({ data, context }) => {
-    await assertOwner(context.supabase, context.userId, data.organizationId);
+    await assertInventoryMember(context.supabase, context.userId, data.organizationId);
     const { error } = await context.supabase.rpc("update_inventory_location", {
       _organization_id: data.organizationId,
       _inventory_location_id: data.inventoryLocationId,
@@ -379,7 +366,7 @@ export const setInventoryLocationActiveFn = createServerFn({ method: "POST" })
     z.object({ organizationId: uuid, inventoryLocationId: uuid, active: z.boolean() }).parse(value),
   )
   .handler(async ({ data, context }) => {
-    await assertOwner(context.supabase, context.userId, data.organizationId);
+    await assertInventoryMember(context.supabase, context.userId, data.organizationId);
     const { error } = await context.supabase.rpc("set_inventory_location_active", {
       _organization_id: data.organizationId,
       _inventory_location_id: data.inventoryLocationId,
@@ -407,7 +394,7 @@ export const moveInventoryStockFn = createServerFn({ method: "POST" })
       .parse(value),
   )
   .handler(async ({ data, context }) => {
-    await assertOwner(context.supabase, context.userId, data.organizationId);
+    await assertInventoryAdmin(context.supabase, context.userId, data.organizationId);
     const { data: result, error } = await context.supabase.rpc("move_inventory_stock", {
       _organization_id: data.organizationId,
       _inventory_item_id: data.inventoryItemId,

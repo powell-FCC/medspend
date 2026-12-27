@@ -14,6 +14,12 @@ export interface CountItem {
   // Phase 7G.4: the review state of this item's latest count here. "pending" while an
   // administrator has not decided; "recount_requested" once they rejected it.
   reviewState?: CountReviewState | null;
+  // Phase 7G.1: when stock of this item last left Unassigned (null: never). Sent back with the
+  // count, so a gain counted before that is refused instead of counted twice.
+  unassignedLeftAt?: string | null;
+  // Phase 7G.1: an open question about this item can only be answered by a number someone states
+  // here, so the field starts empty instead of at the expected quantity.
+  needsEntry?: boolean;
   underReview?: boolean;
   reviewSince?: string | null;
 }
@@ -35,7 +41,10 @@ export interface CountPage {
 export interface CountSubmissionLine {
   inventoryItemId: string;
   observedVersion: number;
+  observedUnassignedLeftAt?: string | null;
   countedQuantity: string;
+  // The counter entered this number; an untouched expected number is not a statement.
+  quantityConfirmed?: true;
 }
 
 export interface CountSummary {
@@ -65,7 +74,7 @@ export interface CountHeldItem {
   ruleCodes: CountReviewRuleCode[];
 }
 
-export type CountReviewRuleCode = "L1" | "L2" | "Z" | "G" | "O" | "CL" | "CG";
+export type CountReviewRuleCode = "L1" | "L2" | "Z" | "G" | "O" | "CL" | "CG" | "U" | "M";
 
 // A prediction from the same rule the save applies; the save is the authority.
 export interface CountPreview {
@@ -122,7 +131,15 @@ export function predictedHolds(preview: CountPreview | null | undefined): Set<st
 
 export type LabelResolution =
   | { status: "available"; organizationId: string; locationId: string; locationName: string }
-  | { status: "unavailable" | "replaced" | "location_unavailable" };
+  | {
+      status: "unavailable" | "replaced" | "location_unavailable";
+      // Phase 7G.1: a member who scans a removed location's label learns which one it was.
+      archived?: boolean;
+      organizationId?: string;
+      locationId?: string;
+      locationName?: string;
+      parentActive?: boolean;
+    };
 
 export type AvailableLabel = Extract<LabelResolution, { status: "available" }>;
 
@@ -130,10 +147,21 @@ export function availableLabel(resolution: LabelResolution | undefined): Availab
   return resolution?.status === "available" ? (resolution as AvailableLabel) : null;
 }
 
+export function removedLocation(
+  resolution: LabelResolution | undefined,
+): { organizationId: string; locationId: string } | null {
+  return resolution?.status === "location_unavailable" &&
+    resolution.archived &&
+    resolution.organizationId &&
+    resolution.locationId
+    ? { organizationId: resolution.organizationId, locationId: resolution.locationId }
+    : null;
+}
+
 export const MAX_COUNT_QUANTITY = 1_000_000_000;
 export const MAX_COUNT_DECIMALS = 6;
 export const COUNT_STALE_MESSAGE =
-  "Inventory changed while you were counting. Reload this location and confirm the quantities again.";
+  "Stock moved while you were counting. Reload, count again, then save.";
 
 // Canonical decimal text: no leading zeros, no trailing fractional zeros ("3.000" -> "3").
 export function canonicalQuantity(value: string | number): string {
@@ -227,16 +255,22 @@ export function reviewCount(items: CountItem[], entries: Record<string, string>)
   };
 }
 
-// Fields start at the system quantity: staff change only what doesn't match the shelf.
+// Fields start at the system quantity: staff change only what doesn't match the shelf. The few
+// items with an open question start empty.
 export function initialCountEntries(items: CountItem[]): Record<string, string> {
   return Object.fromEntries(
-    items.map((item) => [item.inventoryItemId, canonicalQuantity(item.quantity)]),
+    items.map((item) => [
+      item.inventoryItemId,
+      item.needsEntry ? "" : canonicalQuantity(item.quantity),
+    ]),
   );
 }
 
 export function buildCountSubmission(
   items: CountItem[],
   entries: Record<string, string>,
+  // Items whose number the counter entered or stepped, even back to the expected one.
+  entered: ReadonlySet<string> = new Set(),
 ): CountSubmissionLine[] {
   return items.map((item) => {
     const parsed = parseCountQuantity(entries[item.inventoryItemId] ?? "");
@@ -244,7 +278,16 @@ export function buildCountSubmission(
     return {
       inventoryItemId: item.inventoryItemId,
       observedVersion: item.version,
+      // Sent only when the page had it, so the database can tell an older page apart.
+      ...(item.unassignedLeftAt === undefined
+        ? {}
+        : { observedUnassignedLeftAt: item.unassignedLeftAt }),
       countedQuantity: parsed.value,
+      ...(item.needsEntry ||
+      entered.has(item.inventoryItemId) ||
+      quantityDelta(item.quantity, parsed.value) !== "0"
+        ? { quantityConfirmed: true as const }
+        : {}),
     };
   });
 }
@@ -285,8 +328,9 @@ export function countErrorKind(message: string): CountErrorKind {
 const labelMessages: Record<Exclude<LabelResolution["status"], "available">, string> = {
   unavailable:
     "This inventory label isn't available. Check that you're signed in to the right account.",
-  replaced: "This label has been replaced. Ask an owner for the location's current QR label.",
-  location_unavailable: "This inventory location isn't open for counting right now.",
+  replaced:
+    "This label has been replaced. Look for the newer label, or find the location in Cabinets.",
+  location_unavailable: "This location isn't in use right now.",
 };
 
 export function labelUnavailableMessage(

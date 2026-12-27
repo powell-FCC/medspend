@@ -9,115 +9,76 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
-import { Route as IndexRouteImport } from './routes/index'
-import { Route as AuthenticatedRouteRouteImport } from './routes/_authenticated/route'
 import { Route as AuthRouteImport } from './routes/auth'
-import { Route as AuthenticatedBudgetRouteImport } from './routes/_authenticated/budget'
-import { Route as AuthenticatedBudgetPurchasingRouteImport } from './routes/_authenticated/budget-purchasing'
-import { Route as AuthenticatedCatalogVendorsRouteImport } from './routes/_authenticated/catalog-vendors'
-import { Route as AuthenticatedDashboardRouteImport } from './routes/_authenticated/dashboard'
-import { Route as AuthenticatedInventoryRouteImport } from './routes/_authenticated/inventory'
-import { Route as AuthenticatedInvoicesRouteImport } from './routes/_authenticated/invoices'
-import { Route as AuthenticatedOnboardingRouteImport } from './routes/_authenticated/onboarding'
-import { Route as AuthenticatedProductsRouteImport } from './routes/_authenticated/products'
-import { Route as AuthenticatedProfileRouteImport } from './routes/_authenticated/profile'
-import { Route as AuthenticatedPurchasesRouteImport } from './routes/_authenticated/purchases'
-import { Route as AuthenticatedSelectOrganizationRouteImport } from './routes/_authenticated/select-organization'
-import { Route as AuthenticatedSettingsRouteImport } from './routes/_authenticated/settings'
-import { Route as AuthenticatedSupplyRequestsRouteImport } from './routes/_authenticated/supply-requests'
-import { Route as AuthenticatedUploadRouteImport } from './routes/_authenticated/upload'
-import { Route as AuthenticatedVendorsRouteImport } from './routes/_authenticated/vendors'
-import { Route as AuthConfirmRouteImport } from './routes/auth_.confirm'
+import { Route as AuthenticatedRouteRouteImport } from './routes/_authenticated/route'
+import { Route as IndexRouteImport } from './routes/index'
 import { Route as JoinTokenRouteImport } from './routes/join.$token'
-import { Route as AuthenticatedCountIndexRouteImport } from './routes/_authenticated/count.index'
-import { Route as AuthenticatedCountTokenRouteImport } from './routes/_authenticated/count.$token'
-import { Route as AuthenticatedInventoryIndexRouteImport } from './routes/_authenticated/inventory.index'
-import { Route as AuthenticatedInvoicesIndexRouteImport } from './routes/_authenticated/invoices.index'
-import { Route as AuthenticatedInvoicesInvoiceIdRouteImport } from './routes/_authenticated/invoices.$invoiceId'
-import { Route as AuthenticatedInvoicesBatchesBatchIdRouteImport } from './routes/_authenticated/invoices.batches.$batchId'
+import { Route as AuthConfirmRouteImport } from './routes/auth_.confirm'
+import { Route as AuthenticatedVendorsRouteImport } from './routes/_authenticated/vendors'
+import { Route as AuthenticatedUploadRouteImport } from './routes/_authenticated/upload'
+import { Route as AuthenticatedSupplyRequestsRouteImport } from './routes/_authenticated/supply-requests'
+import { Route as AuthenticatedSettingsRouteImport } from './routes/_authenticated/settings'
+import { Route as AuthenticatedSelectOrganizationRouteImport } from './routes/_authenticated/select-organization'
+import { Route as AuthenticatedPurchasesRouteImport } from './routes/_authenticated/purchases'
+import { Route as AuthenticatedProfileRouteImport } from './routes/_authenticated/profile'
+import { Route as AuthenticatedProductsRouteImport } from './routes/_authenticated/products'
+import { Route as AuthenticatedOnboardingRouteImport } from './routes/_authenticated/onboarding'
+import { Route as AuthenticatedInvoicesRouteImport } from './routes/_authenticated/invoices'
+import { Route as AuthenticatedInventoryRouteImport } from './routes/_authenticated/inventory'
+import { Route as AuthenticatedDashboardRouteImport } from './routes/_authenticated/dashboard'
+import { Route as AuthenticatedCatalogVendorsRouteImport } from './routes/_authenticated/catalog-vendors'
+import { Route as AuthenticatedBudgetPurchasingRouteImport } from './routes/_authenticated/budget-purchasing'
+import { Route as AuthenticatedBudgetRouteImport } from './routes/_authenticated/budget'
 import { Route as AuthenticatedStaffIndexRouteImport } from './routes/_authenticated/staff/index'
-import { Route as AuthenticatedStaffRequestRouteImport } from './routes/_authenticated/staff/request'
+import { Route as AuthenticatedInvoicesIndexRouteImport } from './routes/_authenticated/invoices.index'
+import { Route as AuthenticatedInventoryIndexRouteImport } from './routes/_authenticated/inventory.index'
+import { Route as AuthenticatedCountIndexRouteImport } from './routes/_authenticated/count.index'
 import { Route as AuthenticatedStaffRequestsRouteImport } from './routes/_authenticated/staff/requests'
-import { Route as AuthenticatedCountLocationLocationIdRouteImport } from './routes/_authenticated/count.location.$locationId'
-import { Route as AuthenticatedInventoryCountsSessionIdRouteImport } from './routes/_authenticated/inventory.counts.$sessionId'
-import { Route as AuthenticatedInventoryLocationsLocationIdRouteImport } from './routes/_authenticated/inventory.locations.$locationId'
+import { Route as AuthenticatedStaffRequestRouteImport } from './routes/_authenticated/staff/request'
+import { Route as AuthenticatedInvoicesInvoiceIdRouteImport } from './routes/_authenticated/invoices.$invoiceId'
+import { Route as AuthenticatedInventoryPutAwayRouteImport } from './routes/_authenticated/inventory.put-away'
+import { Route as AuthenticatedCountTokenRouteImport } from './routes/_authenticated/count.$token'
+import { Route as AuthenticatedInventoryLIndexRouteImport } from './routes/_authenticated/inventory.l.index'
 import { Route as AuthenticatedStaffRequestsIdRouteImport } from './routes/_authenticated/staff/requests.$id'
+import { Route as AuthenticatedInvoicesBatchesBatchIdRouteImport } from './routes/_authenticated/invoices.batches.$batchId'
+import { Route as AuthenticatedInventoryLocationsLocationIdRouteImport } from './routes/_authenticated/inventory.locations.$locationId'
+import { Route as AuthenticatedInventoryCountsSessionIdRouteImport } from './routes/_authenticated/inventory.counts.$sessionId'
+import { Route as AuthenticatedCountLocationLocationIdRouteImport } from './routes/_authenticated/count.location.$locationId'
+import { Route as AuthenticatedInventoryLLocationIdIndexRouteImport } from './routes/_authenticated/inventory.l.$locationId.index'
+import { Route as AuthenticatedInventoryLLocationIdCountRouteImport } from './routes/_authenticated/inventory.l.$locationId.count'
 
-const IndexRoute = IndexRouteImport.update({
-  id: '/',
-  path: '/',
+const AuthRoute = AuthRouteImport.update({
+  id: '/auth',
+  path: '/auth',
   getParentRoute: () => rootRouteImport,
 } as any)
 const AuthenticatedRouteRoute = AuthenticatedRouteRouteImport.update({
   id: '/_authenticated',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AuthRoute = AuthRouteImport.update({
-  id: '/auth',
-  path: '/auth',
+const IndexRoute = IndexRouteImport.update({
+  id: '/',
+  path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const AuthenticatedBudgetRoute = AuthenticatedBudgetRouteImport.update({
-  id: '/budget',
-  path: '/budget',
+const JoinTokenRoute = JoinTokenRouteImport.update({
+  id: '/join/$token',
+  path: '/join/$token',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AuthConfirmRoute = AuthConfirmRouteImport.update({
+  id: '/auth_/confirm',
+  path: '/auth/confirm',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AuthenticatedVendorsRoute = AuthenticatedVendorsRouteImport.update({
+  id: '/vendors',
+  path: '/vendors',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
-const AuthenticatedBudgetPurchasingRoute =
-  AuthenticatedBudgetPurchasingRouteImport.update({
-    id: '/budget-purchasing',
-    path: '/budget-purchasing',
-    getParentRoute: () => AuthenticatedRouteRoute,
-  } as any)
-const AuthenticatedCatalogVendorsRoute =
-  AuthenticatedCatalogVendorsRouteImport.update({
-    id: '/catalog-vendors',
-    path: '/catalog-vendors',
-    getParentRoute: () => AuthenticatedRouteRoute,
-  } as any)
-const AuthenticatedDashboardRoute = AuthenticatedDashboardRouteImport.update({
-  id: '/dashboard',
-  path: '/dashboard',
-  getParentRoute: () => AuthenticatedRouteRoute,
-} as any)
-const AuthenticatedInventoryRoute = AuthenticatedInventoryRouteImport.update({
-  id: '/inventory',
-  path: '/inventory',
-  getParentRoute: () => AuthenticatedRouteRoute,
-} as any)
-const AuthenticatedInvoicesRoute = AuthenticatedInvoicesRouteImport.update({
-  id: '/invoices',
-  path: '/invoices',
-  getParentRoute: () => AuthenticatedRouteRoute,
-} as any)
-const AuthenticatedOnboardingRoute = AuthenticatedOnboardingRouteImport.update({
-  id: '/onboarding',
-  path: '/onboarding',
-  getParentRoute: () => AuthenticatedRouteRoute,
-} as any)
-const AuthenticatedProductsRoute = AuthenticatedProductsRouteImport.update({
-  id: '/products',
-  path: '/products',
-  getParentRoute: () => AuthenticatedRouteRoute,
-} as any)
-const AuthenticatedProfileRoute = AuthenticatedProfileRouteImport.update({
-  id: '/profile',
-  path: '/profile',
-  getParentRoute: () => AuthenticatedRouteRoute,
-} as any)
-const AuthenticatedPurchasesRoute = AuthenticatedPurchasesRouteImport.update({
-  id: '/purchases',
-  path: '/purchases',
-  getParentRoute: () => AuthenticatedRouteRoute,
-} as any)
-const AuthenticatedSelectOrganizationRoute =
-  AuthenticatedSelectOrganizationRouteImport.update({
-    id: '/select-organization',
-    path: '/select-organization',
-    getParentRoute: () => AuthenticatedRouteRoute,
-  } as any)
-const AuthenticatedSettingsRoute = AuthenticatedSettingsRouteImport.update({
-  id: '/settings',
-  path: '/settings',
+const AuthenticatedUploadRoute = AuthenticatedUploadRouteImport.update({
+  id: '/upload',
+  path: '/upload',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
 const AuthenticatedSupplyRequestsRoute =
@@ -126,47 +87,102 @@ const AuthenticatedSupplyRequestsRoute =
     path: '/supply-requests',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
-const AuthenticatedUploadRoute = AuthenticatedUploadRouteImport.update({
-  id: '/upload',
-  path: '/upload',
+const AuthenticatedSettingsRoute = AuthenticatedSettingsRouteImport.update({
+  id: '/settings',
+  path: '/settings',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
-const AuthenticatedVendorsRoute = AuthenticatedVendorsRouteImport.update({
-  id: '/vendors',
-  path: '/vendors',
+const AuthenticatedSelectOrganizationRoute =
+  AuthenticatedSelectOrganizationRouteImport.update({
+    id: '/select-organization',
+    path: '/select-organization',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedPurchasesRoute = AuthenticatedPurchasesRouteImport.update({
+  id: '/purchases',
+  path: '/purchases',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
-const AuthConfirmRoute = AuthConfirmRouteImport.update({
-  id: '/auth_/confirm',
-  path: '/auth/confirm',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const JoinTokenRoute = JoinTokenRouteImport.update({
-  id: '/join/$token',
-  path: '/join/$token',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const AuthenticatedCountIndexRoute = AuthenticatedCountIndexRouteImport.update({
-  id: '/count/',
-  path: '/count/',
+const AuthenticatedProfileRoute = AuthenticatedProfileRouteImport.update({
+  id: '/profile',
+  path: '/profile',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
-const AuthenticatedCountTokenRoute = AuthenticatedCountTokenRouteImport.update({
-  id: '/count/$token',
-  path: '/count/$token',
+const AuthenticatedProductsRoute = AuthenticatedProductsRouteImport.update({
+  id: '/products',
+  path: '/products',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedOnboardingRoute = AuthenticatedOnboardingRouteImport.update({
+  id: '/onboarding',
+  path: '/onboarding',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
+const AuthenticatedInvoicesRoute = AuthenticatedInvoicesRouteImport.update({
+  id: '/invoices',
+  path: '/invoices',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
+const AuthenticatedInventoryRoute = AuthenticatedInventoryRouteImport.update({
+  id: '/inventory',
+  path: '/inventory',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
+const AuthenticatedDashboardRoute = AuthenticatedDashboardRouteImport.update({
+  id: '/dashboard',
+  path: '/dashboard',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
+const AuthenticatedCatalogVendorsRoute =
+  AuthenticatedCatalogVendorsRouteImport.update({
+    id: '/catalog-vendors',
+    path: '/catalog-vendors',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedBudgetPurchasingRoute =
+  AuthenticatedBudgetPurchasingRouteImport.update({
+    id: '/budget-purchasing',
+    path: '/budget-purchasing',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedBudgetRoute = AuthenticatedBudgetRouteImport.update({
+  id: '/budget',
+  path: '/budget',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
+const AuthenticatedStaffIndexRoute = AuthenticatedStaffIndexRouteImport.update({
+  id: '/staff/',
+  path: '/staff/',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
+const AuthenticatedInvoicesIndexRoute =
+  AuthenticatedInvoicesIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => AuthenticatedInvoicesRoute,
+  } as any)
 const AuthenticatedInventoryIndexRoute =
   AuthenticatedInventoryIndexRouteImport.update({
     id: '/',
     path: '/',
     getParentRoute: () => AuthenticatedInventoryRoute,
   } as any)
-const AuthenticatedInvoicesIndexRoute =
-  AuthenticatedInvoicesIndexRouteImport.update({
-    id: '/',
-    path: '/',
-    getParentRoute: () => AuthenticatedInvoicesRoute,
+const AuthenticatedCountIndexRoute = AuthenticatedCountIndexRouteImport.update({
+  id: '/count/',
+  path: '/count/',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
+const AuthenticatedStaffRequestsRoute =
+  AuthenticatedStaffRequestsRouteImport.update({
+    id: '/staff/requests',
+    path: '/staff/requests',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedStaffRequestRoute =
+  AuthenticatedStaffRequestRouteImport.update({
+    id: '/staff/request',
+    path: '/staff/request',
+    getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
 const AuthenticatedInvoicesInvoiceIdRoute =
   AuthenticatedInvoicesInvoiceIdRouteImport.update({
@@ -174,45 +190,21 @@ const AuthenticatedInvoicesInvoiceIdRoute =
     path: '/$invoiceId',
     getParentRoute: () => AuthenticatedInvoicesRoute,
   } as any)
-const AuthenticatedInvoicesBatchesBatchIdRoute =
-  AuthenticatedInvoicesBatchesBatchIdRouteImport.update({
-    id: '/batches/$batchId',
-    path: '/batches/$batchId',
-    getParentRoute: () => AuthenticatedInvoicesRoute,
-  } as any)
-const AuthenticatedStaffIndexRoute = AuthenticatedStaffIndexRouteImport.update({
-  id: '/staff/',
-  path: '/staff/',
-  getParentRoute: () => AuthenticatedRouteRoute,
-} as any)
-const AuthenticatedStaffRequestRoute =
-  AuthenticatedStaffRequestRouteImport.update({
-    id: '/staff/request',
-    path: '/staff/request',
-    getParentRoute: () => AuthenticatedRouteRoute,
-  } as any)
-const AuthenticatedStaffRequestsRoute =
-  AuthenticatedStaffRequestsRouteImport.update({
-    id: '/staff/requests',
-    path: '/staff/requests',
-    getParentRoute: () => AuthenticatedRouteRoute,
-  } as any)
-const AuthenticatedCountLocationLocationIdRoute =
-  AuthenticatedCountLocationLocationIdRouteImport.update({
-    id: '/count/location/$locationId',
-    path: '/count/location/$locationId',
-    getParentRoute: () => AuthenticatedRouteRoute,
-  } as any)
-const AuthenticatedInventoryCountsSessionIdRoute =
-  AuthenticatedInventoryCountsSessionIdRouteImport.update({
-    id: '/counts/$sessionId',
-    path: '/counts/$sessionId',
+const AuthenticatedInventoryPutAwayRoute =
+  AuthenticatedInventoryPutAwayRouteImport.update({
+    id: '/put-away',
+    path: '/put-away',
     getParentRoute: () => AuthenticatedInventoryRoute,
   } as any)
-const AuthenticatedInventoryLocationsLocationIdRoute =
-  AuthenticatedInventoryLocationsLocationIdRouteImport.update({
-    id: '/locations/$locationId',
-    path: '/locations/$locationId',
+const AuthenticatedCountTokenRoute = AuthenticatedCountTokenRouteImport.update({
+  id: '/count/$token',
+  path: '/count/$token',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
+const AuthenticatedInventoryLIndexRoute =
+  AuthenticatedInventoryLIndexRouteImport.update({
+    id: '/l/',
+    path: '/l/',
     getParentRoute: () => AuthenticatedInventoryRoute,
   } as any)
 const AuthenticatedStaffRequestsIdRoute =
@@ -220,6 +212,42 @@ const AuthenticatedStaffRequestsIdRoute =
     id: '/$id',
     path: '/$id',
     getParentRoute: () => AuthenticatedStaffRequestsRoute,
+  } as any)
+const AuthenticatedInvoicesBatchesBatchIdRoute =
+  AuthenticatedInvoicesBatchesBatchIdRouteImport.update({
+    id: '/batches/$batchId',
+    path: '/batches/$batchId',
+    getParentRoute: () => AuthenticatedInvoicesRoute,
+  } as any)
+const AuthenticatedInventoryLocationsLocationIdRoute =
+  AuthenticatedInventoryLocationsLocationIdRouteImport.update({
+    id: '/locations/$locationId',
+    path: '/locations/$locationId',
+    getParentRoute: () => AuthenticatedInventoryRoute,
+  } as any)
+const AuthenticatedInventoryCountsSessionIdRoute =
+  AuthenticatedInventoryCountsSessionIdRouteImport.update({
+    id: '/counts/$sessionId',
+    path: '/counts/$sessionId',
+    getParentRoute: () => AuthenticatedInventoryRoute,
+  } as any)
+const AuthenticatedCountLocationLocationIdRoute =
+  AuthenticatedCountLocationLocationIdRouteImport.update({
+    id: '/count/location/$locationId',
+    path: '/count/location/$locationId',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedInventoryLLocationIdIndexRoute =
+  AuthenticatedInventoryLLocationIdIndexRouteImport.update({
+    id: '/l/$locationId/',
+    path: '/l/$locationId/',
+    getParentRoute: () => AuthenticatedInventoryRoute,
+  } as any)
+const AuthenticatedInventoryLLocationIdCountRoute =
+  AuthenticatedInventoryLLocationIdCountRouteImport.update({
+    id: '/l/$locationId/count',
+    path: '/l/$locationId/count',
+    getParentRoute: () => AuthenticatedInventoryRoute,
   } as any)
 
 export interface FileRoutesByFullPath {
@@ -243,8 +271,8 @@ export interface FileRoutesByFullPath {
   '/auth/confirm': typeof AuthConfirmRoute
   '/join/$token': typeof JoinTokenRoute
   '/count/$token': typeof AuthenticatedCountTokenRoute
+  '/inventory/put-away': typeof AuthenticatedInventoryPutAwayRoute
   '/invoices/$invoiceId': typeof AuthenticatedInvoicesInvoiceIdRoute
-  '/invoices/batches/$batchId': typeof AuthenticatedInvoicesBatchesBatchIdRoute
   '/staff/request': typeof AuthenticatedStaffRequestRoute
   '/staff/requests': typeof AuthenticatedStaffRequestsRouteWithChildren
   '/count/': typeof AuthenticatedCountIndexRoute
@@ -254,7 +282,11 @@ export interface FileRoutesByFullPath {
   '/count/location/$locationId': typeof AuthenticatedCountLocationLocationIdRoute
   '/inventory/counts/$sessionId': typeof AuthenticatedInventoryCountsSessionIdRoute
   '/inventory/locations/$locationId': typeof AuthenticatedInventoryLocationsLocationIdRoute
+  '/invoices/batches/$batchId': typeof AuthenticatedInvoicesBatchesBatchIdRoute
   '/staff/requests/$id': typeof AuthenticatedStaffRequestsIdRoute
+  '/inventory/l/': typeof AuthenticatedInventoryLIndexRoute
+  '/inventory/l/$locationId/count': typeof AuthenticatedInventoryLLocationIdCountRoute
+  '/inventory/l/$locationId/': typeof AuthenticatedInventoryLLocationIdIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -275,8 +307,8 @@ export interface FileRoutesByTo {
   '/auth/confirm': typeof AuthConfirmRoute
   '/join/$token': typeof JoinTokenRoute
   '/count/$token': typeof AuthenticatedCountTokenRoute
+  '/inventory/put-away': typeof AuthenticatedInventoryPutAwayRoute
   '/invoices/$invoiceId': typeof AuthenticatedInvoicesInvoiceIdRoute
-  '/invoices/batches/$batchId': typeof AuthenticatedInvoicesBatchesBatchIdRoute
   '/staff/request': typeof AuthenticatedStaffRequestRoute
   '/staff/requests': typeof AuthenticatedStaffRequestsRouteWithChildren
   '/count': typeof AuthenticatedCountIndexRoute
@@ -286,7 +318,11 @@ export interface FileRoutesByTo {
   '/count/location/$locationId': typeof AuthenticatedCountLocationLocationIdRoute
   '/inventory/counts/$sessionId': typeof AuthenticatedInventoryCountsSessionIdRoute
   '/inventory/locations/$locationId': typeof AuthenticatedInventoryLocationsLocationIdRoute
+  '/invoices/batches/$batchId': typeof AuthenticatedInvoicesBatchesBatchIdRoute
   '/staff/requests/$id': typeof AuthenticatedStaffRequestsIdRoute
+  '/inventory/l': typeof AuthenticatedInventoryLIndexRoute
+  '/inventory/l/$locationId/count': typeof AuthenticatedInventoryLLocationIdCountRoute
+  '/inventory/l/$locationId': typeof AuthenticatedInventoryLLocationIdIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -311,8 +347,8 @@ export interface FileRoutesById {
   '/auth_/confirm': typeof AuthConfirmRoute
   '/join/$token': typeof JoinTokenRoute
   '/_authenticated/count/$token': typeof AuthenticatedCountTokenRoute
+  '/_authenticated/inventory/put-away': typeof AuthenticatedInventoryPutAwayRoute
   '/_authenticated/invoices/$invoiceId': typeof AuthenticatedInvoicesInvoiceIdRoute
-  '/_authenticated/invoices/batches/$batchId': typeof AuthenticatedInvoicesBatchesBatchIdRoute
   '/_authenticated/staff/request': typeof AuthenticatedStaffRequestRoute
   '/_authenticated/staff/requests': typeof AuthenticatedStaffRequestsRouteWithChildren
   '/_authenticated/count/': typeof AuthenticatedCountIndexRoute
@@ -322,7 +358,11 @@ export interface FileRoutesById {
   '/_authenticated/count/location/$locationId': typeof AuthenticatedCountLocationLocationIdRoute
   '/_authenticated/inventory/counts/$sessionId': typeof AuthenticatedInventoryCountsSessionIdRoute
   '/_authenticated/inventory/locations/$locationId': typeof AuthenticatedInventoryLocationsLocationIdRoute
+  '/_authenticated/invoices/batches/$batchId': typeof AuthenticatedInvoicesBatchesBatchIdRoute
   '/_authenticated/staff/requests/$id': typeof AuthenticatedStaffRequestsIdRoute
+  '/_authenticated/inventory/l/': typeof AuthenticatedInventoryLIndexRoute
+  '/_authenticated/inventory/l/$locationId/count': typeof AuthenticatedInventoryLLocationIdCountRoute
+  '/_authenticated/inventory/l/$locationId/': typeof AuthenticatedInventoryLLocationIdIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -347,8 +387,8 @@ export interface FileRouteTypes {
     | '/auth/confirm'
     | '/join/$token'
     | '/count/$token'
+    | '/inventory/put-away'
     | '/invoices/$invoiceId'
-    | '/invoices/batches/$batchId'
     | '/staff/request'
     | '/staff/requests'
     | '/count/'
@@ -358,7 +398,11 @@ export interface FileRouteTypes {
     | '/count/location/$locationId'
     | '/inventory/counts/$sessionId'
     | '/inventory/locations/$locationId'
+    | '/invoices/batches/$batchId'
     | '/staff/requests/$id'
+    | '/inventory/l/'
+    | '/inventory/l/$locationId/count'
+    | '/inventory/l/$locationId/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -379,8 +423,8 @@ export interface FileRouteTypes {
     | '/auth/confirm'
     | '/join/$token'
     | '/count/$token'
+    | '/inventory/put-away'
     | '/invoices/$invoiceId'
-    | '/invoices/batches/$batchId'
     | '/staff/request'
     | '/staff/requests'
     | '/count'
@@ -390,7 +434,11 @@ export interface FileRouteTypes {
     | '/count/location/$locationId'
     | '/inventory/counts/$sessionId'
     | '/inventory/locations/$locationId'
+    | '/invoices/batches/$batchId'
     | '/staff/requests/$id'
+    | '/inventory/l'
+    | '/inventory/l/$locationId/count'
+    | '/inventory/l/$locationId'
   id:
     | '__root__'
     | '/'
@@ -414,8 +462,8 @@ export interface FileRouteTypes {
     | '/auth_/confirm'
     | '/join/$token'
     | '/_authenticated/count/$token'
+    | '/_authenticated/inventory/put-away'
     | '/_authenticated/invoices/$invoiceId'
-    | '/_authenticated/invoices/batches/$batchId'
     | '/_authenticated/staff/request'
     | '/_authenticated/staff/requests'
     | '/_authenticated/count/'
@@ -425,7 +473,11 @@ export interface FileRouteTypes {
     | '/_authenticated/count/location/$locationId'
     | '/_authenticated/inventory/counts/$sessionId'
     | '/_authenticated/inventory/locations/$locationId'
+    | '/_authenticated/invoices/batches/$batchId'
     | '/_authenticated/staff/requests/$id'
+    | '/_authenticated/inventory/l/'
+    | '/_authenticated/inventory/l/$locationId/count'
+    | '/_authenticated/inventory/l/$locationId/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -438,11 +490,11 @@ export interface RootRouteChildren {
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
-    '/': {
-      id: '/'
-      path: '/'
-      fullPath: '/'
-      preLoaderRoute: typeof IndexRouteImport
+    '/auth': {
+      id: '/auth'
+      path: '/auth'
+      fullPath: '/auth'
+      preLoaderRoute: typeof AuthRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/_authenticated': {
@@ -452,123 +504,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedRouteRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/auth': {
-      id: '/auth'
-      path: '/auth'
-      fullPath: '/auth'
-      preLoaderRoute: typeof AuthRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/_authenticated/budget': {
-      id: '/_authenticated/budget'
-      path: '/budget'
-      fullPath: '/budget'
-      preLoaderRoute: typeof AuthenticatedBudgetRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/budget-purchasing': {
-      id: '/_authenticated/budget-purchasing'
-      path: '/budget-purchasing'
-      fullPath: '/budget-purchasing'
-      preLoaderRoute: typeof AuthenticatedBudgetPurchasingRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/catalog-vendors': {
-      id: '/_authenticated/catalog-vendors'
-      path: '/catalog-vendors'
-      fullPath: '/catalog-vendors'
-      preLoaderRoute: typeof AuthenticatedCatalogVendorsRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/dashboard': {
-      id: '/_authenticated/dashboard'
-      path: '/dashboard'
-      fullPath: '/dashboard'
-      preLoaderRoute: typeof AuthenticatedDashboardRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/inventory': {
-      id: '/_authenticated/inventory'
-      path: '/inventory'
-      fullPath: '/inventory'
-      preLoaderRoute: typeof AuthenticatedInventoryRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/invoices': {
-      id: '/_authenticated/invoices'
-      path: '/invoices'
-      fullPath: '/invoices'
-      preLoaderRoute: typeof AuthenticatedInvoicesRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/onboarding': {
-      id: '/_authenticated/onboarding'
-      path: '/onboarding'
-      fullPath: '/onboarding'
-      preLoaderRoute: typeof AuthenticatedOnboardingRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/products': {
-      id: '/_authenticated/products'
-      path: '/products'
-      fullPath: '/products'
-      preLoaderRoute: typeof AuthenticatedProductsRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/profile': {
-      id: '/_authenticated/profile'
-      path: '/profile'
-      fullPath: '/profile'
-      preLoaderRoute: typeof AuthenticatedProfileRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/purchases': {
-      id: '/_authenticated/purchases'
-      path: '/purchases'
-      fullPath: '/purchases'
-      preLoaderRoute: typeof AuthenticatedPurchasesRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/select-organization': {
-      id: '/_authenticated/select-organization'
-      path: '/select-organization'
-      fullPath: '/select-organization'
-      preLoaderRoute: typeof AuthenticatedSelectOrganizationRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/settings': {
-      id: '/_authenticated/settings'
-      path: '/settings'
-      fullPath: '/settings'
-      preLoaderRoute: typeof AuthenticatedSettingsRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/supply-requests': {
-      id: '/_authenticated/supply-requests'
-      path: '/supply-requests'
-      fullPath: '/supply-requests'
-      preLoaderRoute: typeof AuthenticatedSupplyRequestsRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/upload': {
-      id: '/_authenticated/upload'
-      path: '/upload'
-      fullPath: '/upload'
-      preLoaderRoute: typeof AuthenticatedUploadRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/_authenticated/vendors': {
-      id: '/_authenticated/vendors'
-      path: '/vendors'
-      fullPath: '/vendors'
-      preLoaderRoute: typeof AuthenticatedVendorsRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
-    '/auth_/confirm': {
-      id: '/auth_/confirm'
-      path: '/auth/confirm'
-      fullPath: '/auth/confirm'
-      preLoaderRoute: typeof AuthConfirmRouteImport
+    '/': {
+      id: '/'
+      path: '/'
+      fullPath: '/'
+      preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/join/$token': {
@@ -578,47 +518,117 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof JoinTokenRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/_authenticated/count/': {
-      id: '/_authenticated/count/'
-      path: '/count'
-      fullPath: '/count/'
-      preLoaderRoute: typeof AuthenticatedCountIndexRouteImport
+    '/auth_/confirm': {
+      id: '/auth_/confirm'
+      path: '/auth/confirm'
+      fullPath: '/auth/confirm'
+      preLoaderRoute: typeof AuthConfirmRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/_authenticated/vendors': {
+      id: '/_authenticated/vendors'
+      path: '/vendors'
+      fullPath: '/vendors'
+      preLoaderRoute: typeof AuthenticatedVendorsRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/count/$token': {
-      id: '/_authenticated/count/$token'
-      path: '/count/$token'
-      fullPath: '/count/$token'
-      preLoaderRoute: typeof AuthenticatedCountTokenRouteImport
+    '/_authenticated/upload': {
+      id: '/_authenticated/upload'
+      path: '/upload'
+      fullPath: '/upload'
+      preLoaderRoute: typeof AuthenticatedUploadRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/inventory/': {
-      id: '/_authenticated/inventory/'
-      path: '/'
-      fullPath: '/inventory/'
-      preLoaderRoute: typeof AuthenticatedInventoryIndexRouteImport
-      parentRoute: typeof AuthenticatedInventoryRoute
+    '/_authenticated/supply-requests': {
+      id: '/_authenticated/supply-requests'
+      path: '/supply-requests'
+      fullPath: '/supply-requests'
+      preLoaderRoute: typeof AuthenticatedSupplyRequestsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/invoices/': {
-      id: '/_authenticated/invoices/'
-      path: '/'
-      fullPath: '/invoices/'
-      preLoaderRoute: typeof AuthenticatedInvoicesIndexRouteImport
-      parentRoute: typeof AuthenticatedInvoicesRoute
+    '/_authenticated/settings': {
+      id: '/_authenticated/settings'
+      path: '/settings'
+      fullPath: '/settings'
+      preLoaderRoute: typeof AuthenticatedSettingsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/invoices/$invoiceId': {
-      id: '/_authenticated/invoices/$invoiceId'
-      path: '/$invoiceId'
-      fullPath: '/invoices/$invoiceId'
-      preLoaderRoute: typeof AuthenticatedInvoicesInvoiceIdRouteImport
-      parentRoute: typeof AuthenticatedInvoicesRoute
+    '/_authenticated/select-organization': {
+      id: '/_authenticated/select-organization'
+      path: '/select-organization'
+      fullPath: '/select-organization'
+      preLoaderRoute: typeof AuthenticatedSelectOrganizationRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/invoices/batches/$batchId': {
-      id: '/_authenticated/invoices/batches/$batchId'
-      path: '/batches/$batchId'
-      fullPath: '/invoices/batches/$batchId'
-      preLoaderRoute: typeof AuthenticatedInvoicesBatchesBatchIdRouteImport
-      parentRoute: typeof AuthenticatedInvoicesRoute
+    '/_authenticated/purchases': {
+      id: '/_authenticated/purchases'
+      path: '/purchases'
+      fullPath: '/purchases'
+      preLoaderRoute: typeof AuthenticatedPurchasesRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/profile': {
+      id: '/_authenticated/profile'
+      path: '/profile'
+      fullPath: '/profile'
+      preLoaderRoute: typeof AuthenticatedProfileRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/products': {
+      id: '/_authenticated/products'
+      path: '/products'
+      fullPath: '/products'
+      preLoaderRoute: typeof AuthenticatedProductsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/onboarding': {
+      id: '/_authenticated/onboarding'
+      path: '/onboarding'
+      fullPath: '/onboarding'
+      preLoaderRoute: typeof AuthenticatedOnboardingRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/invoices': {
+      id: '/_authenticated/invoices'
+      path: '/invoices'
+      fullPath: '/invoices'
+      preLoaderRoute: typeof AuthenticatedInvoicesRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/inventory': {
+      id: '/_authenticated/inventory'
+      path: '/inventory'
+      fullPath: '/inventory'
+      preLoaderRoute: typeof AuthenticatedInventoryRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/dashboard': {
+      id: '/_authenticated/dashboard'
+      path: '/dashboard'
+      fullPath: '/dashboard'
+      preLoaderRoute: typeof AuthenticatedDashboardRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/catalog-vendors': {
+      id: '/_authenticated/catalog-vendors'
+      path: '/catalog-vendors'
+      fullPath: '/catalog-vendors'
+      preLoaderRoute: typeof AuthenticatedCatalogVendorsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/budget-purchasing': {
+      id: '/_authenticated/budget-purchasing'
+      path: '/budget-purchasing'
+      fullPath: '/budget-purchasing'
+      preLoaderRoute: typeof AuthenticatedBudgetPurchasingRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/budget': {
+      id: '/_authenticated/budget'
+      path: '/budget'
+      fullPath: '/budget'
+      preLoaderRoute: typeof AuthenticatedBudgetRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/staff/': {
       id: '/_authenticated/staff/'
@@ -627,11 +637,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedStaffIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/staff/request': {
-      id: '/_authenticated/staff/request'
-      path: '/staff/request'
-      fullPath: '/staff/request'
-      preLoaderRoute: typeof AuthenticatedStaffRequestRouteImport
+    '/_authenticated/invoices/': {
+      id: '/_authenticated/invoices/'
+      path: '/'
+      fullPath: '/invoices/'
+      preLoaderRoute: typeof AuthenticatedInvoicesIndexRouteImport
+      parentRoute: typeof AuthenticatedInvoicesRoute
+    }
+    '/_authenticated/inventory/': {
+      id: '/_authenticated/inventory/'
+      path: '/'
+      fullPath: '/inventory/'
+      preLoaderRoute: typeof AuthenticatedInventoryIndexRouteImport
+      parentRoute: typeof AuthenticatedInventoryRoute
+    }
+    '/_authenticated/count/': {
+      id: '/_authenticated/count/'
+      path: '/count'
+      fullPath: '/count/'
+      preLoaderRoute: typeof AuthenticatedCountIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/staff/requests': {
@@ -641,25 +665,39 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedStaffRequestsRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/count/location/$locationId': {
-      id: '/_authenticated/count/location/$locationId'
-      path: '/count/location/$locationId'
-      fullPath: '/count/location/$locationId'
-      preLoaderRoute: typeof AuthenticatedCountLocationLocationIdRouteImport
+    '/_authenticated/staff/request': {
+      id: '/_authenticated/staff/request'
+      path: '/staff/request'
+      fullPath: '/staff/request'
+      preLoaderRoute: typeof AuthenticatedStaffRequestRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/inventory/counts/$sessionId': {
-      id: '/_authenticated/inventory/counts/$sessionId'
-      path: '/counts/$sessionId'
-      fullPath: '/inventory/counts/$sessionId'
-      preLoaderRoute: typeof AuthenticatedInventoryCountsSessionIdRouteImport
+    '/_authenticated/invoices/$invoiceId': {
+      id: '/_authenticated/invoices/$invoiceId'
+      path: '/$invoiceId'
+      fullPath: '/invoices/$invoiceId'
+      preLoaderRoute: typeof AuthenticatedInvoicesInvoiceIdRouteImport
+      parentRoute: typeof AuthenticatedInvoicesRoute
+    }
+    '/_authenticated/inventory/put-away': {
+      id: '/_authenticated/inventory/put-away'
+      path: '/put-away'
+      fullPath: '/inventory/put-away'
+      preLoaderRoute: typeof AuthenticatedInventoryPutAwayRouteImport
       parentRoute: typeof AuthenticatedInventoryRoute
     }
-    '/_authenticated/inventory/locations/$locationId': {
-      id: '/_authenticated/inventory/locations/$locationId'
-      path: '/locations/$locationId'
-      fullPath: '/inventory/locations/$locationId'
-      preLoaderRoute: typeof AuthenticatedInventoryLocationsLocationIdRouteImport
+    '/_authenticated/count/$token': {
+      id: '/_authenticated/count/$token'
+      path: '/count/$token'
+      fullPath: '/count/$token'
+      preLoaderRoute: typeof AuthenticatedCountTokenRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/inventory/l/': {
+      id: '/_authenticated/inventory/l/'
+      path: '/l'
+      fullPath: '/inventory/l/'
+      preLoaderRoute: typeof AuthenticatedInventoryLIndexRouteImport
       parentRoute: typeof AuthenticatedInventoryRoute
     }
     '/_authenticated/staff/requests/$id': {
@@ -669,22 +707,74 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedStaffRequestsIdRouteImport
       parentRoute: typeof AuthenticatedStaffRequestsRoute
     }
+    '/_authenticated/invoices/batches/$batchId': {
+      id: '/_authenticated/invoices/batches/$batchId'
+      path: '/batches/$batchId'
+      fullPath: '/invoices/batches/$batchId'
+      preLoaderRoute: typeof AuthenticatedInvoicesBatchesBatchIdRouteImport
+      parentRoute: typeof AuthenticatedInvoicesRoute
+    }
+    '/_authenticated/inventory/locations/$locationId': {
+      id: '/_authenticated/inventory/locations/$locationId'
+      path: '/locations/$locationId'
+      fullPath: '/inventory/locations/$locationId'
+      preLoaderRoute: typeof AuthenticatedInventoryLocationsLocationIdRouteImport
+      parentRoute: typeof AuthenticatedInventoryRoute
+    }
+    '/_authenticated/inventory/counts/$sessionId': {
+      id: '/_authenticated/inventory/counts/$sessionId'
+      path: '/counts/$sessionId'
+      fullPath: '/inventory/counts/$sessionId'
+      preLoaderRoute: typeof AuthenticatedInventoryCountsSessionIdRouteImport
+      parentRoute: typeof AuthenticatedInventoryRoute
+    }
+    '/_authenticated/count/location/$locationId': {
+      id: '/_authenticated/count/location/$locationId'
+      path: '/count/location/$locationId'
+      fullPath: '/count/location/$locationId'
+      preLoaderRoute: typeof AuthenticatedCountLocationLocationIdRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/inventory/l/$locationId/': {
+      id: '/_authenticated/inventory/l/$locationId/'
+      path: '/l/$locationId'
+      fullPath: '/inventory/l/$locationId/'
+      preLoaderRoute: typeof AuthenticatedInventoryLLocationIdIndexRouteImport
+      parentRoute: typeof AuthenticatedInventoryRoute
+    }
+    '/_authenticated/inventory/l/$locationId/count': {
+      id: '/_authenticated/inventory/l/$locationId/count'
+      path: '/l/$locationId/count'
+      fullPath: '/inventory/l/$locationId/count'
+      preLoaderRoute: typeof AuthenticatedInventoryLLocationIdCountRouteImport
+      parentRoute: typeof AuthenticatedInventoryRoute
+    }
   }
 }
 
 interface AuthenticatedInventoryRouteChildren {
+  AuthenticatedInventoryPutAwayRoute: typeof AuthenticatedInventoryPutAwayRoute
   AuthenticatedInventoryIndexRoute: typeof AuthenticatedInventoryIndexRoute
   AuthenticatedInventoryCountsSessionIdRoute: typeof AuthenticatedInventoryCountsSessionIdRoute
   AuthenticatedInventoryLocationsLocationIdRoute: typeof AuthenticatedInventoryLocationsLocationIdRoute
+  AuthenticatedInventoryLIndexRoute: typeof AuthenticatedInventoryLIndexRoute
+  AuthenticatedInventoryLLocationIdCountRoute: typeof AuthenticatedInventoryLLocationIdCountRoute
+  AuthenticatedInventoryLLocationIdIndexRoute: typeof AuthenticatedInventoryLLocationIdIndexRoute
 }
 
 const AuthenticatedInventoryRouteChildren: AuthenticatedInventoryRouteChildren =
   {
+    AuthenticatedInventoryPutAwayRoute: AuthenticatedInventoryPutAwayRoute,
     AuthenticatedInventoryIndexRoute: AuthenticatedInventoryIndexRoute,
     AuthenticatedInventoryCountsSessionIdRoute:
       AuthenticatedInventoryCountsSessionIdRoute,
     AuthenticatedInventoryLocationsLocationIdRoute:
       AuthenticatedInventoryLocationsLocationIdRoute,
+    AuthenticatedInventoryLIndexRoute: AuthenticatedInventoryLIndexRoute,
+    AuthenticatedInventoryLLocationIdCountRoute:
+      AuthenticatedInventoryLLocationIdCountRoute,
+    AuthenticatedInventoryLLocationIdIndexRoute:
+      AuthenticatedInventoryLLocationIdIndexRoute,
   }
 
 const AuthenticatedInventoryRouteWithChildren =

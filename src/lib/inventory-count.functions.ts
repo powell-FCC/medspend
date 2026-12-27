@@ -1,7 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import { assertInventoryOwner as assertOwner } from "@/inventory/owner-access";
+import { assertInventoryAdmin, assertInventoryMember } from "@/inventory/access";
 import { replaceLocationLabels } from "@/inventory/workspace-reads";
 import {
   MAX_COUNT_NOTE,
@@ -14,7 +14,8 @@ import {
 
 // Phase 7A.2 physical counts. Every call goes through a SECURITY DEFINER function that
 // checks membership itself and returns staff-safe fields only; nothing here reads inventory
-// tables directly. Owners additionally issue and revoke QR labels.
+// tables directly. Phase 7G.1: any member issues a QR label; owners and admins revoke or
+// replace them.
 
 const uuid = z.string().uuid();
 const token = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
@@ -23,6 +24,8 @@ const token = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const countLine = z.object({
   inventoryItemId: uuid,
   observedVersion: z.number().int().positive(),
+  observedUnassignedLeftAt: z.string().max(40).nullish(),
+  quantityConfirmed: z.literal(true).optional(),
   countedQuantity: z
     .string()
     .trim()
@@ -41,21 +44,6 @@ export const resolveCountLabelFn = createServerFn({ method: "POST" })
     });
     if (error) throw new Error(error.message);
     return result as unknown as LabelResolution;
-  });
-
-export const listCountableLocationsFn = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
-  .inputValidator((value: unknown) => z.object({ organizationId: uuid }).parse(value))
-  .handler(async ({ data, context }) => {
-    const { data: rows, error } = await context.supabase.rpc("list_countable_inventory_locations", {
-      _organization_id: data.organizationId,
-    });
-    if (error) throw new Error(error.message);
-    return (rows ?? []).map((row) => ({
-      id: row.inventory_location_id,
-      name: row.name,
-      lastCountedAt: row.last_counted_at,
-    }));
   });
 
 export const getCountLocationFn = createServerFn({ method: "POST" })
@@ -104,7 +92,7 @@ export const submitCountFn = createServerFn({ method: "POST" })
     return result as unknown as CountSummary;
   });
 
-// What count-review-v1 predicts for these quantities now. Read-only; the save decides.
+// What the count review rules predict for these quantities now. Read-only; the save decides.
 export const previewCountFn = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((value: unknown) =>
@@ -143,7 +131,7 @@ export const listMyCountReviewsFn = createServerFn({ method: "POST" })
     return (rows ?? []) as unknown as MyCountReview[];
   });
 
-// Owners: QR labels.
+// QR labels.
 
 export const listLocationCountStatusFn = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
@@ -168,7 +156,7 @@ export const issueLocationLabelFn = createServerFn({ method: "POST" })
     z.object({ organizationId: uuid, locationId: uuid }).parse(value),
   )
   .handler(async ({ data, context }) => {
-    await assertOwner(context.supabase, context.userId, data.organizationId);
+    await assertInventoryMember(context.supabase, context.userId, data.organizationId);
     const { data: result, error } = await context.supabase.rpc("issue_inventory_location_label", {
       _organization_id: data.organizationId,
       _inventory_location_id: data.locationId,
@@ -189,7 +177,7 @@ export const revokeLocationLabelsFn = createServerFn({ method: "POST" })
     z.object({ organizationId: uuid, locationId: uuid }).parse(value),
   )
   .handler(async ({ data, context }) => {
-    await assertOwner(context.supabase, context.userId, data.organizationId);
+    await assertInventoryAdmin(context.supabase, context.userId, data.organizationId);
     const { data: revoked, error } = await context.supabase.rpc(
       "revoke_inventory_location_labels",
       { _organization_id: data.organizationId, _inventory_location_id: data.locationId },
@@ -206,6 +194,6 @@ export const replaceLocationLabelsFn = createServerFn({ method: "POST" })
     z.object({ organizationId: uuid, locationId: uuid }).parse(value),
   )
   .handler(async ({ data, context }) => {
-    await assertOwner(context.supabase, context.userId, data.organizationId);
+    await assertInventoryAdmin(context.supabase, context.userId, data.organizationId);
     return replaceLocationLabels(context.supabase, data.organizationId, data.locationId);
   });

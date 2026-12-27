@@ -488,13 +488,11 @@ test(
 );
 
 test(
-  "admins cannot change inventory through any path the workspace reaches",
+  "admins cannot adjust quantities or change items through any path the workspace reaches",
   { skip },
   async () => {
     const bulk = await locationNamed(owner, "Bulk Cabinet");
-    const side = await locationNamed(owner, "Side Cart");
     const empty = await locationNamed(owner, "Empty Shelf 001");
-    const retired = await locationNamed(owner, "Retired Closet");
     const item = (await allItems(owner, { search: "SKU-1" })).find(
       (row) => row.name === "Item 0001",
     )!;
@@ -508,31 +506,9 @@ test(
       items: await allItems(owner),
       balances: await getWorkspaceItemBalances(owner, ORG, item.id),
     };
+    // Since Phase 7G.1 admins manage locations, labels and moves (phase7g1-locations-integration);
+    // quantities, items and categories stay with the owner.
     const rpcs: Array<[string, Record<string, unknown>]> = [
-      ["create_inventory_location", { _organization_id: ORG, _name: "Admin Cabinet" }],
-      [
-        "update_inventory_location",
-        { _organization_id: ORG, _inventory_location_id: bulk.id, _name: "Renamed" },
-      ],
-      [
-        "set_inventory_location_active",
-        { _organization_id: ORG, _inventory_location_id: empty.id, _active: false },
-      ],
-      [
-        "set_inventory_location_active",
-        { _organization_id: ORG, _inventory_location_id: retired.id, _active: true },
-      ],
-      [
-        "move_inventory_stock",
-        {
-          _organization_id: ORG,
-          _inventory_item_id: item.id,
-          _from_inventory_location_id: bulk.id,
-          _to_inventory_location_id: side.id,
-          _quantity: 1,
-          _idempotency_key: "admin-move",
-        },
-      ],
       [
         "adjust_inventory_location_quantity",
         {
@@ -551,18 +527,6 @@ test(
           _adjustment_amount: 1,
           _reason: "Correction",
         },
-      ],
-      [
-        "issue_inventory_location_label",
-        { _organization_id: ORG, _inventory_location_id: bulk.id },
-      ],
-      [
-        "revoke_inventory_location_labels",
-        { _organization_id: ORG, _inventory_location_id: empty.id },
-      ],
-      [
-        "replace_inventory_location_labels",
-        { _organization_id: ORG, _inventory_location_id: empty.id },
       ],
     ];
     for (const [name, args] of rpcs) {

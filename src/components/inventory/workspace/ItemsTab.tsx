@@ -40,9 +40,11 @@ function useDebounced<T>(value: T, delay = 250) {
 export function ItemsTab({
   organizationId,
   canManage,
+  canMove = canManage,
 }: {
   organizationId: string;
   canManage: boolean;
+  canMove?: boolean;
 }) {
   const queryClient = useQueryClient();
   const listItems = useServerFn(listWorkspaceItemsFn);
@@ -183,7 +185,7 @@ export function ItemsTab({
                 setEditing(item);
                 setItemOpen(true);
               }}
-              onLocations={(item) => setStockAction({ kind: "move", item })}
+              onLocations={canMove ? (item) => setStockAction({ kind: "move", item }) : undefined}
               onAdjust={(item) => setStockAction({ kind: "adjust", item })}
               onArchive={async (item) => {
                 setError("");
@@ -236,12 +238,14 @@ export function ItemsTab({
               await refresh();
             }}
           />
-          <ItemStockDialogs
-            organizationId={organizationId}
-            action={stockAction}
-            onClose={() => setStockAction(undefined)}
-          />
         </>
+      )}
+      {canMove && (
+        <ItemStockDialogs
+          organizationId={organizationId}
+          action={stockAction}
+          onClose={() => setStockAction(undefined)}
+        />
       )}
     </div>
   );
