@@ -1269,7 +1269,10 @@ The migration is `20261214120000_phase7g1_staff_locations.sql`; the release proc
 
 ### 18.2 Known limits
 
-- The Admin stock list of a location still shows an item at 0 after it was taken off the location's list, as it did for any zero balance before 7G.1. Staff do not see it, and count pages do not include it.
+- The Admin stock list of a location still shows an item at 0 after it was taken off the location's list. Staff do not see it, and count pages do not include it.
+  - Keeping the balance row is expected: rows are never deleted, and its version orders later counts and moves. No quantity is wrong.
+  - Showing it unmarked is a minor usability defect: an admin cannot tell "kept here, none left" from "no longer kept here". `list_inventory_workspace_location_stock` (7B.1) does not return the assignment.
+  - Recommended follow-up: return the assignment and hide or label those rows. It is not part of this migration.
 - Staff Home, which this phase did not restyle, has two small grey texts and one link below the AA contrast target.
 - UA-11 (speed on a real phone) and UA-12 (first use without help) can only be checked live. Camera scanning was not exercised in the harness; the label route behind it was.
 
@@ -1291,8 +1294,34 @@ UA-7 (vocabulary and no commercial data) and UA-8 (quantity, unit and place on e
 
 ### 18.4 Test results
 
-- 7G.1 behavior suite, race check (21 scenarios), mutation check (50 of 50) and release check: pass.
-- PostgREST integration, 11 scenarios as each role, including the deployed application's calls: pass.
-- All SQL suites: 44 of 46 pass. The two failures, `phase5a5_…` and `phase5a8b_…`, predate this phase.
-- 7G.4 race check: pass. 7G.4 mutation check: 57 of 60 caught by assertions and 3 by constraints, as at its release. It now runs against the definitions 7G.1 left in place.
-- `npm test`: the only failures are the 16 Henry Schein tests that need untracked files. Type check and build: pass.
+Run on 2026-12-26 on disposable local databases. "Main" is `4ebd998`.
+
+| Check | Result |
+|---|---|
+| 7G.1 behavior suite | pass |
+| 7G.1 concurrency, including the deadlock scenario | 21 of 21 scenarios |
+| 7G.1 mutation check | 50 of 50 caught |
+| 7G.1 release check: precheck, induced failure, migration, postcheck, rollback to a byte-identical precheck, re-apply, the deployed application's calls | pass |
+| Release files regenerated from the two schemas | identical |
+| 7G.1 PostgREST integration (owner, admin, staff, other organization, removed member, non-member, anon) | 11 of 11 |
+| 7G.4 concurrency on the 7G.1 schema | 9 scenarios, 13 cases, pass |
+| 7G.4 mutation check on the 7G.1 definitions | 57 of 60 caught by assertions, 3 by constraints, as at its release |
+| 7A.1 old-application compatibility (schemas up to 7A.2; it does not apply 7G.1) | 7 of 7 on each of 3 schemas |
+| All SQL suites | 44 of 46. The two failures, `phase5a5_…` and `phase5a8b_…`, fail identically on main (43 of 45) |
+| `npm test` | 1151 tests: 975 pass, 16 fail, 160 skipped. Main: 1104 tests, the same 16 fail |
+| Type check, build | pass |
+| Lint | no new errors in hand-written files; 6 new `react-refresh` warnings; the generated `types.ts` has more formatting errors because it is longer |
+
+The 16 failures are all Henry Schein catalog tests that read untracked files in `inputs/` and `outputs/`. With those files present, all 47 Henry Schein tests pass, on main and on this branch. Without them, 31 of the 47 never run.
+
+### 18.5 Earlier integration suites: not finished
+
+`npm test` skips the integration suites; each has its own script. The earlier phases' suites were being run against the 7G.1 schema when the machine ran out of disk space.
+
+- Passed: invoice review (14), 5A.10 (6), 6C.3 (13), 7B.4 (5), 7B.5 (8), 7C receiving (5).
+- **7B.1: 14 pass, 1 fails.** "admins cannot change inventory through any path the workspace reaches" expects an admin's `create_inventory_location` to be refused. 7G.1 allows it on purpose; the test must be updated.
+- **6C.4: 14 pass, 1 fails.** It deletes a posted invoice directly, which the 7E migration refuses ("Posted documents must be removed with a recorded reason"). This looks older than 7G.1, but has not been confirmed on main.
+- Interrupted, no result: 6B.1, 7B.2, 7B.3, 7C.0, 7E.
+- Not started: 7A.2, 7D, 7G.4.
+
+These must be finished before the release.
