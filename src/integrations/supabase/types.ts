@@ -939,32 +939,47 @@ export type Database = {
       inventory_locations: {
         Row: {
           active: boolean
+          archived_at: string | null
+          archived_by: string | null
           created_at: string
+          created_by: string | null
           description: string | null
           id: string
           kind: string
+          location_type: string
           name: string
           organization_id: string
+          parent_id: string | null
           updated_at: string
         }
         Insert: {
           active?: boolean
+          archived_at?: string | null
+          archived_by?: string | null
           created_at?: string
+          created_by?: string | null
           description?: string | null
           id?: string
           kind?: string
+          location_type?: string
           name: string
           organization_id: string
+          parent_id?: string | null
           updated_at?: string
         }
         Update: {
           active?: boolean
+          archived_at?: string | null
+          archived_by?: string | null
           created_at?: string
+          created_by?: string | null
           description?: string | null
           id?: string
           kind?: string
+          location_type?: string
           name?: string
           organization_id?: string
+          parent_id?: string | null
           updated_at?: string
         }
         Relationships: [
@@ -3338,10 +3353,22 @@ export type Database = {
         }
         Returns: Json
       }
-      create_inventory_location: {
-        Args: { _description?: string; _name: string; _organization_id: string }
-        Returns: string
-      }
+      create_inventory_location:
+        | {
+            Args: { _description?: string; _name: string; _organization_id: string }
+            Returns: string
+          }
+        | {
+            Args: {
+              _description: string | null
+              _location_type: string
+              _name: string
+              _organization_id: string
+              _parent_id: string | null
+              _request_key: string
+            }
+            Returns: Json
+          }
       create_invitation: {
         Args: {
           _default_location_id: string
@@ -3463,6 +3490,157 @@ export type Database = {
             }
             Returns: Json
           }
+      update_inventory_location_details: {
+        Args: {
+          _description: string | null
+          _inventory_location_id: string
+          _location_type: string
+          _name: string
+          _organization_id: string
+        }
+        Returns: Json
+      }
+      set_inventory_location_parent: {
+        Args: {
+          _inventory_location_id: string
+          _organization_id: string
+          _parent_id: string | null
+        }
+        Returns: Json
+      }
+      archive_inventory_location: {
+        Args: {
+          _destination_id: string | null
+          _inventory_location_id: string
+          _organization_id: string
+          _request_key: string
+        }
+        Returns: Json
+      }
+      assign_inventory_location_items: {
+        Args: {
+          _inventory_item_ids: string[]
+          _inventory_location_id: string
+          _organization_id: string
+        }
+        Returns: Json
+      }
+      unassign_inventory_location_item: {
+        Args: {
+          _disable_rule: boolean
+          _inventory_item_id: string
+          _inventory_location_id: string
+          _organization_id: string
+        }
+        Returns: Json
+      }
+      put_away_inventory_stock: {
+        Args: {
+          _inventory_item_id: string
+          _organization_id: string
+          _quantity: number
+          _request_key: string
+          _to_inventory_location_id: string
+        }
+        Returns: Json
+      }
+      list_inventory_location_tree: {
+        Args: { _include_archived?: boolean; _organization_id: string }
+        Returns: {
+          active: boolean
+          active_label_count: number
+          archived_at: string | null
+          assigned_count: number
+          child_count: number
+          depth: number
+          id: string
+          kind: string
+          last_counted_at: string | null
+          location_type: string
+          name: string
+          parent_id: string | null
+          path: string
+          stocked_count: number
+          under_review_count: number
+        }[]
+      }
+      get_inventory_location_home: {
+        Args: {
+          _inventory_location_id: string
+          _organization_id: string
+        }
+        Returns: Json
+      }
+      search_inventory_stock: {
+        Args: {
+          _inventory_location_id?: string
+          _limit?: number
+          _offset?: number
+          _organization_id: string
+          _query?: string
+          _unassigned_only?: boolean
+        }
+        Returns: Json[]
+      }
+      list_inventory_location_events: {
+        Args: {
+          _before?: string
+          _inventory_location_id: string
+          _limit?: number
+          _organization_id: string
+        }
+        Returns: Json[]
+      }
+      request_inventory_item: {
+        Args: {
+          _details: string | null
+          _inventory_location_id: string | null
+          _organization_id: string
+          _request_key: string
+          _requested_name: string
+        }
+        Returns: Json
+      }
+      list_inventory_item_requests: {
+        Args: {
+          _before?: string
+          _limit?: number
+          _organization_id: string
+          _status?: string
+        }
+        Returns: Json[]
+      }
+      resolve_inventory_item_request: {
+        Args: {
+          _add_to_location: boolean
+          _inventory_item_id: string | null
+          _note: string | null
+          _organization_id: string
+          _outcome: string
+          _request_id: string
+          _request_key: string
+        }
+        Returns: Json
+      }
+      approve_inventory_count_lines_as_additional: {
+        Args: {
+          _count_line_ids: string[]
+          _exceptional: boolean
+          _expected_versions?: Json
+          _organization_id: string
+          _reason: string
+          _request_key: string
+        }
+        Returns: Json
+      }
+      list_inventory_additional_stock_approvals: {
+        Args: {
+          _before?: string
+          _limit?: number
+          _organization_id: string
+        }
+        Returns: Json[]
+      }
       preview_inventory_count: {
         Args: {
           _inventory_location_id: string

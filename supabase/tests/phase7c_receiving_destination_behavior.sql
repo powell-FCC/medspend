@@ -35,6 +35,22 @@ BEGIN
   RAISE EXCEPTION 'Statement unexpectedly succeeded; expected "%": %', _expected, _statement;
 END;
 $$;
+
+-- Phase 7G.1: a call that is now permitted. It must succeed; its effects are rolled back so
+-- the fixtures later checks rely on are unchanged.
+CREATE FUNCTION pg_temp.allowed(_statement text)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  BEGIN
+    EXECUTE _statement;
+    RAISE EXCEPTION USING ERRCODE = 'P7G1A', MESSAGE = 'phase7g1 allowed rollback';
+  EXCEPTION WHEN SQLSTATE 'P7G1A' THEN
+    NULL;
+  END;
+END;
+$$;
 CREATE FUNCTION pg_temp.u(_n integer) RETURNS uuid LANGUAGE sql IMMUTABLE AS $$ SELECT ('7cd00000-0000-4000-8000-0000000000' || lpad(_n::text, 2, '0'))::uuid $$;
 CREATE FUNCTION pg_temp.o(_n integer) RETURNS uuid LANGUAGE sql IMMUTABLE AS $$ SELECT ('7cd00000-0000-4000-8000-000000000' || (100 + _n)::text)::uuid $$;
 CREATE FUNCTION pg_temp.l(_n integer) RETURNS uuid LANGUAGE sql IMMUTABLE AS $$ SELECT ('7cd00000-0000-4000-8000-000000000' || (300 + _n)::text)::uuid $$;
@@ -210,11 +226,11 @@ BEGIN
   PERFORM pg_temp.expect_error($$SELECT * FROM public.list_receiving_destinations('7cd00000-0000-4000-8000-000000000101')$$, 'administrator access required');
   PERFORM pg_temp.assert((SELECT string_agg(name, ', ' ORDER BY name) FROM public.list_receiving_destinations(pg_temp.o(2))) = 'Unassigned, West Room',
     'another organization sees only its own');
-  -- Admins still cannot read or move inventory directly.
+  -- Admins still cannot read the raw table. Phase 7G.1: admins may move stock (rolled back here).
   PERFORM pg_temp.as_user(2);
   PERFORM pg_temp.assert((SELECT count(*) FROM public.inventory_locations WHERE organization_id = pg_temp.o(1)) = 0, 'raw table still owner-only');
-  PERFORM pg_temp.expect_error($$SELECT public.move_inventory_stock('7cd00000-0000-4000-8000-000000000101', '7cd00000-0000-4000-8000-000000000401',
-    pg_temp.unassigned('7cd00000-0000-4000-8000-000000000101'), '7cd00000-0000-4000-8000-000000000301', 1, 'phase7c-admin-move')$$, 'owner access required');
+  PERFORM pg_temp.allowed($$SELECT public.move_inventory_stock('7cd00000-0000-4000-8000-000000000101', '7cd00000-0000-4000-8000-000000000401',
+    pg_temp.unassigned('7cd00000-0000-4000-8000-000000000101'), '7cd00000-0000-4000-8000-000000000301', 1, 'phase7c-admin-move')$$);
 END
 $phase7c_destinations$;
 RESET ROLE;

@@ -1019,8 +1019,10 @@ test("Order Prep adds no server function or staff route; its one migration is th
   const migrations = readdirSync(join(root, "supabase/migrations"))
     .filter((name) => name.endsWith(".sql"))
     .sort();
-  assert.deepEqual(migrations.slice(-2), [
-    "20261210120000_security_revoke_client_truncate.sql",
-    "20261211120000_admin_order_prep_listing_guard.sql",
-  ]);
+  const guard = migrations.indexOf("20261211120000_admin_order_prep_listing_guard.sql");
+  assert.equal(migrations[guard - 1], "20261210120000_security_revoke_client_truncate.sql");
+  assert.deepEqual(
+    migrations.filter((name) => /order_prep/.test(name)),
+    ["20261211120000_admin_order_prep_listing_guard.sql"],
+  );
 });

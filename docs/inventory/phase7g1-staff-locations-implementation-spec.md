@@ -6,7 +6,7 @@
   - G1-D1 to G1-D9, G1-D10 (`count-review-v2`) and simplifications S1–S6 were approved and locked by the user.
   - G1-D11 (Staff item request, §17.5) was approved on 2026-12-11.
   - Staff navigation was reconciled with the merged Staff Workspace v2 (§17.3).
-  - No code, migration, merge or deploy has been made.
+  - Built 2026-12-26 on `feature/inventory-staff-locations-7g1`. §18 records what was built differently and the test results. Not merged, migrated to production or deployed.
 - **Revision:** R2 final, 2026-12-11. R1 (2026-12-10) was the read-only audit draft.
 - **Staff experience standard:** the ToteScan replacement standard (§17) governs every Staff screen in this phase.
 - **Baseline:** `powell-FCC/medspend` main `92a7784` (Admin Order Prep merge). The tree read was `2bb9e87`, which is byte-identical to `92a7784`. Production: Worker `c4200cdf`. 7G.4 (count review) and the TRUNCATE remediation are released.
@@ -1245,3 +1245,54 @@ CHECK shape: open ⇒ no resolution fields; added ⇒ item set; declined ⇒ not
 - **R-1:** Tap budgets are design targets measured in the harness. A failure is a G5 finding, not an automatic redesign trigger.
 - **R-2:** Item requests add Admin workload during onboarding. The Admin Inventory tab shows the open count as a badge; there are no notifications in 7G.1.
 - **R-3 (resolved 2026-12-11):** Staff Workspace v2 is already merged (PR #7), so there is no ordering conflict. 7G.1 extends the merged nav. The stale draft in the other checkout must never be committed over main; that is a housekeeping item for the user.
+
+---
+
+## 18. As built (2026-12-26)
+
+The migration is `20261214120000_phase7g1_staff_locations.sql`; the release procedure is `supabase/release/phase7g1/README.md`. §3 to §17 describe the build, with these differences.
+
+### 18.1 Differences from this specification
+
+| Area | As built | Why |
+|---|---|---|
+| Request keys (§4.1) | Assign, unassign, rename, re-parent and rule changes take no request key | Repeating them changes nothing, or they are already protected by the version the user saw |
+| Restore | Uses the existing `set_inventory_location_active` | A separate function would do the same |
+| Location Min/Target list | `list_inventory_location_replenishment_rules` stays for admins | Staff get the setting for each item from Cabinet Home |
+| Move destination | The database still accepts any active location; there is no "not stocked here" state | Stock arriving assigns the item, so the state cannot occur |
+| Scan | A scanned label opens `/count/<token>`, which replaces itself with Cabinet Home | Printed labels keep their address, and Back does not return to the scanner |
+| Scan without a camera | Opens Cabinets with the search ready | The old picker had the same purpose and was removed |
+| Confirmations | Shown in the page, not as a toast | A toast covered the action bar on small phones |
+| Cabinet Home, for admins | "Open admin details" in the ⋯ menu | Shortest way to replace labels or move stock |
+| Removing an item that has keep at least / fill up to on | Staff are told to turn the setting off first | The database message says to ask an admin, but Staff may turn it off themselves (§4.1) |
+| Held gain that may be a delivery | "Request recount" is the main button; "Approve" is secondary | A plain approval is refused while the stock is in Unassigned |
+
+### 18.2 Known limits
+
+- The Admin stock list of a location still shows an item at 0 after it was taken off the location's list, as it did for any zero balance before 7G.1. Staff do not see it, and count pages do not include it.
+- Staff Home, which this phase did not restyle, has two small grey texts and one link below the AA contrast target.
+- UA-11 (speed on a real phone) and UA-12 (first use without help) can only be checked live. Camera scanning was not exercised in the harness; the label route behind it was.
+
+### 18.3 Staff standard, measured (gate G5)
+
+On the real screens and server functions with a local database:
+
+| | Target | Measured |
+|---|---|---|
+| UA-1 first view at 375 × 667 | name and at least 4 items | 4 complete rows with inner shelves and a status on every row |
+| UA-3 create a location and print its label | at most 4 taps | 4 |
+| UA-4 add 3 items | at most 7 taps | 5 |
+| UA-5 "Can't find it?" | at most 3 taps | 2 after the search |
+| UA-6 put away | at most 5 taps | 4 |
+| UA-9 targets, input size, contrast, sideways scrolling | none failing | none on the Cabinets, Put away and Count screens at 320 and 375 px |
+| UA-10 failed save | nothing lost | the sheet stays open with the text; retrying saves once |
+
+UA-7 (vocabulary and no commercial data) and UA-8 (quantity, unit and place on every write button) are tests in `tests/phase7g1-staff-locations.test.ts`.
+
+### 18.4 Test results
+
+- 7G.1 behavior suite, race check (21 scenarios), mutation check (50 of 50) and release check: pass.
+- PostgREST integration, 11 scenarios as each role, including the deployed application's calls: pass.
+- All SQL suites: 44 of 46 pass. The two failures, `phase5a5_…` and `phase5a8b_…`, predate this phase.
+- 7G.4 race check: pass. 7G.4 mutation check: 57 of 60 caught by assertions and 3 by constraints, as at its release. It now runs against the definitions 7G.1 left in place.
+- `npm test`: the only failures are the 16 Henry Schein tests that need untracked files. Type check and build: pass.

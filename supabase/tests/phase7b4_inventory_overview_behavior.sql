@@ -373,8 +373,10 @@ SELECT pg_temp.assert((SELECT array_agg(row.submitted_at ORDER BY ordinality) = 
     AND count(*) = 5
   FROM public.list_inventory_count_history('7b400000-0000-4000-8000-000000000101', _limit => 5) WITH ORDINALITY AS row),
   'five counts, newest first');
-SELECT pg_temp.assert((SELECT count(*) = 5 AND bool_and(row.created_at = now())
-  FROM public.list_inventory_transfer_history('7b400000-0000-4000-8000-000000000101', _limit => 5) row),
+-- Phase 7G.1 (G1-D9 C7): transfers record the statement's clock time, so they are strictly ordered.
+SELECT pg_temp.assert((SELECT count(*) = 5 AND bool_and(row.created_at BETWEEN now() AND clock_timestamp())
+    AND array_agg(row.created_at ORDER BY ordinality) = (SELECT array_agg(x ORDER BY x DESC) FROM unnest(array_agg(row.created_at)) x)
+  FROM public.list_inventory_transfer_history('7b400000-0000-4000-8000-000000000101', _limit => 5) WITH ORDINALITY AS row),
   'five transfers, newest first');
 SELECT pg_temp.assert((SELECT array_agg(row.reason ORDER BY row.reason) = ARRAY['Correction', 'Correction', 'Correction', 'Damaged', 'Expired']
     AND (array_agg(row.created_at ORDER BY ordinality))[1:2] = ARRAY[now(), now()]

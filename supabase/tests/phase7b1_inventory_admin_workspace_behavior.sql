@@ -32,6 +32,22 @@ BEGIN
 END;
 $$;
 
+-- Phase 7G.1: a call that is now permitted. It must succeed; its effects are rolled back so
+-- the fixtures later checks rely on are unchanged.
+CREATE FUNCTION pg_temp.allowed(_statement text)
+RETURNS void
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  BEGIN
+    EXECUTE _statement;
+    RAISE EXCEPTION USING ERRCODE = 'P7G1A', MESSAGE = 'phase7g1 allowed rollback';
+  EXCEPTION WHEN SQLSTATE 'P7G1A' THEN
+    NULL;
+  END;
+END;
+$$;
+
 CREATE FUNCTION pg_temp.as_user(_user_id uuid)
 RETURNS void LANGUAGE sql AS $$ SELECT pg_catalog.set_config('request.jwt.claim.sub', coalesce(_user_id::text, ''), true) $$;
 
@@ -454,12 +470,16 @@ SET LOCAL ROLE authenticated;
 DO $replace_refused$
 DECLARE _user uuid;
 BEGIN
-  FOREACH _user IN ARRAY ARRAY['7b100000-0000-4000-8000-000000000002', '7b100000-0000-4000-8000-000000000003',
+  -- Phase 7G.1: admins replace labels too; staff and other organizations' administrators cannot.
+  PERFORM pg_temp.as_user('7b100000-0000-4000-8000-000000000002');
+  PERFORM pg_temp.allowed(format($$SELECT public.replace_inventory_location_labels('7b100000-0000-4000-8000-000000000101', %L)$$,
+    pg_temp.loc('cabinet')));
+  FOREACH _user IN ARRAY ARRAY['7b100000-0000-4000-8000-000000000003',
                                '7b100000-0000-4000-8000-000000000004', '7b100000-0000-4000-8000-000000000005',
                                '7b100000-0000-4000-8000-000000000007']::uuid[] LOOP
     PERFORM pg_temp.as_user(_user);
     PERFORM pg_temp.expect_error(format($$SELECT public.replace_inventory_location_labels('7b100000-0000-4000-8000-000000000101', %L)$$,
-      pg_temp.loc('cabinet')), 'Forbidden: owner access required');
+      pg_temp.loc('cabinet')), 'Forbidden: owner or admin access required');
   END LOOP;
 END
 $replace_refused$;
@@ -504,7 +524,7 @@ INSERT INTO phase7b1_values VALUES
 RESET ROLE;
 SELECT pg_temp.assert(
   (SELECT array_agg(key ORDER BY key COLLATE "C") FROM jsonb_object_keys(pg_temp.val('replaced')) key)
-  = ARRAY['issuedAt', 'labelId', 'locationId', 'locationName', 'revokedCount', 'token'], 'replace result keys');
+  = ARRAY['issuedAt', 'labelId', 'locationId', 'locationName', 'locationPath', 'revokedCount', 'token'], 'replace result keys');
 SELECT pg_temp.assert((pg_temp.val('replaced')->>'revokedCount')::int = 2, 'two labels revoked');
 SELECT pg_temp.assert(pg_temp.val('replaced')->>'token' ~ '^[A-Za-z0-9_-]{43}$', 'token format');
 SELECT pg_temp.assert(pg_temp.active_labels(pg_temp.loc('cabinet')) = 1, 'exactly one active label');
@@ -553,29 +573,32 @@ RESET ROLE;
 
 -- ---------------------------------------------------------------------------------------
 -- 8. Admins cannot change inventory through any path the workspace reaches.
+--    Phase 7G.1 (superseding the 7B admin read-only decision): admins now set up locations,
+--    move stock and manage labels; those calls must succeed (and are rolled back here).
+--    Quantity adjustments and direct table writes stay refused.
 -- ---------------------------------------------------------------------------------------
 INSERT INTO phase7b1_values VALUES ('state_before_admin', pg_temp.state('7b100000-0000-4000-8000-000000000101'));
 SET LOCAL ROLE authenticated;
 SELECT pg_temp.as_user('7b100000-0000-4000-8000-000000000002');
-SELECT pg_temp.expect_error($$SELECT public.create_inventory_location('7b100000-0000-4000-8000-000000000101', 'Admin Cabinet')$$, 'Forbidden');
-SELECT pg_temp.expect_error(format($$SELECT public.update_inventory_location('7b100000-0000-4000-8000-000000000101', %L, 'Renamed', NULL)$$,
-  pg_temp.loc('cabinet')), 'Forbidden');
-SELECT pg_temp.expect_error(format($$SELECT public.set_inventory_location_active('7b100000-0000-4000-8000-000000000101', %L, false)$$,
-  pg_temp.loc('empty')), 'Forbidden');
-SELECT pg_temp.expect_error(format($$SELECT public.set_inventory_location_active('7b100000-0000-4000-8000-000000000101', %L, true)$$,
-  pg_temp.loc('closet')), 'Forbidden');
-SELECT pg_temp.expect_error(format($$SELECT public.move_inventory_stock('7b100000-0000-4000-8000-000000000101',
-  '7b100000-0000-4000-8000-000000000501', %L, %L, 1, 'admin-move')$$, pg_temp.loc('cabinet'), pg_temp.loc('rehab')), 'Forbidden');
+SELECT pg_temp.allowed($$SELECT public.create_inventory_location('7b100000-0000-4000-8000-000000000101', 'Admin Cabinet')$$);
+SELECT pg_temp.allowed(format($$SELECT public.update_inventory_location('7b100000-0000-4000-8000-000000000101', %L, 'Renamed', NULL)$$,
+  pg_temp.loc('cabinet')));
+SELECT pg_temp.allowed(format($$SELECT public.set_inventory_location_active('7b100000-0000-4000-8000-000000000101', %L, false)$$,
+  pg_temp.loc('empty')));
+SELECT pg_temp.allowed(format($$SELECT public.set_inventory_location_active('7b100000-0000-4000-8000-000000000101', %L, true)$$,
+  pg_temp.loc('closet')));
+SELECT pg_temp.allowed(format($$SELECT public.move_inventory_stock('7b100000-0000-4000-8000-000000000101',
+  '7b100000-0000-4000-8000-000000000501', %L, %L, 1, 'admin-move')$$, pg_temp.loc('cabinet'), pg_temp.loc('rehab')));
 SELECT pg_temp.expect_error(format($$SELECT public.adjust_inventory_location_quantity('7b100000-0000-4000-8000-000000000101',
   '7b100000-0000-4000-8000-000000000501', %L, -1, 'Damaged')$$, pg_temp.loc('cabinet')), 'Forbidden');
 SELECT pg_temp.expect_error($$SELECT public.adjust_inventory_quantity('7b100000-0000-4000-8000-000000000101',
   '7b100000-0000-4000-8000-000000000501', 1, 'Correction')$$, 'Forbidden');
-SELECT pg_temp.expect_error(format($$SELECT public.issue_inventory_location_label('7b100000-0000-4000-8000-000000000101', %L)$$,
-  pg_temp.loc('cabinet')), 'Forbidden');
-SELECT pg_temp.expect_error(format($$SELECT public.revoke_inventory_location_labels('7b100000-0000-4000-8000-000000000101', %L)$$,
-  pg_temp.loc('cabinet')), 'Forbidden');
-SELECT pg_temp.expect_error(format($$SELECT public.replace_inventory_location_labels('7b100000-0000-4000-8000-000000000101', %L)$$,
-  pg_temp.loc('cabinet')), 'Forbidden');
+SELECT pg_temp.allowed(format($$SELECT public.issue_inventory_location_label('7b100000-0000-4000-8000-000000000101', %L)$$,
+  pg_temp.loc('cabinet')));
+SELECT pg_temp.allowed(format($$SELECT public.revoke_inventory_location_labels('7b100000-0000-4000-8000-000000000101', %L)$$,
+  pg_temp.loc('cabinet')));
+SELECT pg_temp.allowed(format($$SELECT public.replace_inventory_location_labels('7b100000-0000-4000-8000-000000000101', %L)$$,
+  pg_temp.loc('cabinet')));
 -- Direct writes, as the item and category forms would send them.
 SELECT pg_temp.expect_error($$INSERT INTO public.inventory_items (organization_id, name, unit, quantity)
   VALUES ('7b100000-0000-4000-8000-000000000101', 'Admin Item', 'each', 0)$$, 'row-level security');

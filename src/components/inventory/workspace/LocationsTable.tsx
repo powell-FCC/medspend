@@ -27,6 +27,7 @@ const gridMinWidth = "md:min-w-[57.75rem]";
 export function LocationsTable({
   locations,
   canManage,
+  pathOf = (_, name) => name,
   now,
   onRename,
   onArchive,
@@ -34,6 +35,8 @@ export function LocationsTable({
 }: {
   locations: WorkspaceLocation[];
   canManage: boolean;
+  // Where a location sits, "First Team ATR › Cabinet A"; the rows are ordered by it.
+  pathOf?: (locationId: string, name: string) => string;
   now?: Date;
   onRename?: (location: WorkspaceLocation) => void;
   onArchive?: (location: WorkspaceLocation) => void;
@@ -44,6 +47,16 @@ export function LocationsTable({
       <div className="rounded-xl border border-dashed bg-card px-6 py-12 text-center text-sm text-muted-foreground">
         No locations match this filter.
       </div>
+    );
+  // Unassigned first, then active before archived, each in path order.
+  const group = (location: WorkspaceLocation) =>
+    location.kind === "unassigned" ? 0 : location.active ? 1 : 2;
+  const ordered = locations
+    .map((location) => ({ location, path: pathOf(location.id, location.name) }))
+    .sort(
+      (a, b) =>
+        group(a.location) - group(b.location) ||
+        a.path.localeCompare(b.path, undefined, { numeric: true, sensitivity: "base" }),
     );
   return (
     <div
@@ -68,7 +81,7 @@ export function LocationsTable({
           <span />
         </div>
         <ul className="divide-y">
-          {locations.map((location) =>
+          {ordered.map(({ location, path }) =>
             location.kind === "unassigned" ? (
               <li
                 key={location.id}
@@ -97,6 +110,7 @@ export function LocationsTable({
               <StorageRow
                 key={location.id}
                 location={location}
+                path={path}
                 canManage={canManage}
                 now={now}
                 onRename={onRename}
@@ -122,6 +136,7 @@ function Stat({ label, children }: { label: string; children: React.ReactNode })
 
 function StorageRow({
   location,
+  path,
   canManage,
   now,
   onRename,
@@ -129,6 +144,7 @@ function StorageRow({
   onRestore,
 }: {
   location: WorkspaceLocation;
+  path: string;
   canManage: boolean;
   now?: Date;
   onRename?: (location: WorkspaceLocation) => void;
@@ -145,7 +161,7 @@ function StorageRow({
           params={{ locationId: location.id }}
           className={`break-words font-medium hover:underline ${location.active ? "" : "text-muted-foreground"}`}
         >
-          {location.name}
+          {path}
         </Link>
         <span className="md:hidden">
           <Badge variant={location.active ? "outline" : "secondary"}>

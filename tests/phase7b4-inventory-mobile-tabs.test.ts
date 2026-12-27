@@ -106,7 +106,7 @@ const classesOf = (html: string, marker: RegExp) => {
   return new Set((match[0].match(/class="([^"]*)"/)?.[1] ?? "").split(/\s+/));
 };
 
-test("the full Inventory page keeps its five-tab strip inside a width-limited scroller", () => {
+test("the full Inventory page keeps its tab strip inside a width-limited scroller", () => {
   const html = renderPage("overview", "owner");
   // The real page shell rendered: container, heading, tabs and the Overview panel.
   assert.match(html, /<div class="mx-auto max-w-7xl px-5 py-8 sm:px-8" data-page="inventory">/);
@@ -133,7 +133,7 @@ test("the full Inventory page keeps its five-tab strip inside a width-limited sc
   );
   assert.ok(tablist, "the tab list is the scroller's direct child");
 
-  // One row of five readable tabs, in order, unabbreviated.
+  // One row of readable tabs, in order, unabbreviated.
   const start = html.indexOf('data-testid="inventory-tabs-scroller"');
   const strip = html.slice(start, html.indexOf("</div>", html.indexOf('role="tablist"', start)));
   const tabs = [...strip.matchAll(/<button[^>]*role="tab"[^>]*>([^<]*)<\/button>/g)].map(
@@ -146,6 +146,7 @@ test("the full Inventory page keeps its five-tab strip inside a width-limited sc
     "Replenishment",
     "Counts",
     "Review",
+    "Item requests",
     "Activity",
   ]);
   assert.match(
@@ -164,6 +165,7 @@ test("the active tab keeps its state and styling for every tab, owner and admin 
       "replenishment",
       "counts",
       "review",
+      "requests",
       "activity",
     ]) {
       const html = renderPage(tab, role);

@@ -1,4 +1,5 @@
-import { Archive, ArchiveRestore, Lock, Pencil } from "lucide-react";
+import { Link } from "@tanstack/react-router";
+import { Archive, ArchiveRestore, Lock, Pencil, Smartphone } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -12,6 +13,7 @@ import { ReadOnlyBadge } from "./ReadOnlyBadge";
 
 export function LocationHeader({
   location,
+  path,
   canManage,
   now,
   onRename,
@@ -19,6 +21,7 @@ export function LocationHeader({
   onRestore,
 }: {
   location: WorkspaceLocationDetail;
+  path?: string;
   canManage: boolean;
   now?: Date;
   onRename?: () => void;
@@ -46,6 +49,11 @@ export function LocationHeader({
             </Badge>
             {!canManage && <ReadOnlyBadge />}
           </div>
+          {path && path !== location.name && (
+            <p className="mt-1 break-words text-sm font-medium" data-testid="location-path">
+              {path}
+            </p>
+          )}
           <p className="mt-2 text-sm text-muted-foreground">
             {storage
               ? location.description || "A physical place stock is kept."
@@ -54,6 +62,12 @@ export function LocationHeader({
         </div>
         {canManage && storage && (
           <div className="flex flex-wrap gap-2">
+            <Button variant="outline" asChild>
+              <Link to="/inventory/l/$locationId" params={{ locationId: location.id }}>
+                <Smartphone className="mr-2 h-4 w-4" />
+                Open in Cabinets
+              </Link>
+            </Button>
             <Button variant="outline" onClick={onRename}>
               <Pencil className="mr-2 h-4 w-4" />
               Rename
@@ -78,7 +92,9 @@ export function LocationHeader({
         )}
       </div>
       {canManage && storage && location.active && !archive.allowed && (
-        <p className="text-xs text-muted-foreground">{archive.reason}</p>
+        <p className="text-xs text-muted-foreground">
+          {archive.reason} Or open it in Cabinets to remove it and move everything at once.
+        </p>
       )}
       <dl className="grid gap-3 rounded-xl border bg-card p-4 text-sm sm:grid-cols-2 lg:grid-cols-4">
         <Fact label="Items stocked">

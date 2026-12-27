@@ -20,9 +20,10 @@ export const Route = createFileRoute("/_authenticated")({
   ),
 });
 
-// /count (physical inventory counts) belongs to every role: owners and admins count too.
+// /count (Scan) and the Cabinets pages (/inventory/l, /inventory/put-away) belong to every
+// role. /inventory itself, the Admin workspace, stays with owners and admins (Phase 7G.1).
 const ADMIN_ROUTES = ["/budget-purchasing", "/budget", "/dashboard", "/inventory", "/upload", "/purchases", "/invoices", "/products", "/catalog-vendors", "/vendors", "/supply-requests", "/settings", "/count"];
-const STAFF_ROUTES = ["/staff", "/profile", "/count"];
+const STAFF_ROUTES = ["/staff", "/profile", "/count", "/inventory/l", "/inventory/put-away"];
 
 function isAdminPath(p: string) {
   return ADMIN_ROUTES.some((r) => p === r || p.startsWith(r + "/"));
@@ -63,7 +64,7 @@ function ShellSwitcher() {
     if (isAdmin && pathname.startsWith("/staff")) {
       navigate({ to: "/dashboard", replace: true });
     } else if (!isAdmin && isAdminPath(pathname) && !isStaffPath(pathname)) {
-      // Paths in both lists (/count) belong to staff too: never bounce them to /staff.
+      // Paths in both lists (/count, Cabinets) belong to staff too: never bounce them to /staff.
       navigate({ to: "/staff", replace: true });
     } else if (pathname === "/onboarding" && memberships.length > 0) {
       navigate({ to: isAdmin ? "/dashboard" : "/staff", replace: true });

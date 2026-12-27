@@ -14,6 +14,7 @@ import {
   Building,
   LibraryBig,
   Link2,
+  Warehouse,
 } from "lucide-react";
 import { useActiveOrg } from "@/hooks/use-active-org";
 import { supabase } from "@/integrations/supabase/client";
@@ -23,6 +24,8 @@ const nav = [
   { to: "/budget-purchasing", label: "Budget & Purchasing", icon: Wallet },
   // Owners manage inventory; admins read it (Phase 7B.1). Upload and Invoices stay owner-only.
   { to: "/inventory", label: "Inventory", icon: Package },
+  // Phase 7G.1: the same phone-first Cabinets pages Staff use.
+  { to: "/inventory/l", label: "Cabinets", icon: Warehouse },
   { to: "/purchases", label: "Orders", icon: ShoppingCart },
   { to: "/vendors", label: "Vendors", icon: Building2 },
   { to: "/products", label: "Catalog", icon: LibraryBig },
@@ -32,6 +35,16 @@ const nav = [
   { to: "/supply-requests", label: "Supply Requests", icon: Users },
   { to: "/settings", label: "Settings", icon: Settings },
 ] as const;
+
+// Cabinets lives under /inventory, so Inventory must not light up for it as well.
+const cabinetPaths = ["/inventory/l", "/inventory/put-away"];
+const under = (pathname: string, path: string) =>
+  pathname === path || pathname.startsWith(`${path}/`);
+function isActiveLink(to: string, pathname: string) {
+  const inCabinets = cabinetPaths.some((path) => under(pathname, path));
+  if (to === "/inventory/l") return inCabinets;
+  return under(pathname, to) && !(to === "/inventory" && inCabinets);
+}
 
 export function AdminAppShell({ children }: { children: ReactNode }) {
   const { active, memberships, setActiveOrgId } = useActiveOrg();
@@ -73,7 +86,7 @@ export function AdminAppShell({ children }: { children: ReactNode }) {
           {nav
             .filter((item) => !("ownerOnly" in item) || active?.role === "owner")
             .map(({ to, label, icon: Icon }) => {
-              const activeLink = pathname === to || pathname.startsWith(to + "/");
+              const activeLink = isActiveLink(to, pathname);
               return (
                 <Link
                   key={to}
@@ -110,7 +123,7 @@ export function AdminAppShell({ children }: { children: ReactNode }) {
             {nav
               .filter((item) => !("ownerOnly" in item) || active?.role === "owner")
               .map(({ to, label, icon: Icon }) => {
-                const activeLink = pathname === to || pathname.startsWith(to + "/");
+                const activeLink = isActiveLink(to, pathname);
                 return (
                   <Link
                     key={to}

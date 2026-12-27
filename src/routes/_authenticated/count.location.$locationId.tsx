@@ -1,18 +1,12 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { useActiveOrg } from "@/hooks/use-active-org";
-import { CountLocationView } from "@/components/count/CountLocationView";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
+// Phase 7G.1: counting lives under the location. Old links and bookmarks land there.
 export const Route = createFileRoute("/_authenticated/count/location/$locationId")({
-  head: () => ({
-    meta: [{ title: "Inventory count — MedSpend" }, { name: "robots", content: "noindex" }],
-  }),
-  component: CountChosenLocation,
+  beforeLoad: ({ params }) => {
+    throw redirect({
+      to: "/inventory/l/$locationId/count",
+      params: { locationId: params.locationId },
+      replace: true,
+    });
+  },
 });
-
-// A location chosen from the list on /count, in the active organization.
-function CountChosenLocation() {
-  const { locationId } = Route.useParams();
-  const { active } = useActiveOrg();
-  if (!active) return null;
-  return <CountLocationView organizationId={active.organizationId} locationId={locationId} />;
-}

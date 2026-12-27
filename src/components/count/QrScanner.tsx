@@ -2,7 +2,13 @@ import { Camera, CameraOff, Loader2, QrCode, Smartphone } from "lucide-react";
 import type { RefObject } from "react";
 
 export type ScannerState =
-  "idle" | "starting" | "scanning" | "denied" | "unsupported" | "unavailable" | "error";
+  | "idle"
+  | "starting"
+  | "scanning"
+  | "denied"
+  | "unsupported"
+  | "unavailable"
+  | "error";
 
 // The printed label works with the phone's ordinary camera: this is always the way out of
 // a scanner that can't run.
@@ -18,7 +24,7 @@ export function PhoneCameraHelp() {
       </p>
       <ol className="mt-2 list-decimal space-y-1 pl-5 text-sm text-[#4d5b6c]">
         <li>Open the Camera app and point it at the location's QR label.</li>
-        <li>Tap the link that appears. It opens that location's count here.</li>
+        <li>Tap the link that appears. It shows what's inside.</li>
       </ol>
     </div>
   );
@@ -115,12 +121,12 @@ export function QrScannerView({
             ) : (
               <>
                 <p className="max-w-xs text-sm text-white/85">
-                  Point your camera at the QR label on a storage location.
+                  Point your camera at the QR label on a cabinet, shelf or bag.
                 </p>
                 <button
                   type="button"
                   onClick={onStart}
-                  className="inline-flex min-h-12 items-center gap-2 rounded-2xl bg-[#d95700] px-5 font-semibold text-white active:bg-[#bf4c00]"
+                  className="inline-flex min-h-12 items-center gap-2 rounded-2xl bg-[#b94c00] px-5 font-semibold text-white active:bg-[#9c4000]"
                 >
                   <Camera className="size-5" aria-hidden="true" />
                   Start camera

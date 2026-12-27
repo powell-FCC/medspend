@@ -22,7 +22,7 @@ import type { WorkspaceItem } from "@/types/inventory-workspace";
 import { inventoryStatusTones } from "./status-tones";
 
 // Items with their organization quantity and where it is. Owners get the row actions;
-// admins (canManage false) get the same rows with none.
+// admins (canManage false) only move stock, from the placement column.
 export function InventoryTable({
   items,
   canManage,
@@ -93,7 +93,7 @@ export function InventoryTable({
                 <TableCell>{item.category || "—"}</TableCell>
                 <TableCell>{item.vendorName || "—"}</TableCell>
                 <TableCell>
-                  {canManage && onLocations ? (
+                  {onLocations ? (
                     <button
                       type="button"
                       className="text-left"

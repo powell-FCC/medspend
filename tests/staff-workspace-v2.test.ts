@@ -663,13 +663,9 @@ test("staff routes reach no admin mutation, budget, purchasing or QR feature", (
       /decideSupplyRequestFn|updateRequestStatusFn|releaseSupplyRequestCommitmentFn|getSupplyRequestBudgetImpactFn|listOrgRequestsFn|getAdminSupplyRequestDashboardFn/,
       path,
     );
-    // Phase 7A.2: the Workspace links to Scan Inventory QR (/count); no camera, scanner or
+    // Phase 7A.2: the Workspace links to Scan (/count); no camera, scanner or
     // inventory adjustment code lives in the staff routes themselves.
-    assert.doesNotMatch(
-      source.replace(/Scan Inventory QR/g, ""),
-      /\bQR\b|camera|getUserMedia|inventory adjustment/i,
-      path,
-    );
+    assert.doesNotMatch(source, /\bQR\b|camera|getUserMedia|inventory adjustment/i, path);
     assert.doesNotMatch(source, /Needs attention/i, path);
   }
 });
@@ -722,8 +718,11 @@ test("the authenticated layout still sends owners and admins away from staff rou
     layout,
     /if \(isAdmin && pathname\.startsWith\("\/staff"\)\) \{\s+navigate\(\{ to: "\/dashboard", replace: true \}\);/,
   );
-  // Phase 7A.2 adds /count, which every role may open; nothing else joins the staff routes.
-  assert.match(layout, /const STAFF_ROUTES = \["\/staff", "\/profile", "\/count"\];/);
+  // Phase 7A.2 adds /count, which every role may open; 7G.1 adds Cabinets and Put away.
+  assert.match(
+    layout,
+    /const STAFF_ROUTES = \["\/staff", "\/profile", "\/count", "\/inventory\/l", "\/inventory\/put-away"\];/,
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -836,10 +835,10 @@ test("staff workspace renders the request action, my requests and usual items", 
   assert.match(html, /Recent/);
   assert.match(html, /aria-label="Add Quick 1"/);
   assert.doesNotMatch(html, /Needs attention/i);
-  // Phase 7A.2: the Scan Inventory QR action sits right after Request Supplies.
-  assert.match(html, /Scan Inventory QR/);
-  assert.ok(html.indexOf("Request Supplies") < html.indexOf("Scan Inventory QR"));
-  assert.ok(html.indexOf("Scan Inventory QR") < html.indexOf("My Requests"));
+  // Phase 7A.2: the scan action sits right after Request Supplies.
+  assert.match(html, /Scan a cabinet/);
+  assert.ok(html.indexOf("Request Supplies") < html.indexOf("Scan a cabinet"));
+  assert.ok(html.indexOf("Scan a cabinet") < html.indexOf("My Requests"));
 });
 
 test("workspace loading, error and first-time empty states are visible", () => {
@@ -1051,7 +1050,7 @@ test("the staff shell keeps a review action docked above the navigation when the
   // Items added from the workspace live in the shell's own provider.
   const source = read("src/components/app/StaffAppShell.tsx");
   assert.match(source, /<StaffCartProvider key=\{active\?\.organizationId \?\? "none"\}>/);
-  assert.match(source, /items\.length > 0 && pathname !== "\/staff\/request"/);
+  assert.match(source, /items\.length > 0 &&\s+pathname !== "\/staff\/request" &&/);
   const bar = read("src/components/staff/StaffCartList.tsx");
   assert.match(bar, /bottom-\[calc\(4rem\+env\(safe-area-inset-bottom\)\)\]/);
   assert.match(bar, /Review request/);

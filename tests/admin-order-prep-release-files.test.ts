@@ -15,12 +15,14 @@ const select = fingerprint.slice(fingerprint.indexOf("SELECT section, key, value
 const topLevel = (sql: string) =>
   sql.replace(/--[^\n]*/g, "").replace(/(\$[a-z_]*\$)[\s\S]*?\1/g, "$$body$$");
 
-test("the guard migration is the newest, after the client-TRUNCATE release", () => {
+test("the guard migration directly follows the client-TRUNCATE release", () => {
   const migrations = readdirSync(new URL("../supabase/migrations/", import.meta.url))
     .filter((name) => name.endsWith(".sql"))
     .sort();
-  assert.equal(migrations.at(-1), MIGRATION);
-  assert.equal(migrations.at(-2), "20261210120000_security_revoke_client_truncate.sql");
+  assert.equal(
+    migrations[migrations.indexOf(MIGRATION) - 1],
+    "20261210120000_security_revoke_client_truncate.sql",
+  );
 });
 
 test("the migration only adds triggers and replaces one function, and writes no row", () => {

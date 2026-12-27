@@ -121,11 +121,23 @@ const noop = async () => {
 // ---------------------------------------------------------------------------------------
 // Pure workspace rules.
 // ---------------------------------------------------------------------------------------
-test("owners manage and admins read; staff and others get nothing", () => {
-  assert.deepEqual(inventoryWorkspaceAccess("owner"), { canRead: true, canManage: true });
-  assert.deepEqual(inventoryWorkspaceAccess("admin"), { canRead: true, canManage: false });
+test("owners manage, admins operate; staff and others get nothing", () => {
+  assert.deepEqual(inventoryWorkspaceAccess("owner"), {
+    canRead: true,
+    canOperate: true,
+    canManage: true,
+  });
+  assert.deepEqual(inventoryWorkspaceAccess("admin"), {
+    canRead: true,
+    canOperate: true,
+    canManage: false,
+  });
   for (const role of ["staff", undefined, "", "Owner"])
-    assert.deepEqual(inventoryWorkspaceAccess(role), { canRead: false, canManage: false });
+    assert.deepEqual(inventoryWorkspaceAccess(role), {
+      canRead: false,
+      canOperate: false,
+      canManage: false,
+    });
 });
 
 test("count state is factual: never counted, nothing to count, or an age; no cadence words", () => {
@@ -419,7 +431,7 @@ test("routes: /inventory tabs in the query string and a location detail route", 
   assert.match(
     index,
     // Phase 7B.2 added Counts, 7B.3 Activity, and 7B.4 Overview, which /inventory now opens on.
-    /z\s*\.enum\(\["overview", "items", "locations", "replenishment", "counts", "review", "activity"\]\)\s*\.catch\("overview"\)\s*\.default\("overview"\)/,
+    /z\s*\.enum\(\[\s*"overview",\s*"items",\s*"locations",\s*"replenishment",\s*"counts",\s*"review",\s*"requests",\s*"activity",?\s*\]\)\s*\.catch\("overview"\)\s*\.default\("overview"\)/,
   );
   const detail = read("src/routes/_authenticated/inventory.locations.$locationId.tsx");
   assert.match(detail, /createFileRoute\("\/_authenticated\/inventory\/locations\/\$locationId"\)/);
@@ -427,10 +439,13 @@ test("routes: /inventory tabs in the query string and a location detail route", 
   const tree = read("src/routeTree.gen.ts");
   for (const path of ["/inventory/", "/inventory/locations/$locationId"])
     assert.ok(tree.includes(`'${path}'`) || tree.includes(`"${path}"`), path);
-  // The layout gate is unchanged: /inventory is an admin-shell path, so staff are redirected.
+  // /inventory is an admin-shell path, so staff are redirected; 7G.1 opened only Cabinets.
   const gate = read("src/routes/_authenticated/route.tsx");
   assert.match(gate, /const ADMIN_ROUTES = \[[^\]]*"\/inventory"/);
-  assert.match(gate, /const STAFF_ROUTES = \["\/staff", "\/profile", "\/count"\];/);
+  assert.match(
+    gate,
+    /const STAFF_ROUTES = \["\/staff", "\/profile", "\/count", "\/inventory\/l", "\/inventory\/put-away"\];/,
+  );
 });
 
 test("navigation exposes Inventory to admins and nothing else that was owner-only", () => {
@@ -463,50 +478,52 @@ test("workspace reads go only through the owner+admin functions; no full-organiz
   );
 });
 
-test("every inventory mutation server function checks the owner before its database call", () => {
+test("every inventory mutation server function checks the role before its database call", () => {
+  const body = (source: string, name: string) => {
+    const start = source.indexOf(`export const ${name} =`);
+    assert.ok(start >= 0, name);
+    const next = source.indexOf("export const ", start + 10);
+    return source.slice(start, next < 0 ? undefined : next);
+  };
   const legacy = read("src/lib/inventory.functions.ts");
   const count = read("src/lib/inventory-count.functions.ts");
-  const handlers = (source: string, names: string[]) =>
-    names.map((name) => {
-      const start = source.indexOf(`export const ${name} =`);
-      assert.ok(start >= 0, name);
-      const next = source.indexOf("export const ", start + 10);
-      return [name, source.slice(start, next < 0 ? undefined : next)] as const;
-    });
-  for (const [name, body] of [
-    ...handlers(legacy, [
-      "saveInventoryItemFn",
-      "adjustInventoryQuantityFn",
-      "setInventoryItemActiveFn",
-      "saveInventoryCategoryFn",
-      "deleteInventoryCategoryFn",
-      "createInventoryLocationFn",
-      "updateInventoryLocationFn",
-      "setInventoryLocationActiveFn",
-      "moveInventoryStockFn",
-    ]),
-    ...handlers(count, [
-      "issueLocationLabelFn",
-      "revokeLocationLabelsFn",
-      "replaceLocationLabelsFn",
-    ]),
-  ]) {
-    const check = body.indexOf(
-      "await assertOwner(context.supabase, context.userId, data.organizationId);",
+  // Phase 7G.1: items, quantities and categories stay with owners; moving stock and replacing
+  // labels are for admins too; every member may set up and label locations.
+  const expected: [string, string, "Owner" | "Admin" | "Member"][] = [
+    [legacy, "saveInventoryItemFn", "Owner"],
+    [legacy, "adjustInventoryQuantityFn", "Owner"],
+    [legacy, "setInventoryItemActiveFn", "Owner"],
+    [legacy, "saveInventoryCategoryFn", "Owner"],
+    [legacy, "deleteInventoryCategoryFn", "Owner"],
+    [legacy, "moveInventoryStockFn", "Admin"],
+    [legacy, "updateInventoryLocationFn", "Member"],
+    [legacy, "setInventoryLocationActiveFn", "Member"],
+    [count, "issueLocationLabelFn", "Member"],
+    [count, "revokeLocationLabelsFn", "Admin"],
+    [count, "replaceLocationLabelsFn", "Admin"],
+  ];
+  for (const [source, name, role] of expected) {
+    const text = body(source, name);
+    const names =
+      role === "Owner" ? "(?:assertOwner|assertInventoryOwner)" : `assertInventory${role}`;
+    const check = text.search(
+      new RegExp(
+        `await ${names}\\(context\\.supabase, context\\.userId, data\\.organizationId\\);`,
+      ),
     );
-    assert.ok(check > 0, `${name} checks the owner`);
+    assert.ok(check > 0, `${name} checks ${role}`);
     const call = Math.min(
       ...[
-        body.indexOf(".rpc("),
-        body.indexOf(".from("),
-        body.indexOf("replaceLocationLabels("),
+        text.indexOf(".rpc("),
+        text.indexOf(".from("),
+        text.indexOf("replaceLocationLabels("),
       ].filter((i) => i > 0),
     );
     assert.ok(call > check, `${name} checks before it writes`);
   }
   assert.match(
-    read("src/inventory/owner-access.ts"),
-    /if \(data\?\.role !== "owner"\) throw new Error\("Forbidden: owner access required"\);/,
+    read("src/inventory/access.ts"),
+    /throw new Error\("Forbidden: owner access required"\);/,
   );
   assert.doesNotMatch(
     count,

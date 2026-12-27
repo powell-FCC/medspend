@@ -29,9 +29,9 @@ export const Route = createFileRoute("/_authenticated/staff/")({
 const WORKSPACE_OPEN_REQUESTS = 3;
 
 // Staff Workspace: an action workspace, not a dashboard. Top to bottom it answers
-// "anything ready for me?", "what do I need?", "what's on this shelf?" (Scan Inventory QR),
+// "anything ready for me?", "what do I need?", "what's on this shelf?" (Scan a cabinet),
 // "what have I requested?" and "what do I usually ask for?". It shows no inventory data:
-// counting happens on /count.
+// that is on Scan and Cabinets.
 function StaffHome() {
   const { active } = useActiveOrg();
   const { user } = useAuth();
@@ -121,10 +121,8 @@ function StaffHome() {
           <ScanLine className="size-5 text-[#d95700]" aria-hidden="true" />
         </span>
         <span className="min-w-0 flex-1">
-          <span className="block font-semibold text-[#071d38]">Scan Inventory QR</span>
-          <span className="block text-sm text-[#697687]">
-            Count what's on a shelf, cabinet or cart.
-          </span>
+          <span className="block font-semibold text-[#071d38]">Scan a cabinet</span>
+          <span className="block text-sm text-[#697687]">See what's inside and count it.</span>
         </span>
         <ChevronRight className="size-5 shrink-0 text-[#9aa5b1]" aria-hidden="true" />
       </Link>

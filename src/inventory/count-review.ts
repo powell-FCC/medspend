@@ -1,9 +1,9 @@
 // Phase 7G.4 count review: what the review queue shows and how a decision is described.
-// count-review-v1 holds a count line for an administrator when any rule fires; these labels
+// count-review-v2 (v1 plus rule U, Phase 7G.1) holds a count line for an administrator when any rule fires; these labels
 // explain each rule in plain words. The database is the only place the rule is decided.
 import type { CountReviewRuleCode } from "@/inventory/count";
 
-export const COUNT_REVIEW_RULE_VERSION = "count-review-v1";
+export const COUNT_REVIEW_RULE_VERSION = "count-review-v2";
 
 export const COUNT_REVIEW_RULES: Record<CountReviewRuleCode, string> = {
   L1: "Loss of 3 or more",
@@ -13,11 +13,26 @@ export const COUNT_REVIEW_RULES: Record<CountReviewRuleCode, string> = {
   O: "Stock found where the system had none",
   CL: "Losses of 3 or more here in 30 days",
   CG: "Gains of 3 or more here in 30 days",
+  U: "Some of this item is still in Unassigned",
 };
 
 export function countReviewRuleLabel(code: string): string {
   return COUNT_REVIEW_RULES[code as CountReviewRuleCode] ?? code;
 }
+
+// What a counter sees instead (Staff wording, spec §17.2). Never a rule code.
+const STAFF_COUNT_REASONS: Record<CountReviewRuleCode, string> = {
+  L1: "3 or more missing",
+  L2: "many fewer than expected",
+  Z: "none left",
+  G: "3 or more extra",
+  O: "none was expected here",
+  CL: "this keeps running short here",
+  CG: "extra keeps turning up here",
+  U: "some of this item has not been put away yet",
+};
+export const staffCountReason = (code: string) =>
+  STAFF_COUNT_REASONS[code as CountReviewRuleCode] ?? "a large difference";
 
 export interface CountReviewMovement {
   kind: "adjustment" | "transfer_in" | "transfer_out";
@@ -149,6 +164,19 @@ export function approvalPlan(rows: CountReviewQueueRow[]): ApprovalPlan {
   return { kind: "exceptional" };
 }
 
+// Phase 7G.1 (G1-D9): the gain may be stock that is still in Unassigned. The default is to put
+// it away and recount; only stock that is genuinely extra is approved as additional, with a
+// reason. Someone else must do it, except for the only administrator (flagged as an exception).
+export const mayBeUnassignedStock = (row: Pick<CountReviewQueueRow, "ruleCodes">) =>
+  row.ruleCodes.includes("U");
+
+export type AdditionalStockPlan = { allowed: true; exceptional: boolean } | { allowed: false };
+export function additionalStockPlan(row: CountReviewQueueRow): AdditionalStockPlan {
+  if (!mayBeUnassignedStock(row)) return { allowed: false };
+  if (!row.isOwnSubmission) return { allowed: true, exceptional: false };
+  return row.exceptionEligible ? { allowed: true, exceptional: true } : { allowed: false };
+}
+
 export function exceptionalReasonError(reason: string): string | null {
   const text = reason.trim();
   if (text.length < EXCEPTIONAL_REASON_MIN)
@@ -173,7 +201,8 @@ export function reviewErrorKind(message: string): ReviewErrorKind {
   if (message.includes("no longer awaiting review") || message.includes("not awaiting review"))
     return "already_decided";
   if (message.includes("changed since you opened the review")) return "stock_changed";
-  if (message.includes("Recount needed")) return "recount_needed";
+  if (message.includes("Recount needed") || message.includes("still in Unassigned"))
+    return "recount_needed";
   if (message.includes("Forbidden")) return "forbidden";
   return "other";
 }
@@ -185,9 +214,9 @@ export function newReviewRequestKey(): string {
 }
 
 export const myReviewStateLabel: Record<string, string> = {
-  pending: "Waiting for review",
-  approved: "Approved",
-  rejected: "Recount requested",
+  pending: "Waiting for an admin to check",
+  approved: "Accepted",
+  rejected: "Count again",
   superseded: "Replaced by a later count",
 };
 

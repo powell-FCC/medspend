@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Ban, Loader2, Printer, QrCode, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { countLabelUrl } from "@/inventory/count";
-import { printableLabelHtml, qrLabelSvg } from "@/inventory/labels";
+import { printableLabelHtml, printHtml, qrLabelSvg } from "@/inventory/labels";
 import {
   formatWorkspaceDate,
   replaceFailureMessage,
@@ -21,7 +21,7 @@ type Confirm = "replace" | "revoke";
 //   Replace labels: every active label stops working and exactly one new label is issued,
 //     in one database transaction.
 //   Revoke labels: every active label stops working and nothing is issued.
-// Owners only see the controls; admins see the facts.
+// Issuing is open to every member; replacing and revoking are for owners and admins.
 export function LocationLabelsPanel({
   location,
   canManage,
@@ -96,22 +96,7 @@ export function LocationLabelsPanel({
   }
 
   function print() {
-    if (!issued) return;
-    const frame = document.createElement("iframe");
-    frame.setAttribute("aria-hidden", "true");
-    frame.style.cssText = "position:fixed;width:0;height:0;border:0;right:0;bottom:0";
-    document.body.appendChild(frame);
-    const doc = frame.contentWindow?.document;
-    if (!doc || !frame.contentWindow) {
-      frame.remove();
-      return;
-    }
-    doc.open();
-    doc.write(printableLabelHtml(location.name, issued.svg));
-    doc.close();
-    frame.contentWindow.focus();
-    frame.contentWindow.print();
-    window.setTimeout(() => frame.remove(), 1000);
+    if (issued) printHtml(printableLabelHtml(location.name, issued.svg));
   }
 
   return (
@@ -121,8 +106,8 @@ export function LocationLabelsPanel({
           QR labels
         </h2>
         <p className="mt-1 text-sm text-muted-foreground">
-          Staff scan a label with their phone camera to count this location. A label only identifies
-          the location; it works only for signed-in members of your organization.
+          Staff scan a label with their phone camera to see what is inside and count it. A label
+          only identifies the location; it works only for signed-in members of your organization.
         </p>
       </div>
       <dl

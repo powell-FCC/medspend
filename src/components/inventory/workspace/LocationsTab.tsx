@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { MapPin, Plus } from "lucide-react";
@@ -7,6 +7,15 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { listWorkspaceLocationsFn } from "@/lib/inventory-workspace.functions";
 import { workspaceQueryKey } from "@/inventory/workspace";
+import {
+  LOCATION_TYPES,
+  locationTypeLabel,
+  newRequestKey,
+  nextLocationName,
+  parentChoices,
+  type LocationNode,
+  type LocationType,
+} from "@/inventory/staff-locations";
 import type {
   InventoryWorkspaceStatusFilter,
   WorkspaceLocation,
@@ -14,6 +23,7 @@ import type {
 import { LocationManageDialogs, type LocationManageAction } from "./LocationManageDialogs";
 import { LocationsTable } from "./LocationsTable";
 import { useLocationOwnerActions } from "./useLocationOwnerActions";
+import { useLocationPaths } from "./useLocationPaths";
 
 const filters: Array<{ value: InventoryWorkspaceStatusFilter; label: string }> = [
   { value: "active", label: "Active" },
@@ -33,6 +43,7 @@ export function LocationsTab({
   const [error, setError] = useState("");
   const list = useServerFn(listWorkspaceLocationsFn);
   const actions = useLocationOwnerActions(organizationId);
+  const { nodes, pathOf } = useLocationPaths(organizationId);
   const locations = useQuery({
     queryKey: [...workspaceQueryKey(organizationId), "locations", status],
     queryFn: () => list({ data: { organizationId, status } }),
@@ -74,7 +85,7 @@ export function LocationsTab({
           ))}
         </div>
       </div>
-      {canManage && <AddLocationForm onCreate={actions.create} />}
+      {canManage && <AddLocationForm nodes={nodes} onCreate={actions.create} />}
       {error && (
         <p role="alert" className="mt-3 text-sm text-destructive">
           {error}
@@ -96,6 +107,7 @@ export function LocationsTab({
           <LocationsTable
             locations={locations.data.locations}
             canManage={canManage}
+            pathOf={pathOf}
             onRename={(location) => setManage({ kind: "rename", location })}
             onArchive={(location) => setManage({ kind: "archive", location })}
             onRestore={(location) => void restore(location)}
@@ -117,26 +129,57 @@ export function LocationsTab({
   );
 }
 
-function AddLocationForm({ onCreate }: { onCreate: (name: string) => Promise<void> }) {
+function AddLocationForm({
+  nodes,
+  onCreate,
+}: {
+  nodes: LocationNode[];
+  onCreate: ReturnType<typeof useLocationOwnerActions>["create"];
+}) {
   const [name, setName] = useState("");
+  const [type, setType] = useState<LocationType>("cabinet");
+  const [parentId, setParentId] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const key = useRef(newRequestKey("location"));
+  const parents = parentChoices(nodes, null).sort((a, b) =>
+    a.path.localeCompare(b.path, undefined, { numeric: true }),
+  );
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     if (saving) return;
     setSaving(true);
     setError("");
     try {
-      await onCreate(name.trim());
-      setName("");
+      await onCreate({
+        name: name.trim(),
+        locationType: type,
+        parentId: parentId || null,
+        requestKey: key.current,
+      });
+      key.current = newRequestKey("location");
+      setName(nextLocationName(name));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not add the location.");
     } finally {
       setSaving(false);
     }
   }
+  const selectClass = "h-10 min-w-0 rounded-md border bg-background px-3 text-sm";
   return (
-    <form onSubmit={submit} className="mt-4 flex flex-col gap-2 sm:flex-row">
+    <form onSubmit={submit} className="mt-4 flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+      <select
+        aria-label="New location type"
+        value={type}
+        onChange={(e) => setType(e.target.value as LocationType)}
+        className={selectClass}
+      >
+        {LOCATION_TYPES.map((value) => (
+          <option key={value} value={value}>
+            {value === "other" ? "Other" : locationTypeLabel(value)}
+          </option>
+        ))}
+      </select>
       <Input
         aria-label="New location name"
         placeholder="e.g. Training Room Cabinet A"
@@ -144,8 +187,21 @@ function AddLocationForm({ onCreate }: { onCreate: (name: string) => Promise<voi
         value={name}
         onChange={(e) => setName(e.target.value)}
         required
-        className="h-10 sm:max-w-sm"
+        className="h-10 sm:max-w-sm sm:flex-1 sm:basis-56"
       />
+      <select
+        aria-label="Inside"
+        value={parentId}
+        onChange={(e) => setParentId(e.target.value)}
+        className={`${selectClass} sm:max-w-64`}
+      >
+        <option value="">Not inside another location</option>
+        {parents.map((node) => (
+          <option key={node.id} value={node.id}>
+            Inside {node.path}
+          </option>
+        ))}
+      </select>
       <Button disabled={saving || !name.trim()} className="h-10">
         <Plus className="mr-2 h-4 w-4" />
         {saving ? "Adding…" : "Add location"}

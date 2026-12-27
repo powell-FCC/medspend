@@ -3,9 +3,8 @@ import { useQuery } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { useEffect } from "react";
 import { useActiveOrg } from "@/hooks/use-active-org";
-import { availableLabel, labelUnavailableMessage } from "@/inventory/count";
+import { availableLabel, labelUnavailableMessage, removedLocation } from "@/inventory/count";
 import { resolveCountLabelFn } from "@/lib/inventory-count.functions";
-import { CountLocationView } from "@/components/count/CountLocationView";
 import { CountUnavailable } from "@/components/count/CountUnavailable";
 import { StaffListSkeleton } from "@/components/staff/StaffStates";
 
@@ -18,7 +17,8 @@ export const Route = createFileRoute("/_authenticated/count/$token")({
 
 // A scanned QR label. The server resolves the token only for active members of its
 // organization; this page then makes that organization active (the person is a member of
-// it) and opens the count. Everyone else sees the same generic message.
+// it) and opens what is inside the location, in place of itself. Everyone else sees the same
+// generic message.
 function CountLabel() {
   const { token } = Route.useParams();
   const navigate = useNavigate();
@@ -32,13 +32,20 @@ function CountLabel() {
     retry: false,
   });
   const resolved = availableLabel(resolution.data);
-  const member = resolved && memberships.some((m) => m.organizationId === resolved.organizationId);
+  // A removed location still opens for members: its page says so and offers to bring it back.
+  const place = resolved ?? removedLocation(resolution.data);
+  const member = place && memberships.some((m) => m.organizationId === place.organizationId);
 
   useEffect(() => {
-    if (resolved && member && active?.organizationId !== resolved.organizationId) {
-      setActiveOrgId(resolved.organizationId);
-    }
-  }, [resolved, member, active?.organizationId, setActiveOrgId]);
+    if (!place || !member) return;
+    if (active?.organizationId !== place.organizationId) setActiveOrgId(place.organizationId);
+    else
+      void navigate({
+        to: "/inventory/l/$locationId",
+        params: { locationId: place.locationId },
+        replace: true,
+      });
+  }, [place, member, active?.organizationId, setActiveOrgId, navigate]);
 
   const back = () =>
     navigate({ to: active?.role === "staff" || !active ? "/staff" : "/dashboard" });
@@ -54,14 +61,9 @@ function CountLabel() {
     );
   }
   if (!resolution.data) return null;
-  if (resolution.data.status !== "available" || !member) {
+  if (!place || !member) {
     const status = resolution.data.status === "available" ? "unavailable" : resolution.data.status;
     return <CountUnavailable message={labelUnavailableMessage(status)} onBack={back} />;
   }
-  if (!resolved || active?.organizationId !== resolved.organizationId) {
-    return <StaffListSkeleton label="Opening this inventory location" rows={3} />;
-  }
-  return (
-    <CountLocationView organizationId={resolved.organizationId} locationId={resolved.locationId} />
-  );
+  return <StaffListSkeleton label="Opening this inventory location" rows={3} />;
 }

@@ -143,7 +143,10 @@ BEGIN
   _location := public.create_inventory_location(_organization, 'Shelf ' || _code);
   PERFORM public.move_inventory_stock(_organization, _item, pg_temp.unassigned(_organization), _location, _placed, 'fx-in-' || _code);
   IF _quantity = 0 THEN
-    PERFORM public.move_inventory_stock(_organization, _item, _location, pg_temp.unassigned(_organization), 1, 'fx-out-' || _code);
+    -- Phase 7G.1: the unit goes to a separate shelf, not Unassigned, so rule U (count-review-v2)
+    -- does not fire on opening counts that test the count-review-v1 rules.
+    PERFORM public.move_inventory_stock(_organization, _item, _location,
+      public.create_inventory_location(_organization, 'Overflow ' || _code), 1, 'fx-out-' || _code);
   END IF;
   PERFORM pg_temp.put('item:' || _code, to_jsonb(_item));
   PERFORM pg_temp.put('loc:' || _code, to_jsonb(_location));
@@ -319,7 +322,7 @@ BEGIN
       format('%s outcome (%s)', _row.code, _evaluation->>'outcome'));
     PERFORM pg_temp.assert(pg_temp.codes(_line) = _row.codes,
       format('%s codes %s, expected %s', _row.code, pg_temp.codes(_line), _row.codes));
-    PERFORM pg_temp.assert(_evaluation->>'rule_version' = 'count-review-v1', _row.code || ' rule version');
+    PERFORM pg_temp.assert(_evaluation->>'rule_version' = 'count-review-v2', _row.code || ' rule version');
     PERFORM pg_temp.assert(_evaluation->>'counter_role' = 'staff', _row.code || ' counter role');
     PERFORM pg_temp.assert((_evaluation->>'system_quantity')::numeric = _row.s
       AND (_evaluation->>'counted_quantity')::numeric = _row.c::numeric
@@ -802,7 +805,7 @@ SELECT pg_temp.put('preview_state', pg_temp.state(pg_temp.u(101)));
 SET LOCAL ROLE authenticated;
 SELECT pg_temp.as_user(pg_temp.u(3));
 SELECT pg_temp.put('preview', public.preview_inventory_count(pg_temp.u(101), pg_temp.loc('PREVIEW'), pg_temp.lines('PREVIEW', '14')));
-SELECT pg_temp.assert(pg_temp.val('preview')->>'ruleVersion' = 'count-review-v1' AND NOT (pg_temp.val('preview')->>'stale')::boolean
+SELECT pg_temp.assert(pg_temp.val('preview')->>'ruleVersion' = 'count-review-v2' AND NOT (pg_temp.val('preview')->>'stale')::boolean
   AND (pg_temp.val('preview')->>'heldCount')::int = 1
   AND pg_temp.val('preview')->'items'->0->>'predictedOutcome' = 'held'
   AND pg_temp.val('preview')->'items'->0->'ruleCodes' = '["L1", "L2", "CL"]', 'preview predicts a hold');
@@ -833,7 +836,7 @@ SELECT pg_temp.put('note_row', pg_temp.queued(pg_temp.val('queue2'), pg_temp.l('
 SELECT pg_temp.assert(pg_temp.val('note_row')->>'counterNote' = 'Box was crushed on the shelf'
   AND pg_temp.val('note_row')->>'systemQuantity' = '20' AND pg_temp.val('note_row')->>'countedQuantity' = '14'
   AND pg_temp.val('note_row')->>'difference' = '-6' AND pg_temp.val('note_row')->'ruleCodes' = '["L1", "L2", "CL"]'
-  AND pg_temp.val('note_row')->>'ruleVersion' = 'count-review-v1'
+  AND pg_temp.val('note_row')->>'ruleVersion' = 'count-review-v2'
   AND pg_temp.val('note_row')->>'locationName' = 'Shelf NOTE'
   AND pg_temp.val('note_row')->>'countedBy' = pg_temp.u(3)::text AND pg_temp.val('note_row')->>'counterRole' = 'staff'
   AND NOT (pg_temp.val('note_row')->>'isOwnSubmission')::boolean AND NOT (pg_temp.val('note_row')->>'exceptionEligible')::boolean

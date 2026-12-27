@@ -1,10 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
-import {
-  createInventoryLocationFn,
-  setInventoryLocationActiveFn,
-  updateInventoryLocationFn,
-} from "@/lib/inventory.functions";
+import { setInventoryLocationActiveFn, updateInventoryLocationFn } from "@/lib/inventory.functions";
+import { createLocationFn } from "@/lib/inventory-locations.functions";
+import { cabinetsQueryKey, type LocationType } from "@/inventory/staff-locations";
 import {
   issueLocationLabelFn,
   replaceLocationLabelsFn,
@@ -13,26 +11,34 @@ import {
 import { workspaceQueryKey } from "@/inventory/workspace";
 import type { WorkspaceLocation } from "@/types/inventory-workspace";
 
-// Owner location and label mutations. Each server function re-checks the owner role and
-// each database function checks it again; the workspace only offers these to owners.
+// Location and label changes from the workspace (owners and admins since Phase 7G.1). Each
+// server function checks the role and each database function checks it again.
 export function useLocationOwnerActions(organizationId: string) {
   const queryClient = useQueryClient();
-  const create = useServerFn(createInventoryLocationFn);
+  const create = useServerFn(createLocationFn);
   const update = useServerFn(updateInventoryLocationFn);
   const setActive = useServerFn(setInventoryLocationActiveFn);
   const issue = useServerFn(issueLocationLabelFn);
   const revoke = useServerFn(revokeLocationLabelsFn);
   const replace = useServerFn(replaceLocationLabelsFn);
   const refresh = () =>
-    queryClient.invalidateQueries({ queryKey: workspaceQueryKey(organizationId) });
+    Promise.all([
+      queryClient.invalidateQueries({ queryKey: workspaceQueryKey(organizationId) }),
+      queryClient.invalidateQueries({ queryKey: cabinetsQueryKey(organizationId) }),
+    ]);
   const target = (location: Pick<WorkspaceLocation, "id">) => ({
     organizationId,
     locationId: location.id,
   });
 
   return {
-    async create(name: string) {
-      await create({ data: { organizationId, name } });
+    async create(input: {
+      name: string;
+      parentId: string | null;
+      locationType: LocationType;
+      requestKey: string;
+    }) {
+      await create({ data: { organizationId, ...input } });
       await refresh();
     },
     async rename(location: WorkspaceLocation, name: string) {

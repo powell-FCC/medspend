@@ -13,8 +13,8 @@ import type {
   ReplenishmentView,
 } from "@/types/inventory-replenishment";
 
-// Phase 7D Replenishment reads and owner writes behind the server functions. Reads go through
-// owner+admin SECURITY DEFINER functions; writes through owner-only functions. The database
+// Phase 7D Replenishment reads and rule writes behind the server functions. Reads go through
+// owner+admin SECURITY DEFINER functions; writes through member functions (Phase 7G.1). The database
 // calculates everything (inventory_replenishment_rows); nothing here re-derives a quantity or
 // a category.
 

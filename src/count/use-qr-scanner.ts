@@ -8,13 +8,15 @@ import {
 } from "@/count/qr-detector";
 import type { ScannerState } from "@/components/count/QrScanner";
 
-// Camera and decoding. Starts only on a tap (iOS requires a user gesture), prefers the rear
-// camera, scans a few frames a second, and stops every track on unmount.
-export function useQrScanner(onToken: (token: string) => void) {
+// Camera and decoding. Starts by itself when the page opens (the browser asks for permission
+// the first time) and again on a tap; prefers the rear camera, scans a few frames a second,
+// and stops every track on unmount.
+export function useQrScanner(onToken: (token: string) => void, autoStart = false) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const timerRef = useRef<number | null>(null);
   const doneRef = useRef(false);
+  const aliveRef = useRef(true);
   const [state, setState] = useState<ScannerState>("idle");
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -25,7 +27,13 @@ export function useQrScanner(onToken: (token: string) => void) {
     streamRef.current = null;
   }, []);
 
-  useEffect(() => stop, [stop]);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      stop();
+    };
+  }, [stop]);
 
   const start = useCallback(async () => {
     stop();
@@ -45,6 +53,11 @@ export function useQrScanner(onToken: (token: string) => void) {
     } catch (error) {
       stop();
       setState(cameraFailure(error));
+      return;
+    }
+    // Left the page while the permission prompt was open: don't leave the camera on.
+    if (!aliveRef.current) {
+      stop();
       return;
     }
     try {
@@ -81,7 +94,7 @@ export function useQrScanner(onToken: (token: string) => void) {
               onToken(token);
               return;
             }
-            setNotice("That QR code isn't a SportSpend inventory label.");
+            setNotice("This isn't a SportSpend location label.");
           }
         }
       } catch {
@@ -91,6 +104,13 @@ export function useQrScanner(onToken: (token: string) => void) {
     };
     void tick();
   }, [onToken, stop]);
+
+  const started = useRef(false);
+  useEffect(() => {
+    if (!autoStart || started.current) return;
+    started.current = true;
+    void start();
+  }, [autoStart, start]);
 
   return { videoRef, state, notice, start };
 }

@@ -8,8 +8,8 @@ import {
   Plus,
   RotateCw,
 } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
-import { countReviewRuleLabel } from "@/inventory/count-review";
+import { useMemo, useRef, useState, type ReactNode } from "react";
+import { staffCountReason } from "@/inventory/count-review";
 import {
   buildCountNotes,
   buildCountSubmission,
@@ -40,20 +40,23 @@ const dateTime = (iso: string) =>
 
 export function CountHeader({
   name,
+  path,
   lastCountedAt,
 }: {
   name: string;
+  path?: string;
   lastCountedAt: string | null;
 }) {
   return (
     <header className="pr-16">
       <p className="text-[0.7rem] font-semibold uppercase tracking-[0.18em] text-[#5c6878]">
-        Physical inventory count
+        Count
       </p>
       <h1 className="mt-1 break-words text-[1.6rem] font-semibold tracking-[-0.03em] text-[#071d38]">
         {name}
       </h1>
-      <p className="mt-0.5 text-sm text-[#697687]">
+      <p className="mt-0.5 text-sm text-[#566376]">
+        {path && path !== name && <span className="block break-words">{path}</span>}
         {lastCountedAt ? `Last counted ${dateTime(lastCountedAt)}` : "Not counted yet"}
       </p>
     </header>
@@ -86,27 +89,27 @@ export function CountItemRow({
           >
             {item.name}
           </label>
-          <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#697687]">
+          <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#566376]">
             {item.sku && <span className="font-mono">{item.sku}</span>}
             <span>{item.unit}</span>
             {item.archived && (
               <span className="inline-flex items-center gap-1 rounded-full bg-[#f1f3f5] px-2 py-0.5 font-medium text-[#4d5b6c]">
                 <Archive className="size-3" aria-hidden="true" />
-                Archived
+                No longer used
               </span>
             )}
             <ReviewStateBadge state={item.reviewState} />
           </p>
         </div>
-        <p className="shrink-0 text-right text-xs text-[#697687]">
-          System
+        <p className="shrink-0 text-right text-xs text-[#566376]">
+          Expected
           <span className="block text-base font-semibold tabular-nums text-[#344256]">
             {item.quantity}
           </span>
         </p>
       </div>
       <div className="mt-3 flex items-center gap-2">
-        <span className="w-16 shrink-0 text-xs font-medium text-[#4d5b6c]">Physical</span>
+        <span className="w-16 shrink-0 text-xs font-medium text-[#4d5b6c]">Counted</span>
         <div className="flex min-w-0 flex-1 items-center rounded-xl border border-[#dce2e8] bg-white focus-within:border-[#d95700] focus-within:ring-2 focus-within:ring-[#d95700]/20">
           <button
             type="button"
@@ -157,7 +160,7 @@ export function ReviewStateBadge({ state }: { state?: CountItem["reviewState"] }
         data-review-state="pending"
       >
         <Clock className="size-3" aria-hidden="true" />
-        Under review
+        Waiting for an admin to check
       </span>
     );
   if (state === "recount_requested")
@@ -167,7 +170,7 @@ export function ReviewStateBadge({ state }: { state?: CountItem["reviewState"] }
         data-review-state="recount_requested"
       >
         <RotateCw className="size-3" aria-hidden="true" />
-        Recount requested
+        Count again
       </span>
     );
   return null;
@@ -213,13 +216,13 @@ export function CountConfirmation({
         <p className="mt-1 text-sm text-[#4d5b6c]">
           You checked all {total} item{total === 1 ? "" : "s"} here.{" "}
           {review.changed.length === 0
-            ? "Every quantity matches the system."
-            : `${review.changed.length} quantit${review.changed.length === 1 ? "y" : "ies"} differ; ${review.unchanged} stay the same.`}
+            ? "Every quantity matches."
+            : `${review.changed.length} ${review.changed.length === 1 ? "quantity differs" : "quantities differ"}; ${review.unchanged} ${review.unchanged === 1 ? "stays" : "stay"} the same.`}
         </p>
         {previewing && (
-          <p className="mt-2 flex items-center gap-2 text-sm text-[#697687]" aria-live="polite">
+          <p className="mt-2 flex items-center gap-2 text-sm text-[#566376]" aria-live="polite">
             <Loader2 className="size-4 animate-spin" aria-hidden="true" />
-            Checking which differences need review…
+            Checking your numbers…
           </p>
         )}
         {heldCount > 0 && (
@@ -227,9 +230,8 @@ export function CountConfirmation({
             className="mt-2 rounded-xl bg-[#fff4e5] px-3 py-2 text-sm text-[#6b4a33]"
             data-testid="review-notice"
           >
-            {heldCount} large difference{heldCount === 1 ? "" : "s"} will be sent to an
-            administrator for review. Stock there stays at the system quantity until it is approved.
-            You can add a note for the reviewer.
+            {heldCount} difference{heldCount === 1 ? "" : "s"} will wait for an admin to check. The
+            number here stays the same until then. You can add a note for the admin.
           </p>
         )}
         {review.changed.length > 0 && (
@@ -255,15 +257,15 @@ export function CountConfirmation({
                   {held && (
                     <div className="mt-2 space-y-1.5" data-held-item={item.inventoryItemId}>
                       <p className="text-xs font-medium text-[#8a3b00]">
-                        Needs review:{" "}
+                        An admin will check this:{" "}
                         {(ruleCodes.get(item.inventoryItemId) ?? [])
-                          .map(countReviewRuleLabel)
+                          .map(staffCountReason)
                           .join("; ")}
                       </p>
                       {onNoteChange && (
                         <>
                           <label htmlFor={noteId} className="sr-only">
-                            Note for the reviewer about {item.name}
+                            Note for the admin about {item.name}
                           </label>
                           <textarea
                             id={noteId}
@@ -273,8 +275,8 @@ export function CountConfirmation({
                             onChange={(event) =>
                               onNoteChange(item.inventoryItemId, event.target.value)
                             }
-                            placeholder="Optional note for the reviewer (for example, damaged box)"
-                            className="w-full rounded-xl border border-[#dce2e8] px-3 py-2 text-sm text-[#071d38] outline-none focus:border-[#d95700] focus:ring-2 focus:ring-[#d95700]/20"
+                            placeholder="Optional note for the admin (for example, damaged box)"
+                            className="w-full rounded-xl border border-[#dce2e8] px-3 py-2 text-base text-[#071d38] outline-none focus:border-[#d95700] focus:ring-2 focus:ring-[#d95700]/20"
                           />
                         </>
                       )}
@@ -298,10 +300,10 @@ export function CountConfirmation({
             type="button"
             onClick={onConfirm}
             disabled={saving || previewing}
-            className="inline-flex min-h-12 items-center justify-center gap-2 rounded-2xl bg-[#d95700] px-5 font-semibold text-white active:bg-[#bf4c00] disabled:opacity-70"
+            className="inline-flex min-h-12 items-center justify-center gap-2 rounded-2xl bg-[#b94c00] px-5 font-semibold text-white active:bg-[#9c4000] disabled:opacity-70"
           >
             {saving && <Loader2 className="size-4 animate-spin" aria-hidden="true" />}
-            {saving ? "Saving…" : heldCount > 0 ? "Save and send for review" : "Save count"}
+            {saving ? "Saving…" : heldCount > 0 ? "Save and ask an admin" : "Save count"}
           </button>
         </div>
       </div>
@@ -318,7 +320,7 @@ export function CountStale({ onReload }: { onReload: () => void }) {
     >
       <p className="flex items-center gap-2 font-semibold text-[#8a3b00]">
         <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
-        Inventory changed
+        This cabinet changed
       </p>
       <p className="mt-1 text-sm text-[#6b4a33]">{COUNT_STALE_MESSAGE}</p>
       <button
@@ -336,35 +338,33 @@ export function CountStale({ onReload }: { onReload: () => void }) {
 export function CountSuccess({
   summary,
   onDone,
-  onBack,
-  backLabel = "Back to Staff Workspace",
+  backLabel = "Done",
 }: {
   summary: CountSummary;
   onDone: () => void;
-  onBack: () => void;
   backLabel?: string;
 }) {
   return (
     <section className="space-y-5" aria-labelledby="count-saved-title" data-count-state="saved">
       <p className="pr-16 text-[0.7rem] font-semibold uppercase tracking-[0.18em] text-[#5c6878]">
-        Physical inventory count
+        Count
       </p>
       <div className="rounded-3xl border border-[#cfe6d8] bg-[#f3fbf6] p-5 text-center">
         <CheckCircle2 className="mx-auto size-10 text-[#1d7a46]" aria-hidden="true" />
         <h1 id="count-saved-title" className="mt-2 text-xl font-semibold text-[#071d38]">
-          Inventory count saved
+          Count saved
         </h1>
         <p className="mt-1 break-words text-sm text-[#4d5b6c]">{summary.locationName}</p>
       </div>
       <dl className="grid grid-cols-3 gap-3 text-sm">
         <div className="rounded-2xl border border-[#e1e6ec] bg-white p-3.5">
-          <dt className="text-[#697687]">Items counted</dt>
+          <dt className="text-[#566376]">Items counted</dt>
           <dd className="mt-0.5 text-xl font-semibold tabular-nums text-[#071d38]">
             {summary.lineCount}
           </dd>
         </div>
         <div className="rounded-2xl border border-[#e1e6ec] bg-white p-3.5">
-          <dt className="text-[#697687]">Updated</dt>
+          <dt className="text-[#566376]">Updated</dt>
           <dd
             className="mt-0.5 text-xl font-semibold tabular-nums text-[#071d38]"
             data-testid="applied-count"
@@ -373,7 +373,7 @@ export function CountSuccess({
           </dd>
         </div>
         <div className="rounded-2xl border border-[#e1e6ec] bg-white p-3.5">
-          <dt className="text-[#697687]">Sent for review</dt>
+          <dt className="text-[#566376]">Waiting</dt>
           <dd
             className="mt-0.5 text-xl font-semibold tabular-nums text-[#071d38]"
             data-testid="held-count"
@@ -382,7 +382,7 @@ export function CountSuccess({
           </dd>
         </div>
         <div className="col-span-3 rounded-2xl border border-[#e1e6ec] bg-white p-3.5">
-          <dt className="text-[#697687]">Saved</dt>
+          <dt className="text-[#566376]">Saved</dt>
           <dd className="mt-0.5 font-semibold text-[#071d38]">{dateTime(summary.submittedAt)}</dd>
         </div>
       </dl>
@@ -391,10 +391,9 @@ export function CountSuccess({
           className="rounded-2xl border border-[#f1d3bf] bg-[#fff8f2] p-4"
           data-testid="held-items"
         >
-          <p className="font-semibold text-[#8a3b00]">Waiting for an administrator</p>
+          <p className="font-semibold text-[#8a3b00]">Waiting for an admin to check</p>
           <p className="mt-1 text-sm text-[#6b4a33]">
-            These differences were not applied yet. Stock stays at the system quantity until an
-            administrator approves them, or asks for a recount.
+            These numbers stay the same until an admin agrees, or asks you to count again.
           </p>
           <ul className="mt-2 divide-y divide-[#f1d3bf] text-sm">
             {summary.heldItems!.map((held) => (
@@ -414,13 +413,6 @@ export function CountSuccess({
           onClick={onDone}
           className="min-h-12 rounded-2xl bg-[#071d38] px-5 font-semibold text-white active:bg-[#0d2a4d]"
         >
-          Done
-        </button>
-        <button
-          type="button"
-          onClick={onBack}
-          className="min-h-12 rounded-2xl border border-[#dce2e8] bg-white px-5 font-semibold text-[#344256] active:bg-[#f2f4f6]"
-        >
           {backLabel}
         </button>
       </div>
@@ -437,12 +429,15 @@ export function InventoryCountForm({
   onPreview,
   onReload,
   onDone,
-  onBack,
-  backLabel = "Back to Staff Workspace",
+  backLabel = "Done",
+  path,
+  notice,
   initialPhase = "editing",
   initialEntries,
 }: {
   page: CountPage;
+  path?: string;
+  notice?: ReactNode;
   onSubmit: (
     lines: CountSubmissionLine[],
     requestKey: string,
@@ -451,7 +446,6 @@ export function InventoryCountForm({
   onPreview?: (lines: CountSubmissionLine[]) => Promise<CountPreview>;
   onReload: () => void;
   onDone: () => void;
-  onBack: () => void;
   backLabel?: string;
   initialPhase?: "editing" | "confirming" | "stale";
   initialEntries?: Record<string, string>;
@@ -472,26 +466,28 @@ export function InventoryCountForm({
   const submitting = useRef(false);
   const review = useMemo(() => reviewCount(page.items, entries), [page.items, entries]);
 
-  if (summary)
-    return <CountSuccess summary={summary} onDone={onDone} onBack={onBack} backLabel={backLabel} />;
+  if (summary) return <CountSuccess summary={summary} onDone={onDone} backLabel={backLabel} />;
 
   if (page.items.length === 0) {
     return (
       <div className="space-y-5">
-        <CountHeader name={page.location.name} lastCountedAt={page.location.lastCountedAt} />
+        <CountHeader
+          name={page.location.name}
+          path={path}
+          lastCountedAt={page.location.lastCountedAt}
+        />
         <div
           className="rounded-2xl border border-dashed border-[#cfd6de] bg-white p-6 text-center"
           data-count-state="empty"
         >
-          <p className="font-semibold text-[#071d38]">Nothing is stocked here</p>
-          <p className="mt-1 text-sm text-[#697687]">
-            No items are recorded at this location, so there's nothing to count. If you see stock
-            here, let an owner know so it can be placed.
+          <p className="font-semibold text-[#071d38]">Nothing to count yet</p>
+          <p className="mt-1 text-sm text-[#566376]">
+            Add the items kept here first, then count them.
           </p>
         </div>
         <button
           type="button"
-          onClick={onBack}
+          onClick={onDone}
           className="min-h-12 w-full rounded-2xl border border-[#dce2e8] bg-white px-5 font-semibold text-[#344256]"
         >
           {backLabel}
@@ -528,22 +524,27 @@ export function InventoryCountForm({
 
   return (
     <div className="space-y-5 pb-28">
-      <CountHeader name={page.location.name} lastCountedAt={page.location.lastCountedAt} />
+      <CountHeader
+        name={page.location.name}
+        path={path}
+        lastCountedAt={page.location.lastCountedAt}
+      />
+      {notice}
       {(page.location.pendingReviewCount ?? 0) > 0 && (
         <p
           className="rounded-2xl border border-[#f1d3bf] bg-[#fff8f2] px-4 py-3 text-sm text-[#6b4a33]"
           data-testid="pending-review-notice"
         >
           {page.location.pendingReviewCount} earlier difference
-          {page.location.pendingReviewCount === 1 ? " here is" : "s here are"} waiting for an
-          administrator. Count what you see now: a new count replaces one still waiting.
+          {page.location.pendingReviewCount === 1 ? " here is" : "s here are"} waiting for an admin
+          to check. Count what you see now: a new count replaces one still waiting.
         </p>
       )}
       {phase === "stale" ? (
         <CountStale onReload={onReload} />
       ) : (
         <p className="rounded-2xl bg-[#eef3f8] px-4 py-3 text-sm text-[#344256]">
-          Check every item on the shelf. Each one starts at the system quantity: change anything
+          Check every item on the shelf. Each one starts at the expected number: change anything
           that doesn't match. Saving confirms you counted all {page.items.length}.
         </p>
       )}
@@ -601,7 +602,7 @@ export function InventoryCountForm({
                     .finally(() => setPreviewing(false));
                 }
               }}
-              className="min-h-12 shrink-0 rounded-2xl bg-[#d95700] px-5 font-semibold text-white active:bg-[#bf4c00] disabled:opacity-70"
+              className="min-h-12 shrink-0 rounded-2xl bg-[#b94c00] px-5 font-semibold text-white active:bg-[#9c4000] disabled:opacity-70"
             >
               Review & save
             </button>

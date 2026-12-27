@@ -35,7 +35,7 @@ export function MyCountReviews({ organizationId }: { organizationId: string }) {
       data-testid="my-count-reviews"
     >
       <h2 id="my-count-reviews" className="text-base font-semibold text-[#071d38]">
-        My counts sent for review
+        My counts an admin is checking
       </h2>
       <ul className="space-y-2">
         {query.data.map((row) => (
@@ -47,7 +47,7 @@ export function MyCountReviews({ organizationId }: { organizationId: string }) {
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <p className="break-words font-semibold text-[#071d38]">{row.itemName}</p>
-                <p className="text-xs text-[#697687]">
+                <p className="text-xs text-[#566376]">
                   {row.locationName} · {shortDate(row.submittedAt)}
                 </p>
               </div>
@@ -58,7 +58,7 @@ export function MyCountReviews({ organizationId }: { organizationId: string }) {
               </span>
             </div>
             <p className="mt-1 tabular-nums text-[#4d5b6c]">
-              System {row.systemQuantity} → counted {row.countedQuantity} {row.unit}
+              Expected {row.systemQuantity} → counted {row.countedQuantity} {row.unit}
             </p>
             {row.reviewNote && (
               <p className="mt-1 rounded-xl bg-[#f6f7f9] px-3 py-2 text-[#344256]">

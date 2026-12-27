@@ -1,7 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import { assertInventoryOwner } from "@/inventory/owner-access";
+import { assertInventoryMember } from "@/inventory/access";
 import {
   getReplenishmentSummary,
   listLocationReplenishmentRules,
@@ -11,9 +11,9 @@ import {
 } from "@/inventory/replenishment-reads";
 
 // Phase 7D Replenishment. Reads are for owners and admins (the database functions check the
-// role); rule writes are owner-only here and again in the database. Nothing here creates or
-// prepares a supply request, a purchase or a stock move: moves go through the existing Move
-// Stock action, which the owner confirms.
+// role); since Phase 7G.1 any member may set a rule, checked here and again in the
+// database. Nothing here creates or prepares a supply request, a purchase or a stock move:
+// moves go through the existing Move Stock action, which an owner or admin confirms.
 
 const uuid = z.string().uuid();
 // A rule version is passed back exactly as the database returned it.
@@ -79,7 +79,7 @@ export const setReplenishmentRuleFn = createServerFn({ method: "POST" })
       .parse(value),
   )
   .handler(async ({ data, context }) => {
-    await assertInventoryOwner(context.supabase, context.userId, data.organizationId);
+    await assertInventoryMember(context.supabase, context.userId, data.organizationId);
     return setReplenishmentRule(context.supabase, data);
   });
 
@@ -96,6 +96,6 @@ export const setReplenishmentRuleEnabledFn = createServerFn({ method: "POST" })
       .parse(value),
   )
   .handler(async ({ data, context }) => {
-    await assertInventoryOwner(context.supabase, context.userId, data.organizationId);
+    await assertInventoryMember(context.supabase, context.userId, data.organizationId);
     return setReplenishmentRuleEnabled(context.supabase, data);
   });

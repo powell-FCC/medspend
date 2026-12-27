@@ -1,5 +1,6 @@
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { AlertCircle, CheckCircle2, ShieldAlert } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -18,6 +19,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  additionalStockPlan,
   approvalPlan,
   COUNT_REVIEW_RULE_VERSION,
   countReviewRuleLabel,
@@ -25,23 +27,34 @@ import {
   EXCEPTIONAL_REASON_MIN,
   exceptionalReasonError,
   expectedVersions,
+  mayBeUnassignedStock,
   newReviewRequestKey,
   REVIEW_REASON_MAX,
   reviewErrorKind,
   type CountReviewQueueRow,
 } from "@/inventory/count-review";
 import { formatCountDateTime } from "@/inventory/count-history";
+import type { AdditionalStockApproval } from "@/inventory/item-requests";
+import { formatQuantity } from "@/inventory/locations";
+import { cabinetsQueryKey, quantityWithUnit } from "@/inventory/staff-locations";
 import { workspaceQueryKey } from "@/inventory/workspace";
+import {
+  approveAdditionalStockFn,
+  listAdditionalStockApprovalsFn,
+} from "@/lib/inventory-locations.functions";
+import { getWorkspaceItemBalancesFn } from "@/lib/inventory-workspace.functions";
 import {
   decideCountLinesFn,
   getCountReviewSummaryFn,
   listCountReviewHistoryFn,
   listCountReviewQueueFn,
 } from "@/lib/inventory-review.functions";
+import { useLocationPaths } from "./useLocationPaths";
 
 type Pending =
   | { kind: "reject"; rows: CountReviewQueueRow[] }
-  | { kind: "exceptional"; rows: CountReviewQueueRow[] };
+  | { kind: "exceptional"; rows: CountReviewQueueRow[] }
+  | { kind: "additional"; rows: CountReviewQueueRow[]; exceptional: boolean };
 
 const signed = (value: string) => (value.startsWith("-") ? `−${value.slice(1)}` : `+${value}`);
 
@@ -55,6 +68,9 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
   const listQueue = useServerFn(listCountReviewQueueFn);
   const listHistory = useServerFn(listCountReviewHistoryFn);
   const decide = useServerFn(decideCountLinesFn);
+  const approveAdditional = useServerFn(approveAdditionalStockFn);
+  const listAdditional = useServerFn(listAdditionalStockApprovalsFn);
+  const { pathOf } = useLocationPaths(organizationId);
   const baseKey = [...workspaceQueryKey(organizationId), "count-review"];
   const summary = useQuery({
     queryKey: [...baseKey, "summary"],
@@ -69,6 +85,10 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
     queryKey: [...baseKey, "history", exceptionalOnly],
     queryFn: () => listHistory({ data: { organizationId, exceptionalOnly, limit: 50 } }),
   });
+  const additional = useQuery({
+    queryKey: [...baseKey, "additional"],
+    queryFn: () => listAdditional({ data: { organizationId, limit: 50 } }),
+  });
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [pending, setPending] = useState<Pending | null>(null);
   const [reason, setReason] = useState("");
@@ -78,13 +98,18 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
   const requestKey = useRef<string | null>(null);
 
   const rows = useMemo(() => queue.data?.rows ?? [], [queue.data]);
+  // Shown by path; two cabinets may both have a "Shelf 1".
+  const shown = rows.map((row) => ({
+    ...row,
+    locationName: pathOf(row.inventoryLocationId, row.locationName),
+  }));
   const chosen = useMemo(
     () => rows.filter((row) => selected.has(row.countLineId)),
     [rows, selected],
   );
 
   const run = async (
-    decision: "approve" | "reject",
+    decision: "approve" | "reject" | "additional",
     target: CountReviewQueueRow[],
     options: { reason?: string; exceptional?: boolean } = {},
   ) => {
@@ -93,17 +118,25 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
     setMessage(null);
     requestKey.current ??= newReviewRequestKey();
     try {
-      await decide({
-        data: {
-          organizationId,
-          countLineIds: target.map((row) => row.countLineId),
-          decision,
-          reason: options.reason ?? "",
-          exceptional: options.exceptional ?? false,
-          requestKey: requestKey.current,
-          expectedVersions: decision === "approve" ? expectedVersions(target) : undefined,
-        },
-      });
+      const shared = {
+        organizationId,
+        countLineIds: target.map((row) => row.countLineId),
+        reason: options.reason ?? "",
+        exceptional: options.exceptional ?? false,
+        requestKey: requestKey.current,
+      };
+      if (decision === "additional")
+        await approveAdditional({
+          data: { ...shared, expectedVersions: expectedVersions(target) },
+        });
+      else
+        await decide({
+          data: {
+            ...shared,
+            decision,
+            expectedVersions: decision === "approve" ? expectedVersions(target) : undefined,
+          },
+        });
       requestKey.current = null;
       setPending(null);
       setReason("");
@@ -111,11 +144,12 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
       setMessage({
         tone: "ok",
         text:
-          decision === "approve"
+          decision !== "reject"
             ? `Approved ${target.length} count${target.length === 1 ? "" : "s"}. Stock was updated.`
             : `Asked for a recount of ${target.length} item${target.length === 1 ? "" : "s"}. Stock was not changed.`,
       });
       await queryClient.invalidateQueries({ queryKey: workspaceQueryKey(organizationId) });
+      void queryClient.invalidateQueries({ queryKey: cabinetsQueryKey(organizationId) });
     } catch (cause) {
       const text = cause instanceof Error ? cause.message : "Could not save the decision.";
       requestKey.current = null;
@@ -155,7 +189,7 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
       </Alert>
     );
 
-  const reasonError = pending?.kind === "exceptional" ? exceptionalReasonError(reason) : null;
+  const reasonError = pending && pending.kind !== "reject" ? exceptionalReasonError(reason) : null;
 
   return (
     <div className="space-y-6" data-testid="count-review">
@@ -164,8 +198,9 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
         <p className="max-w-3xl text-sm text-muted-foreground">
           Large differences from a count wait here before they change stock. Approve applies the
           counted difference to the stock as it is now; Request recount leaves stock unchanged and
-          tells the counter to count again. Your own counts need another administrator. Rule set:{" "}
-          {COUNT_REVIEW_RULE_VERSION}.
+          tells the counter to count again. If some of the item is still in Unassigned, put it away
+          and count again first: it may be the same stock. Your own counts need another
+          administrator. Rule set: {COUNT_REVIEW_RULE_VERSION}.
         </p>
         {summary.data && (
           <p className="text-sm" data-testid="review-summary">
@@ -227,10 +262,21 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
         </div>
       ) : (
         <ul className="grid gap-3 lg:grid-cols-2" aria-label="Counts awaiting review">
-          {rows.map((row) => (
+          {shown.map((row) => (
             <QueueCard
               key={row.countLineId}
               row={row}
+              unassigned={
+                mayBeUnassignedStock(row) ? (
+                  <UnassignedNow organizationId={organizationId} row={row} />
+                ) : null
+              }
+              onApproveAdditional={() => {
+                const plan = additionalStockPlan(row);
+                if (!plan.allowed) return;
+                setReason("");
+                setPending({ kind: "additional", rows: [row], exceptional: plan.exceptional });
+              }}
               selected={selected.has(row.countLineId)}
               busy={busy}
               onSelect={(on) => toggle(row.countLineId, on)}
@@ -264,7 +310,9 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
               <li key={row.decisionId} className="space-y-1 px-4 py-3 text-sm">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium">{row.itemName}</span>
-                  <span className="text-muted-foreground">at {row.locationName}</span>
+                  <span className="text-muted-foreground">
+                    at {pathOf(row.inventoryLocationId, row.locationName)}
+                  </span>
                   <Badge variant={row.decision === "approved" ? "default" : "outline"}>
                     {decisionLabel[row.decision]}
                   </Badge>
@@ -293,6 +341,8 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
         )}
       </section>
 
+      <AdditionalStockApprovals rows={additional.data} />
+
       <Dialog
         open={pending !== null}
         onOpenChange={(open) => {
@@ -300,6 +350,51 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
         }}
       >
         <DialogContent>
+          {pending?.kind === "additional" && (
+            <>
+              <DialogHeader>
+                <DialogTitle>Approve as additional stock?</DialogTitle>
+                <DialogDescription>
+                  Only when the {signed(pending.rows[0].difference)} {pending.rows[0].unit} of{" "}
+                  {pending.rows[0].itemName} at {pending.rows[0].locationName} are not the ones
+                  still in Unassigned. Unassigned stays as it is, so both are counted.
+                  {pending.exceptional &&
+                    " This is your own count and you are the only administrator, so it is also recorded as an exception."}
+                </DialogDescription>
+              </DialogHeader>
+              <Label htmlFor="additional-reason">
+                How do you know it is different stock? (at least {EXCEPTIONAL_REASON_MIN}{" "}
+                characters)
+              </Label>
+              <Textarea
+                id="additional-reason"
+                value={reason}
+                maxLength={REVIEW_REASON_MAX}
+                onChange={(event) => setReason(event.target.value)}
+                aria-invalid={reason.length > 0 && reasonError ? true : undefined}
+              />
+              {reason.length > 0 && reasonError && (
+                <p className="text-sm text-destructive">{reasonError}</p>
+              )}
+              <DialogFooter>
+                <Button variant="outline" disabled={busy} onClick={() => setPending(null)}>
+                  Cancel
+                </Button>
+                <Button
+                  variant="destructive"
+                  disabled={busy || reasonError !== null}
+                  onClick={() =>
+                    void run("additional", pending.rows, {
+                      reason: reason.trim(),
+                      exceptional: pending.exceptional,
+                    })
+                  }
+                >
+                  Approve as additional stock
+                </Button>
+              </DialogFooter>
+            </>
+          )}
           {pending?.kind === "reject" && (
             <>
               <DialogHeader>
@@ -378,8 +473,99 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
   );
 }
 
+// What is in Unassigned now, not when the count was saved: it may have been put away since.
+function UnassignedNow({
+  organizationId,
+  row,
+}: {
+  organizationId: string;
+  row: CountReviewQueueRow;
+}) {
+  const get = useServerFn(getWorkspaceItemBalancesFn);
+  const { nodes } = useLocationPaths(organizationId);
+  const balances = useQuery({
+    queryKey: [...workspaceQueryKey(organizationId), "item-balances", row.inventoryItemId],
+    queryFn: () => get({ data: { organizationId, inventoryItemId: row.inventoryItemId } }),
+  });
+  const unassignedId = nodes.find((node) => node.kind === "unassigned")?.id;
+  if (!balances.data || !unassignedId) return null;
+  return (
+    <UnassignedNotice
+      quantity={
+        balances.data.balances.find((balance) => balance.inventoryLocationId === unassignedId)
+          ?.quantity ?? 0
+      }
+      unit={row.unit}
+      locationId={row.inventoryLocationId}
+    />
+  );
+}
+
+export function UnassignedNotice({
+  quantity,
+  unit,
+  locationId,
+}: {
+  quantity: number;
+  unit: string;
+  locationId: string;
+}) {
+  return (
+    <div
+      className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-950"
+      data-testid="unassigned-notice"
+    >
+      {quantity > 0
+        ? `${quantityWithUnit(formatQuantity(quantity), unit)} still in Unassigned. Check that this is not the same stock. If it is, put it away and count again.`
+        : "Nothing is left in Unassigned now. If it was put away here, ask for a recount."}{" "}
+      <Link
+        to="/inventory/l/$locationId"
+        params={{ locationId }}
+        className="whitespace-nowrap font-medium underline"
+      >
+        Open this location
+      </Link>
+    </div>
+  );
+}
+
+export function AdditionalStockApprovals({
+  rows,
+}: {
+  rows: AdditionalStockApproval[] | undefined;
+}) {
+  if (!rows?.length) return null;
+  return (
+    <section className="space-y-3" aria-labelledby="additional-stock">
+      <h2 id="additional-stock" className="text-lg font-semibold">
+        Approved as additional stock
+      </h2>
+      <ul className="divide-y rounded-xl border bg-card">
+        {rows.map((row) => (
+          <li key={row.countLineId} className="space-y-1 px-4 py-3 text-sm">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="break-words font-medium">{row.itemName}</span>
+              <span className="break-words text-muted-foreground">at {row.locationPath}</span>
+              {row.exceptionalSelfApproval && (
+                <Badge variant="destructive">Exceptional self-approval</Badge>
+              )}
+            </div>
+            <p className="tabular-nums text-muted-foreground">
+              {signed(row.appliedDelta)} {row.unit} while {row.unassignedQuantity} were in
+              Unassigned · {row.decidedByName} · {formatCountDateTime(row.decidedAt)}
+            </p>
+            <p className="break-words">“{row.reason}”</p>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 export function QueueCard({
   row,
+  unassigned = null,
+  onApproveAdditional,
   selected,
   busy,
   onSelect,
@@ -387,6 +573,8 @@ export function QueueCard({
   onReject,
 }: {
   row: CountReviewQueueRow;
+  unassigned?: ReactNode;
+  onApproveAdditional?: () => void;
   selected: boolean;
   busy: boolean;
   onSelect: (on: boolean) => void;
@@ -395,6 +583,8 @@ export function QueueCard({
 }) {
   const ownBlocked = row.isOwnSubmission && !row.exceptionEligible;
   const loss = row.difference.startsWith("-");
+  // Stock that may still be in Unassigned: counting again is the safe default.
+  const recountFirst = mayBeUnassignedStock(row);
   return (
     <li
       className="space-y-3 rounded-xl border bg-card p-4"
@@ -449,6 +639,7 @@ export function QueueCard({
           </dd>
         </div>
       </dl>
+      {unassigned}
       <ul className="flex flex-wrap gap-1.5" aria-label="Why this needs review">
         {row.ruleCodes.map((code) => (
           <li key={code}>
@@ -487,13 +678,28 @@ export function QueueCard({
             Another administrator must approve your own count.
           </p>
         ) : (
-          <Button size="sm" disabled={busy || row.wouldGoBelowZero} onClick={onApprove}>
+          <Button
+            size="sm"
+            variant={recountFirst ? "outline" : "default"}
+            disabled={busy || row.wouldGoBelowZero}
+            onClick={onApprove}
+          >
             {row.isOwnSubmission ? "Approve as only administrator" : "Approve"}
           </Button>
         )}
-        <Button size="sm" variant="outline" disabled={busy} onClick={onReject}>
+        <Button
+          size="sm"
+          variant={recountFirst ? "default" : "outline"}
+          disabled={busy}
+          onClick={onReject}
+        >
           Request recount
         </Button>
+        {onApproveAdditional && additionalStockPlan(row).allowed && (
+          <Button size="sm" variant="ghost" disabled={busy} onClick={onApproveAdditional}>
+            Approve as additional stock…
+          </Button>
+        )}
       </div>
     </li>
   );

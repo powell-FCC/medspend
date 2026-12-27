@@ -65,7 +65,7 @@ export interface CountHeldItem {
   ruleCodes: CountReviewRuleCode[];
 }
 
-export type CountReviewRuleCode = "L1" | "L2" | "Z" | "G" | "O" | "CL" | "CG";
+export type CountReviewRuleCode = "L1" | "L2" | "Z" | "G" | "O" | "CL" | "CG" | "U";
 
 // A prediction from the same rule the save applies; the save is the authority.
 export interface CountPreview {
@@ -122,7 +122,15 @@ export function predictedHolds(preview: CountPreview | null | undefined): Set<st
 
 export type LabelResolution =
   | { status: "available"; organizationId: string; locationId: string; locationName: string }
-  | { status: "unavailable" | "replaced" | "location_unavailable" };
+  | {
+      status: "unavailable" | "replaced" | "location_unavailable";
+      // Phase 7G.1: a member who scans a removed location's label learns which one it was.
+      archived?: boolean;
+      organizationId?: string;
+      locationId?: string;
+      locationName?: string;
+      parentActive?: boolean;
+    };
 
 export type AvailableLabel = Extract<LabelResolution, { status: "available" }>;
 
@@ -130,10 +138,21 @@ export function availableLabel(resolution: LabelResolution | undefined): Availab
   return resolution?.status === "available" ? (resolution as AvailableLabel) : null;
 }
 
+export function removedLocation(
+  resolution: LabelResolution | undefined,
+): { organizationId: string; locationId: string } | null {
+  return resolution?.status === "location_unavailable" &&
+    resolution.archived &&
+    resolution.organizationId &&
+    resolution.locationId
+    ? { organizationId: resolution.organizationId, locationId: resolution.locationId }
+    : null;
+}
+
 export const MAX_COUNT_QUANTITY = 1_000_000_000;
 export const MAX_COUNT_DECIMALS = 6;
 export const COUNT_STALE_MESSAGE =
-  "Inventory changed while you were counting. Reload this location and confirm the quantities again.";
+  "Someone changed this cabinet. Check the numbers and save again.";
 
 // Canonical decimal text: no leading zeros, no trailing fractional zeros ("3.000" -> "3").
 export function canonicalQuantity(value: string | number): string {
@@ -285,8 +304,9 @@ export function countErrorKind(message: string): CountErrorKind {
 const labelMessages: Record<Exclude<LabelResolution["status"], "available">, string> = {
   unavailable:
     "This inventory label isn't available. Check that you're signed in to the right account.",
-  replaced: "This label has been replaced. Ask an owner for the location's current QR label.",
-  location_unavailable: "This inventory location isn't open for counting right now.",
+  replaced:
+    "This label has been replaced. Look for the newer label, or find the location in Cabinets.",
+  location_unavailable: "This location isn't in use right now.",
 };
 
 export function labelUnavailableMessage(
