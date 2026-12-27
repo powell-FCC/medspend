@@ -76,6 +76,7 @@ export function CountItemRow({
 }) {
   const inputId = `count-${item.inventoryItemId}`;
   const errorId = `${inputId}-error`;
+  const hintId = `${inputId}-hint`;
   return (
     <li
       className="rounded-2xl border border-[#e1e6ec] bg-white p-3.5"
@@ -128,7 +129,9 @@ export function CountItemRow({
             value={value}
             onChange={(event) => onChange(event.target.value)}
             aria-invalid={error ? true : undefined}
-            aria-describedby={error ? errorId : undefined}
+            aria-describedby={
+              [item.needsEntry && hintId, error && errorId].filter(Boolean).join(" ") || undefined
+            }
             className="h-11 w-full min-w-0 bg-transparent text-center text-lg font-semibold tabular-nums text-[#071d38] outline-none"
           />
           <button
@@ -141,6 +144,15 @@ export function CountItemRow({
           </button>
         </div>
       </div>
+      {item.needsEntry && (
+        <p
+          id={hintId}
+          className="mt-2 rounded-xl bg-[#fff4e5] px-3 py-2 text-sm text-[#6b4a33]"
+          data-needs-entry="true"
+        >
+          Please count this one and enter the number you see, even if it matches.
+        </p>
+      )}
       {error && (
         <p id={errorId} className="mt-1.5 text-sm text-[#a83340]">
           {error}
@@ -453,6 +465,9 @@ export function InventoryCountForm({
   const [entries, setEntries] = useState<Record<string, string>>(
     () => initialEntries ?? initialCountEntries(page.items),
   );
+  // Items the counter typed or stepped, including back to the expected number.
+  const [entered, setEntered] = useState<ReadonlySet<string>>(new Set());
+  const asked = page.items.filter((item) => item.needsEntry).length;
   const [phase, setPhase] = useState<"editing" | "confirming" | "stale">(initialPhase);
   const [showErrors, setShowErrors] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -504,7 +519,7 @@ export function InventoryCountForm({
     try {
       setSummary(
         await onSubmit(
-          buildCountSubmission(page.items, entries),
+          buildCountSubmission(page.items, entries, entered),
           requestKey.current,
           buildCountNotes(page.items, notes),
         ),
@@ -545,7 +560,10 @@ export function InventoryCountForm({
       ) : (
         <p className="rounded-2xl bg-[#eef3f8] px-4 py-3 text-sm text-[#344256]">
           Check every item on the shelf. Each one starts at the expected number: change anything
-          that doesn't match. Saving confirms you counted all {page.items.length}.
+          that doesn't match.
+          {asked > 0 &&
+            ` ${asked === 1 ? "One item starts" : `${asked} items start`} empty: enter what you see.`}{" "}
+          Saving confirms you counted all {page.items.length}.
         </p>
       )}
       {error && (
@@ -563,9 +581,10 @@ export function InventoryCountForm({
             item={item}
             value={entries[item.inventoryItemId] ?? ""}
             error={showErrors ? review.errors[item.inventoryItemId] : undefined}
-            onChange={(value) =>
-              setEntries((current) => ({ ...current, [item.inventoryItemId]: value }))
-            }
+            onChange={(value) => {
+              setEntries((current) => ({ ...current, [item.inventoryItemId]: value }));
+              setEntered((current) => new Set(current).add(item.inventoryItemId));
+            }}
           />
         ))}
       </ul>
@@ -596,7 +615,7 @@ export function InventoryCountForm({
                 if (onPreview && review.changed.length > 0) {
                   // A prediction only: if it fails, the save still decides and reports.
                   setPreviewing(true);
-                  onPreview(buildCountSubmission(page.items, entries))
+                  onPreview(buildCountSubmission(page.items, entries, entered))
                     .then(setPreview)
                     .catch(() => setPreview(null))
                     .finally(() => setPreviewing(false));

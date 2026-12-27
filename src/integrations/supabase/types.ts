@@ -3636,6 +3636,26 @@ export type Database = {
         }
         Returns: Json
       }
+      reconcile_inventory_count_lines: {
+        Args: {
+          _exceptional: boolean
+          _expected_versions: Json
+          _gain_line_ids: string[]
+          _loss_line_ids: string[]
+          _organization_id: string
+          _reason: string
+          _request_key: string
+        }
+        Returns: Json
+      }
+      list_inventory_count_relocations: {
+        Args: {
+          _before?: string
+          _limit?: number
+          _organization_id: string
+        }
+        Returns: Json[]
+      }
       list_inventory_additional_stock_approvals: {
         Args: {
           _before?: string

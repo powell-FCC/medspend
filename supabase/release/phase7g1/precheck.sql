@@ -425,16 +425,25 @@ BEGIN
       ('overloads', 'get_inventory_count_location', '1'),
       ('overloads', 'get_inventory_location_home', '0'),
       ('overloads', 'get_inventory_overview', '1'),
+      ('overloads', 'inventory_blocking_losses', '0'),
+      ('overloads', 'inventory_count_confirmation', '0'),
+      ('overloads', 'inventory_count_entry_needed', '0'),
       ('overloads', 'inventory_count_gain_recount', '0'),
       ('overloads', 'inventory_count_gains_moved', '0'),
       ('overloads', 'inventory_count_review_evaluate', '1'),
       ('overloads', 'inventory_count_submit', '1'),
       ('overloads', 'inventory_countable_balances', '1'),
+      ('overloads', 'inventory_item_history', '0'),
+      ('overloads', 'inventory_linkable_losses', '0'),
+      ('overloads', 'inventory_open_loss_places', '0'),
+      ('overloads', 'inventory_place_names', '0'),
+      ('overloads', 'inventory_recorded_elsewhere', '0'),
       ('overloads', 'inventory_unassigned_left_at', '0'),
       ('overloads', 'inventory_uncounted_receivers', '0'),
       ('overloads', 'issue_inventory_location_label', '1'),
       ('overloads', 'list_inventory_additional_stock_approvals', '0'),
       ('overloads', 'list_inventory_count_gain_checks', '0'),
+      ('overloads', 'list_inventory_count_relocations', '0'),
       ('overloads', 'list_inventory_item_requests', '0'),
       ('overloads', 'list_inventory_location_count_status', '1'),
       ('overloads', 'list_inventory_location_events', '0'),
@@ -442,6 +451,7 @@ BEGIN
       ('overloads', 'move_inventory_stock', '1'),
       ('overloads', 'preview_inventory_count', '1'),
       ('overloads', 'put_away_inventory_stock', '0'),
+      ('overloads', 'reconcile_inventory_count_lines', '0'),
       ('overloads', 'replace_inventory_location_labels', '1'),
       ('overloads', 'request_inventory_item', '0'),
       ('overloads', 'resolve_inventory_count_label', '1'),
@@ -580,6 +590,10 @@ BEGIN
                        ('list_inventory_additional_stock_approvals'), ('inventory_count_submit'),
                        ('list_inventory_count_gain_checks'), ('inventory_count_gain_recount'),
                        ('inventory_count_gains_moved'), ('inventory_uncounted_receivers'),
+                       ('inventory_item_history'), ('inventory_blocking_losses'), ('inventory_open_loss_places'), ('inventory_linkable_losses'),
+                       ('inventory_recorded_elsewhere'), ('inventory_place_names'),
+                       ('inventory_count_entry_needed'), ('inventory_count_confirmation'),
+                       ('reconcile_inventory_count_lines'), ('list_inventory_count_relocations'),
                        ('inventory_unassigned_left_at'), ('get_inventory_count_location'),
                        ('preview_inventory_count'), ('inventory_count_review_evaluate'),
                        ('inventory_countable_balances'), ('submit_inventory_count'),
@@ -689,14 +703,15 @@ BEGIN
             CASE WHEN to_regclass('public.' || t.name) IS NULL THEN 'absent' ELSE
             coalesce((xpath('/row/h/text()', query_to_xml(format(
               'SELECT md5(string_agg(j, %L ORDER BY j)) AS h FROM (SELECT (to_jsonb(r) - %L::text[])::text AS j FROM public.%I r) s',
-              ',', '{parent_id,location_type,created_by,archived_at,archived_by,unassigned_quantity,additional_stock_acknowledged,last_decreased_at}', t.name), false, true, '')))[1]::text, 'empty') END
+              ',', '{parent_id,location_type,created_by,archived_at,archived_by,unassigned_quantity,additional_stock_acknowledged,recorded_elsewhere,quantity_confirmed,last_decreased_at}', t.name), false, true, '')))[1]::text, 'empty') END
           FROM (VALUES
             ('inventory_items'), ('inventory_location_balances'), ('inventory_adjustments'), ('inventory_transfers'),
             ('inventory_locations'), ('inventory_location_labels'), ('inventory_count_sessions'), ('inventory_count_lines'),
             ('inventory_count_policies'), ('inventory_replenishment_rules'), ('supply_request_receipts'),
             ('financial_document_removals'), ('organizations'), ('organization_memberships'),
             ('inventory_count_line_evaluations'), ('inventory_count_line_decisions'),
-            ('inventory_location_items'), ('inventory_location_events'), ('inventory_item_requests')
+            ('inventory_location_items'), ('inventory_location_events'), ('inventory_item_requests'),
+            ('inventory_count_relocations')
           ) AS t(name)
         
           -- Integrity: each must read 0 (precheck and postcheck assert it). Review rows are checked
@@ -772,7 +787,21 @@ BEGIN
               SELECT (SELECT count(*) FROM public.inventory_locations) - (SELECT count(*) FROM tree) AS n'),
             ('gains approved over Unassigned stock without an acknowledgment',
              'SELECT count(*) AS n FROM public.inventory_count_line_decisions
-               WHERE decision = ''approved'' AND applied_delta > 0 AND unassigned_quantity > 0 AND NOT additional_stock_acknowledged')
+               WHERE decision = ''approved'' AND applied_delta > 0 AND unassigned_quantity > 0 AND NOT additional_stock_acknowledged'),
+            ('gains approved over stock recorded elsewhere without a match or an acknowledgment',
+             'SELECT count(*) AS n FROM public.inventory_count_line_decisions d
+               WHERE d.decision = ''approved'' AND d.applied_delta > 0 AND jsonb_array_length(d.recorded_elsewhere) > 0 AND NOT d.additional_stock_acknowledged
+                 AND NOT EXISTS (SELECT 1 FROM public.inventory_count_relocations r WHERE r.gain_count_line_id = d.count_line_id)'),
+            ('counted losses matched for more than was missing',
+             'SELECT count(*) AS n FROM (SELECT r.loss_count_line_id FROM public.inventory_count_relocations r
+                 JOIN public.inventory_count_line_evaluations e ON e.count_line_id = r.loss_count_line_id
+                 GROUP BY r.loss_count_line_id, e.delta HAVING sum(r.quantity) > -e.delta) over_matched'),
+            ('matched gains not matched in full, or matched to a loss that was not applied',
+             'SELECT count(*) AS n FROM (SELECT r.gain_count_line_id FROM public.inventory_count_relocations r
+                 JOIN public.inventory_count_line_evaluations e ON e.count_line_id = r.gain_count_line_id
+                 GROUP BY r.gain_count_line_id, e.delta
+                 HAVING sum(r.quantity) <> e.delta OR bool_or(NOT EXISTS (SELECT 1 FROM public.inventory_adjustments a
+                   WHERE a.inventory_count_line_id = r.loss_count_line_id))) unmatched')
           ) AS location_checks(check_name, check_sql)
         
           -- Review and setup state (informational). The migration writes no evaluation, decision, event
@@ -798,7 +827,8 @@ BEGIN
             ('assignments by source', 'SELECT coalesce(string_agg(source || ''='' || n, '' '' ORDER BY source), ''none'') AS n
                FROM (SELECT source, count(*) AS n FROM public.inventory_location_items GROUP BY 1) a'),
             ('setup events', 'SELECT count(*) AS n FROM public.inventory_location_events'),
-            ('item requests', 'SELECT count(*) AS n FROM public.inventory_item_requests')
+            ('item requests', 'SELECT count(*) AS n FROM public.inventory_item_requests'),
+            ('gains matched to losses', 'SELECT count(*) AS n FROM public.inventory_count_relocations')
           ) AS setup_states(state_name, state_sql)
         ) fingerprint
       ) current_state
@@ -851,6 +881,10 @@ BEGIN
                      ('list_inventory_additional_stock_approvals'), ('inventory_count_submit'),
                      ('list_inventory_count_gain_checks'), ('inventory_count_gain_recount'),
                      ('inventory_count_gains_moved'), ('inventory_uncounted_receivers'),
+                     ('inventory_item_history'), ('inventory_blocking_losses'), ('inventory_open_loss_places'), ('inventory_linkable_losses'),
+                     ('inventory_recorded_elsewhere'), ('inventory_place_names'),
+                     ('inventory_count_entry_needed'), ('inventory_count_confirmation'),
+                     ('reconcile_inventory_count_lines'), ('list_inventory_count_relocations'),
                      ('inventory_unassigned_left_at'), ('get_inventory_count_location'),
                      ('preview_inventory_count'), ('inventory_count_review_evaluate'),
                      ('inventory_countable_balances'), ('submit_inventory_count'),
@@ -960,14 +994,15 @@ BEGIN
           CASE WHEN to_regclass('public.' || t.name) IS NULL THEN 'absent' ELSE
           coalesce((xpath('/row/h/text()', query_to_xml(format(
             'SELECT md5(string_agg(j, %L ORDER BY j)) AS h FROM (SELECT (to_jsonb(r) - %L::text[])::text AS j FROM public.%I r) s',
-            ',', '{parent_id,location_type,created_by,archived_at,archived_by,unassigned_quantity,additional_stock_acknowledged,last_decreased_at}', t.name), false, true, '')))[1]::text, 'empty') END
+            ',', '{parent_id,location_type,created_by,archived_at,archived_by,unassigned_quantity,additional_stock_acknowledged,recorded_elsewhere,quantity_confirmed,last_decreased_at}', t.name), false, true, '')))[1]::text, 'empty') END
         FROM (VALUES
           ('inventory_items'), ('inventory_location_balances'), ('inventory_adjustments'), ('inventory_transfers'),
           ('inventory_locations'), ('inventory_location_labels'), ('inventory_count_sessions'), ('inventory_count_lines'),
           ('inventory_count_policies'), ('inventory_replenishment_rules'), ('supply_request_receipts'),
           ('financial_document_removals'), ('organizations'), ('organization_memberships'),
           ('inventory_count_line_evaluations'), ('inventory_count_line_decisions'),
-          ('inventory_location_items'), ('inventory_location_events'), ('inventory_item_requests')
+          ('inventory_location_items'), ('inventory_location_events'), ('inventory_item_requests'),
+          ('inventory_count_relocations')
         ) AS t(name)
       
         -- Integrity: each must read 0 (precheck and postcheck assert it). Review rows are checked
@@ -1043,7 +1078,21 @@ BEGIN
             SELECT (SELECT count(*) FROM public.inventory_locations) - (SELECT count(*) FROM tree) AS n'),
           ('gains approved over Unassigned stock without an acknowledgment',
            'SELECT count(*) AS n FROM public.inventory_count_line_decisions
-             WHERE decision = ''approved'' AND applied_delta > 0 AND unassigned_quantity > 0 AND NOT additional_stock_acknowledged')
+             WHERE decision = ''approved'' AND applied_delta > 0 AND unassigned_quantity > 0 AND NOT additional_stock_acknowledged'),
+          ('gains approved over stock recorded elsewhere without a match or an acknowledgment',
+           'SELECT count(*) AS n FROM public.inventory_count_line_decisions d
+             WHERE d.decision = ''approved'' AND d.applied_delta > 0 AND jsonb_array_length(d.recorded_elsewhere) > 0 AND NOT d.additional_stock_acknowledged
+               AND NOT EXISTS (SELECT 1 FROM public.inventory_count_relocations r WHERE r.gain_count_line_id = d.count_line_id)'),
+          ('counted losses matched for more than was missing',
+           'SELECT count(*) AS n FROM (SELECT r.loss_count_line_id FROM public.inventory_count_relocations r
+               JOIN public.inventory_count_line_evaluations e ON e.count_line_id = r.loss_count_line_id
+               GROUP BY r.loss_count_line_id, e.delta HAVING sum(r.quantity) > -e.delta) over_matched'),
+          ('matched gains not matched in full, or matched to a loss that was not applied',
+           'SELECT count(*) AS n FROM (SELECT r.gain_count_line_id FROM public.inventory_count_relocations r
+               JOIN public.inventory_count_line_evaluations e ON e.count_line_id = r.gain_count_line_id
+               GROUP BY r.gain_count_line_id, e.delta
+               HAVING sum(r.quantity) <> e.delta OR bool_or(NOT EXISTS (SELECT 1 FROM public.inventory_adjustments a
+                 WHERE a.inventory_count_line_id = r.loss_count_line_id))) unmatched')
         ) AS location_checks(check_name, check_sql)
       
         -- Review and setup state (informational). The migration writes no evaluation, decision, event
@@ -1069,7 +1118,8 @@ BEGIN
           ('assignments by source', 'SELECT coalesce(string_agg(source || ''='' || n, '' '' ORDER BY source), ''none'') AS n
              FROM (SELECT source, count(*) AS n FROM public.inventory_location_items GROUP BY 1) a'),
           ('setup events', 'SELECT count(*) AS n FROM public.inventory_location_events'),
-          ('item requests', 'SELECT count(*) AS n FROM public.inventory_item_requests')
+          ('item requests', 'SELECT count(*) AS n FROM public.inventory_item_requests'),
+          ('gains matched to losses', 'SELECT count(*) AS n FROM public.inventory_count_relocations')
         ) AS setup_states(state_name, state_sql)
       ) fingerprint
     ) current_state
@@ -1116,6 +1166,10 @@ SELECT section, key, value FROM (
                ('list_inventory_additional_stock_approvals'), ('inventory_count_submit'),
                ('list_inventory_count_gain_checks'), ('inventory_count_gain_recount'),
                ('inventory_count_gains_moved'), ('inventory_uncounted_receivers'),
+               ('inventory_item_history'), ('inventory_blocking_losses'), ('inventory_open_loss_places'), ('inventory_linkable_losses'),
+               ('inventory_recorded_elsewhere'), ('inventory_place_names'),
+               ('inventory_count_entry_needed'), ('inventory_count_confirmation'),
+               ('reconcile_inventory_count_lines'), ('list_inventory_count_relocations'),
                ('inventory_unassigned_left_at'), ('get_inventory_count_location'),
                ('preview_inventory_count'), ('inventory_count_review_evaluate'),
                ('inventory_countable_balances'), ('submit_inventory_count'),
@@ -1225,14 +1279,15 @@ SELECT section, key, value FROM (
     CASE WHEN to_regclass('public.' || t.name) IS NULL THEN 'absent' ELSE
     coalesce((xpath('/row/h/text()', query_to_xml(format(
       'SELECT md5(string_agg(j, %L ORDER BY j)) AS h FROM (SELECT (to_jsonb(r) - %L::text[])::text AS j FROM public.%I r) s',
-      ',', '{parent_id,location_type,created_by,archived_at,archived_by,unassigned_quantity,additional_stock_acknowledged,last_decreased_at}', t.name), false, true, '')))[1]::text, 'empty') END
+      ',', '{parent_id,location_type,created_by,archived_at,archived_by,unassigned_quantity,additional_stock_acknowledged,recorded_elsewhere,quantity_confirmed,last_decreased_at}', t.name), false, true, '')))[1]::text, 'empty') END
   FROM (VALUES
     ('inventory_items'), ('inventory_location_balances'), ('inventory_adjustments'), ('inventory_transfers'),
     ('inventory_locations'), ('inventory_location_labels'), ('inventory_count_sessions'), ('inventory_count_lines'),
     ('inventory_count_policies'), ('inventory_replenishment_rules'), ('supply_request_receipts'),
     ('financial_document_removals'), ('organizations'), ('organization_memberships'),
     ('inventory_count_line_evaluations'), ('inventory_count_line_decisions'),
-    ('inventory_location_items'), ('inventory_location_events'), ('inventory_item_requests')
+    ('inventory_location_items'), ('inventory_location_events'), ('inventory_item_requests'),
+    ('inventory_count_relocations')
   ) AS t(name)
 
   -- Integrity: each must read 0 (precheck and postcheck assert it). Review rows are checked
@@ -1308,7 +1363,21 @@ SELECT section, key, value FROM (
       SELECT (SELECT count(*) FROM public.inventory_locations) - (SELECT count(*) FROM tree) AS n'),
     ('gains approved over Unassigned stock without an acknowledgment',
      'SELECT count(*) AS n FROM public.inventory_count_line_decisions
-       WHERE decision = ''approved'' AND applied_delta > 0 AND unassigned_quantity > 0 AND NOT additional_stock_acknowledged')
+       WHERE decision = ''approved'' AND applied_delta > 0 AND unassigned_quantity > 0 AND NOT additional_stock_acknowledged'),
+    ('gains approved over stock recorded elsewhere without a match or an acknowledgment',
+     'SELECT count(*) AS n FROM public.inventory_count_line_decisions d
+       WHERE d.decision = ''approved'' AND d.applied_delta > 0 AND jsonb_array_length(d.recorded_elsewhere) > 0 AND NOT d.additional_stock_acknowledged
+         AND NOT EXISTS (SELECT 1 FROM public.inventory_count_relocations r WHERE r.gain_count_line_id = d.count_line_id)'),
+    ('counted losses matched for more than was missing',
+     'SELECT count(*) AS n FROM (SELECT r.loss_count_line_id FROM public.inventory_count_relocations r
+         JOIN public.inventory_count_line_evaluations e ON e.count_line_id = r.loss_count_line_id
+         GROUP BY r.loss_count_line_id, e.delta HAVING sum(r.quantity) > -e.delta) over_matched'),
+    ('matched gains not matched in full, or matched to a loss that was not applied',
+     'SELECT count(*) AS n FROM (SELECT r.gain_count_line_id FROM public.inventory_count_relocations r
+         JOIN public.inventory_count_line_evaluations e ON e.count_line_id = r.gain_count_line_id
+         GROUP BY r.gain_count_line_id, e.delta
+         HAVING sum(r.quantity) <> e.delta OR bool_or(NOT EXISTS (SELECT 1 FROM public.inventory_adjustments a
+           WHERE a.inventory_count_line_id = r.loss_count_line_id))) unmatched')
   ) AS location_checks(check_name, check_sql)
 
   -- Review and setup state (informational). The migration writes no evaluation, decision, event
@@ -1334,7 +1403,8 @@ SELECT section, key, value FROM (
     ('assignments by source', 'SELECT coalesce(string_agg(source || ''='' || n, '' '' ORDER BY source), ''none'') AS n
        FROM (SELECT source, count(*) AS n FROM public.inventory_location_items GROUP BY 1) a'),
     ('setup events', 'SELECT count(*) AS n FROM public.inventory_location_events'),
-    ('item requests', 'SELECT count(*) AS n FROM public.inventory_item_requests')
+    ('item requests', 'SELECT count(*) AS n FROM public.inventory_item_requests'),
+    ('gains matched to losses', 'SELECT count(*) AS n FROM public.inventory_count_relocations')
   ) AS setup_states(state_name, state_sql)
 ) fingerprint
 ORDER BY ord, section, key;

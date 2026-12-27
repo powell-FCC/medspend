@@ -13,11 +13,16 @@ import {
   additionalStockPlan,
   approvalBlock,
   mayBeUnassignedStock,
+  inDoubtNote,
+  needsSource,
+  rejectWarning,
   reviewErrorKind,
+  settlePlan,
   staffCountReason,
   COUNT_REVIEW_RULES,
   type CountReviewQueueRow,
 } from "../src/inventory/count-review.ts";
+import { buildCountSubmission, initialCountEntries, reviewCount } from "../src/inventory/count.ts";
 import type { ItemRequestRow } from "../src/inventory/item-requests.ts";
 import { DEFAULT_PUBLIC_APP_ORIGIN, publicAppOrigin } from "../src/inventory/public-origin.ts";
 import {
@@ -193,7 +198,9 @@ writeFileSync(
   export * from "@/components/cabinets/item-forms";
   export * from "@/components/cabinets/location-forms";
   export { ItemRequestsView, ResolveRequestForm } from "@/components/inventory/workspace/ItemRequestsTab";
-  export { GainNotice, QueueCard } from "@/components/inventory/workspace/CountReviewTab";
+  export { AdditionalStockApprovals, CountRelocations, GainNotice, QueueCard } from "@/components/inventory/workspace/CountReviewTab";
+  export { GainSourceForm } from "@/components/inventory/workspace/GainSourceDialog";
+  export { CountItemRow, InventoryCountForm } from "@/components/count/InventoryCountForm";
 `,
 );
 const bundlePath = join(cacheDir, "bundle.cjs");
@@ -695,7 +702,39 @@ const check = (
   unassignedQuantity,
   recountPlaces,
   recountHere,
+  openLosses: [],
+  matchableLosses: [],
+  recordedElsewhere: [],
 });
+type Check = NonNullable<CountReviewQueueRow["gainCheck"]>;
+// Extra stock at Cabinet A while the item is on record at Kit.
+const elsewhereCheck = (overrides: Partial<Check> = {}): Check => ({
+  ...check("0"),
+  recordedElsewhere: [{ locationId: "Kit", path: "Kit", quantity: "10", recentlyMissing: "0" }],
+  ...overrides,
+});
+const missingAtKit = (overrides: Partial<Check["matchableLosses"][number]> = {}) => ({
+  countLineId: "loss",
+  locationId: "Kit",
+  path: "Kit",
+  missing: "10",
+  applied: false,
+  countedAt: "2026-12-20T16:00:00Z",
+  ...overrides,
+});
+const shortAtKit = (state: "waiting" | "recount" | "moved") =>
+  elsewhereCheck({
+    openLosses: [
+      {
+        locationId: "Kit",
+        path: "Kit",
+        state,
+        countLineId: state === "moved" ? null : "loss",
+        missing: "10",
+      },
+    ],
+    matchableLosses: state === "waiting" ? [missingAtKit()] : [],
+  });
 const queueRow = (overrides: Partial<CountReviewQueueRow> = {}) =>
   ({
     countLineId: "line",
@@ -814,6 +853,289 @@ test("a held gain that may be a delivery leads with a recount", () => {
   const ordinary = card(queueRow({ gainCheck: check("0") }));
   assert.ok(solid(ordinary, "Approve") && !disabled(ordinary, "Approve"));
   assert.doesNotMatch(textOf(ordinary), /additional stock|still in Unassigned|Recount /);
+});
+
+test("extra stock that is on record elsewhere asks where it came from", () => {
+  const recorded = queueRow({ gainCheck: elsewhereCheck() });
+  assert.ok(needsSource(recorded));
+  assert.match(approvalBlock(recorded) ?? "", /Say where the extra stock came from/);
+  assert.deepEqual(additionalStockPlan(recorded), { allowed: true, exceptional: false });
+  // Counted short elsewhere and not settled: not approvable at all, not even as new stock.
+  for (const state of ["waiting", "recount", "moved", "review"] as const) {
+    const row = queueRow({ gainCheck: shortAtKit(state) });
+    const why =
+      state === "moved"
+        ? /^Count .*Kit first\. Its stock came from a place that was counted short/
+        : state === "review"
+          ? /^Decide the newer count at .*Kit first/
+          : /Kit is short of this item\. Settle that first/;
+    assert.match(approvalBlock(row) ?? "", why, state);
+    assert.deepEqual(additionalStockPlan(row), { allowed: false }, state);
+  }
+  // Both places in doubt: approvable, but the reviewer is told about the other one first.
+  const both = queueRow({
+    gainCheck: { ...elsewhereCheck(), alsoInDoubt: [{ locationId: "Kit", path: "Kit" }] },
+  });
+  assert.deepEqual(additionalStockPlan(both), { allowed: true, exceptional: false });
+  assert.equal(
+    inDoubtNote(both),
+    "Kit was also counted short, and a newer count there is waiting. It may be the same stock.",
+  );
+  assert.equal(inDoubtNote(recorded), null);
+  // Stock that must be counted again first comes before the question.
+  const stale = queueRow({ gainCheck: { ...elsewhereCheck(), recountPlaces: "Kit" } });
+  assert.equal(needsSource(stale), false);
+  assert.deepEqual(additionalStockPlan(stale), { allowed: false });
+  for (const text of [
+    "Tape was counted short at Kit, and that is not settled, so this may be the same stock.",
+    "Tape is also recorded at Kit. Say whether this is the same stock or new stock before approving.",
+    "The missing stock of Tape can no longer be matched: it was rejected, replaced or already matched.",
+  ])
+    assert.equal(reviewErrorKind(text), "recount_needed", text);
+  assert.ok(COUNT_REVIEW_RULES.M);
+  assert.doesNotMatch(staffCountReason("M"), /Kit|loss|reconcil/i);
+});
+
+test("settling extra stock against missing stock: amounts, own counts and versions", () => {
+  const gain = queueRow({ difference: "10", currentVersion: 5, gainCheck: shortAtKit("waiting") });
+  const loss = queueRow({
+    countLineId: "loss",
+    difference: "-10",
+    currentVersion: 9,
+    gainCheck: undefined,
+  });
+  const pick = new Set(["loss"]);
+  assert.deepEqual(settlePlan(gain, pick, [gain, loss]), {
+    kind: "ready",
+    exceptional: false,
+    versions: { line: 5, loss: 9 },
+  });
+  const blocked = (plan: ReturnType<typeof settlePlan>) =>
+    plan.kind === "blocked" ? plan.reason : "ready";
+  assert.match(blocked(settlePlan(gain, new Set(), [gain, loss])), /Choose where it is missing/);
+  assert.match(
+    blocked(settlePlan({ ...gain, difference: "10.5" }, pick, [gain, loss])),
+    /^10\.5 extra is more than the 10 missing there/,
+  );
+  assert.match(blocked(settlePlan(gain, pick, [gain])), /not among the counts shown/);
+  // Stock already lowered has no line to wait for.
+  const lowered = queueRow({
+    difference: "2",
+    gainCheck: elsewhereCheck({ matchableLosses: [missingAtKit({ applied: true, missing: "2" })] }),
+  });
+  assert.deepEqual(settlePlan(lowered, pick, [lowered]), {
+    kind: "ready",
+    exceptional: false,
+    versions: { line: 1 },
+  });
+  // One's own count: never, unless the only administrator, and then never mixed with another's.
+  const own = { isOwnSubmission: true };
+  const only = { ...own, exceptionEligible: true };
+  assert.match(blocked(settlePlan(gain, pick, [gain, { ...loss, ...own }])), /another admin/);
+  assert.match(blocked(settlePlan({ ...gain, ...own }, pick, [gain, loss])), /another admin/);
+  assert.match(
+    blocked(settlePlan(gain, pick, [gain, { ...loss, ...only }])),
+    /Approve your own count of the missing stock first/,
+  );
+  assert.match(
+    blocked(settlePlan({ ...gain, ...only }, pick, [gain, loss])),
+    /Approve the missing stock first/,
+  );
+  const both = settlePlan({ ...gain, ...only }, pick, [gain, { ...loss, ...only }]);
+  assert.equal(both.kind === "ready" && both.exceptional, true);
+  // Decimal quantities are compared exactly.
+  const decimals = queueRow({
+    difference: "0.3",
+    gainCheck: elsewhereCheck({
+      matchableLosses: [
+        missingAtKit({ applied: true, missing: "0.1" }),
+        missingAtKit({ applied: true, missing: "0.2", countLineId: "loss2" }),
+      ],
+    }),
+  });
+  assert.equal(settlePlan(decimals, new Set(["loss", "loss2"]), []).kind, "ready");
+  // Sending one side back says what that leaves open.
+  assert.match(
+    rejectWarning(loss, [gain, loss]) ?? "",
+    /cannot be approved until Cabinet A is counted/,
+  );
+  assert.match(rejectWarning(lowered, []) ?? "", /Kit was already lowered/);
+  assert.equal(rejectWarning(gain, [gain, loss]), null);
+  assert.equal(rejectWarning(loss, [loss]), null);
+});
+
+test("the card and the dialog offer three answers and never guess", () => {
+  const card = (gainCheck: Check, overrides: Partial<CountReviewQueueRow> = {}) =>
+    textOf(
+      render(ui.QueueCard, {
+        row: queueRow({ gainCheck, ...overrides }),
+        selected: false,
+        busy: false,
+        onSelect: noop,
+        onApprove: noop,
+        onReject: noop,
+        onApproveAdditional: noop,
+        onSource: noop,
+      }),
+    );
+  const recorded = card(elsewhereCheck());
+  assert.match(
+    recorded,
+    /Also on record at Kit\. Say whether this is the same stock or new\. Open Kit/,
+  );
+  assert.match(recorded, /Where did it come from\?/);
+  assert.doesNotMatch(recorded, /Approve/, "no one-click approval");
+  assert.match(
+    card(shortAtKit("waiting")),
+    /Kit is short of this item, so it may be the same stock\. Settle both together/,
+  );
+  assert.match(
+    card(shortAtKit("recount")),
+    /Kit was counted short of this item and that is not settled\. Count Kit again first/,
+  );
+  assert.doesNotMatch(card(elsewhereCheck(), { isOwnSubmission: true }), /Where did it come from/);
+
+  const dialog = (gainCheck: Check, initialSource: string | null) =>
+    render(ui.GainSourceForm, {
+      row: queueRow({ gainCheck, difference: "10" }),
+      rows: [],
+      busy: false,
+      error: null,
+      onClose: noop,
+      onSettle: noop,
+      onNewStock: noop,
+      onRecount: noop,
+      initialSource,
+    });
+  const opened = dialog(shortAtKit("waiting"), null);
+  assert.equal(opened.match(/type="radio"/g)?.length, 3);
+  assert.doesNotMatch(opened, /checked=""/, "nothing is chosen for the reviewer");
+  assert.match(textOf(opened), /Another place .*New stock .*Not sure yet/);
+  assert.doesNotMatch(textOf(opened), /Settle both|Approve as new/);
+  const same = textOf(dialog(shortAtKit("waiting"), "elsewhere"));
+  assert.match(same, /Kit: 10 rolls missing Counted .* waiting for review/);
+  assert.match(same, /Settle both/);
+  assert.match(
+    textOf(dialog(elsewhereCheck(), "elsewhere")),
+    /No other place is short of it yet\. Count Kit/,
+  );
+  assert.match(
+    textOf(dialog(shortAtKit("recount"), "elsewhere")),
+    /found Kit short was sent back or replaced\. Count Kit again/,
+  );
+  const added = dialog(elsewhereCheck(), "new");
+  assert.match(textOf(added), /Also on record: Kit \(10\)\. Check that it is not the same stock/);
+  assert.match(textOf(added), /How do you know it is new\?/);
+  assert.match(added, /<button[^>]*disabled=""[^>]*>Approve as new stock</, "needs a reason");
+  assert.match(
+    textOf(dialog(shortAtKit("recount"), "new")),
+    /Kit may hold the same stock\. Settle that first/,
+  );
+  const unknown = textOf(dialog(elsewhereCheck(), "unknown"));
+  assert.match(unknown, /Nothing changes\. The count keeps waiting/);
+  assert.match(unknown, /Leave it waiting Request recount/);
+});
+
+test("matched stock and new stock keep a readable record", () => {
+  const moved = textOf(
+    render(ui.CountRelocations, {
+      rows: [
+        {
+          relocationId: "r",
+          reconciledAt: "2026-12-21T15:00:00Z",
+          reconciledByName: "Alex Admin",
+          quantity: "10",
+          itemName: "Athletic Tape",
+          unit: "roll",
+          fromPath: "Kit",
+          toPath: "Cabinet A",
+          reason: "Same box",
+        },
+      ],
+    }),
+  );
+  assert.match(
+    moved,
+    /Settled as moved stock Athletic Tape 10 roll from Kit to Cabinet A Alex Admin/,
+  );
+  assert.equal(render(ui.CountRelocations, { rows: [] }), "");
+  const added = (overrides: object) =>
+    textOf(
+      render(ui.AdditionalStockApprovals, {
+        rows: [
+          {
+            countLineId: "line",
+            decidedAt: "2026-12-21T15:00:00Z",
+            decidedByName: "Alex Admin",
+            reason: "Bought locally",
+            appliedDelta: "4",
+            unassignedQuantity: "0",
+            recordedElsewhere: null,
+            exceptionalSelfApproval: false,
+            itemName: "Athletic Tape",
+            unit: "roll",
+            locationPath: "Cabinet A",
+            ...overrides,
+          },
+        ],
+      }),
+    );
+  assert.match(
+    added({ recordedElsewhere: elsewhereCheck().recordedElsewhere }),
+    /while on record at Kit \(10\) ·/,
+  );
+  assert.doesNotMatch(
+    added({ recordedElsewhere: elsewhereCheck().recordedElsewhere }),
+    /Unassigned/,
+  );
+  assert.match(added({ unassignedQuantity: "3" }), /while 3 were in Unassigned ·/);
+});
+
+test("only an item with an open question starts empty and must be entered", () => {
+  const line = (id: string, needsEntry?: boolean) => ({
+    inventoryItemId: id,
+    name: id,
+    sku: null,
+    manufacturer: null,
+    unit: "roll",
+    active: true,
+    quantity: "5",
+    version: 2,
+    ...(needsEntry === undefined ? {} : { needsEntry }),
+  });
+  const items = [line("Tape"), line("Gauze", true), line("Wrap", false)];
+  const entries = initialCountEntries(items);
+  assert.deepEqual(entries, { Tape: "5", Gauze: "", Wrap: "5" });
+  assert.equal(reviewCount(items, entries).complete, false, "the open question has to be answered");
+  // The expected number, entered: a statement. Untouched lines say nothing.
+  assert.deepEqual(
+    buildCountSubmission(items, { ...entries, Gauze: "5" }).map((l) => l.quantityConfirmed),
+    [undefined, true, undefined],
+  );
+  // Stepped away and back, or changed: a statement too.
+  assert.deepEqual(
+    buildCountSubmission(items, { ...entries, Gauze: "4", Wrap: "6" }, new Set(["Tape"])).map(
+      (l) => l.quantityConfirmed,
+    ),
+    [true, true, true],
+  );
+  const row = (item: object, value: string) =>
+    render(ui.CountItemRow, { item, value, onChange: noop });
+  assert.match(row(items[1], ""), /data-needs-entry="true"/);
+  assert.match(textOf(row(items[1], "")), /enter the number you see, even if it matches/);
+  assert.doesNotMatch(row(items[0], "5"), /data-needs-entry/);
+  const page = { location: { id: "l", name: "Cabinet A", lastCountedAt: null }, items };
+  const form = (shown: object[]) =>
+    textOf(
+      render(ui.InventoryCountForm, {
+        page: { ...page, items: shown },
+        onSubmit: noop,
+        onReload: noop,
+        onDone: noop,
+      }),
+    );
+  assert.match(form(items), /One item starts empty: enter what you see\./);
+  assert.doesNotMatch(form([items[0], items[2]]), /starts? empty|enter the number you see/);
 });
 
 test("a blocked invoice removal says not to record a move that did not happen", () => {

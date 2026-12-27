@@ -17,6 +17,9 @@ export interface CountItem {
   // Phase 7G.1: when stock of this item last left Unassigned (null: never). Sent back with the
   // count, so a gain counted before that is refused instead of counted twice.
   unassignedLeftAt?: string | null;
+  // Phase 7G.1: an open question about this item can only be answered by a number someone states
+  // here, so the field starts empty instead of at the expected quantity.
+  needsEntry?: boolean;
   underReview?: boolean;
   reviewSince?: string | null;
 }
@@ -40,6 +43,8 @@ export interface CountSubmissionLine {
   observedVersion: number;
   observedUnassignedLeftAt?: string | null;
   countedQuantity: string;
+  // The counter entered this number; an untouched expected number is not a statement.
+  quantityConfirmed?: true;
 }
 
 export interface CountSummary {
@@ -69,7 +74,7 @@ export interface CountHeldItem {
   ruleCodes: CountReviewRuleCode[];
 }
 
-export type CountReviewRuleCode = "L1" | "L2" | "Z" | "G" | "O" | "CL" | "CG" | "U";
+export type CountReviewRuleCode = "L1" | "L2" | "Z" | "G" | "O" | "CL" | "CG" | "U" | "M";
 
 // A prediction from the same rule the save applies; the save is the authority.
 export interface CountPreview {
@@ -250,16 +255,22 @@ export function reviewCount(items: CountItem[], entries: Record<string, string>)
   };
 }
 
-// Fields start at the system quantity: staff change only what doesn't match the shelf.
+// Fields start at the system quantity: staff change only what doesn't match the shelf. The few
+// items with an open question start empty.
 export function initialCountEntries(items: CountItem[]): Record<string, string> {
   return Object.fromEntries(
-    items.map((item) => [item.inventoryItemId, canonicalQuantity(item.quantity)]),
+    items.map((item) => [
+      item.inventoryItemId,
+      item.needsEntry ? "" : canonicalQuantity(item.quantity),
+    ]),
   );
 }
 
 export function buildCountSubmission(
   items: CountItem[],
   entries: Record<string, string>,
+  // Items whose number the counter entered or stepped, even back to the expected one.
+  entered: ReadonlySet<string> = new Set(),
 ): CountSubmissionLine[] {
   return items.map((item) => {
     const parsed = parseCountQuantity(entries[item.inventoryItemId] ?? "");
@@ -272,6 +283,11 @@ export function buildCountSubmission(
         ? {}
         : { observedUnassignedLeftAt: item.unassignedLeftAt }),
       countedQuantity: parsed.value,
+      ...(item.needsEntry ||
+      entered.has(item.inventoryItemId) ||
+      quantityDelta(item.quantity, parsed.value) !== "0"
+        ? { quantityConfirmed: true as const }
+        : {}),
     };
   });
 }

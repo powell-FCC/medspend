@@ -393,25 +393,70 @@ ALTER TABLE public.inventory_transfers ADD CONSTRAINT inventory_transfers_source
 
 ALTER TABLE public.inventory_count_line_evaluations DROP CONSTRAINT inventory_count_line_evaluations_rule_codes_check;
 ALTER TABLE public.inventory_count_line_evaluations ADD CONSTRAINT inventory_count_line_evaluations_rule_codes_check
-  CHECK (rule_codes <@ ARRAY['L1', 'L2', 'Z', 'G', 'O', 'CL', 'CG', 'U']);
+  CHECK (rule_codes <@ ARRAY['L1', 'L2', 'Z', 'G', 'O', 'CL', 'CG', 'U', 'M']);
 ALTER TABLE public.inventory_count_line_evaluations DROP CONSTRAINT inventory_count_line_evaluations_rule_version_check;
 ALTER TABLE public.inventory_count_line_evaluations ADD CONSTRAINT inventory_count_line_evaluations_rule_version_check
   CHECK (rule_version IN ('count-review-v1', 'count-review-v2'));
 ALTER TABLE public.inventory_count_line_evaluations ADD CONSTRAINT inventory_count_line_evaluations_rule_u_version_check
-  CHECK (rule_version = 'count-review-v2' OR NOT ('U' = ANY (rule_codes)));
+  CHECK (rule_version = 'count-review-v2' OR NOT (rule_codes && ARRAY['U', 'M']));
+-- What the counter stated about the quantity (R-4). TRUE: they entered or confirmed it (a changed
+-- quantity always is). FALSE: an unanswered question about this item here was put to them, and the
+-- expected number was saved without confirming it. NULL: an ordinary unchanged line, or a count
+-- from before Phase 7G.1. An attestation, not proof: the session says who and when.
+ALTER TABLE public.inventory_count_line_evaluations ADD COLUMN quantity_confirmed boolean NULL;
+ALTER TABLE public.inventory_count_line_evaluations ADD CONSTRAINT inventory_count_line_evaluations_confirmed_check
+  CHECK (rule_version <> 'count-review-v2' OR delta = 0 OR quantity_confirmed IS TRUE);
 
 ALTER TABLE public.inventory_count_line_decisions
   ADD COLUMN unassigned_quantity numeric NULL CHECK (unassigned_quantity IS NULL OR unassigned_quantity >= 0),
   ADD COLUMN additional_stock_acknowledged boolean NOT NULL DEFAULT false,
+  ADD COLUMN recorded_elsewhere jsonb NULL CHECK (recorded_elsewhere IS NULL OR jsonb_typeof(recorded_elsewhere) = 'array'),
   ADD CONSTRAINT inventory_count_line_decisions_additional_stock_check CHECK (
     NOT additional_stock_acknowledged
-    OR (decision = 'approved' AND applied_delta > 0 AND unassigned_quantity > 0
+    OR (decision = 'approved' AND applied_delta > 0
+        AND (unassigned_quantity > 0 OR jsonb_array_length(recorded_elsewhere) > 0)
         AND char_length(btrim(coalesce(reason, ''))) >= 10));
--- Every gain approval from 7G.1 on records the Unassigned quantity it was decided against.
+-- Every gain approval from 7G.1 on records the Unassigned quantity it was decided against, and
+-- where else the item was recorded.
 -- NOT VALID: binds new rows only and asserts nothing about earlier decisions.
 ALTER TABLE public.inventory_count_line_decisions
   ADD CONSTRAINT inventory_count_line_decisions_gain_evidence_check
-  CHECK (decision <> 'approved' OR applied_delta <= 0 OR unassigned_quantity IS NOT NULL) NOT VALID;
+  CHECK (decision <> 'approved' OR applied_delta <= 0
+         OR (unassigned_quantity IS NOT NULL AND recorded_elsewhere IS NOT NULL)) NOT VALID;
+
+-- Which counted loss an administrator matched to which counted gain (R-5): the same stock, found
+-- at another place. It cannot be derived: equal quantities do not show that stock moved.
+CREATE TABLE public.inventory_count_relocations (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id uuid NOT NULL REFERENCES public.organizations(id) ON DELETE CASCADE,
+  inventory_item_id uuid NOT NULL REFERENCES public.inventory_items(id) ON DELETE CASCADE,
+  gain_count_line_id uuid NOT NULL REFERENCES public.inventory_count_lines(id) ON DELETE CASCADE,
+  loss_count_line_id uuid NOT NULL REFERENCES public.inventory_count_lines(id) ON DELETE CASCADE,
+  quantity numeric NOT NULL CHECK (quantity > 0),
+  reconciled_by uuid NOT NULL REFERENCES auth.users(id),
+  reconciled_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  request_key text NOT NULL CHECK (btrim(request_key) <> '' AND char_length(request_key) <= 200),
+  CHECK (gain_count_line_id <> loss_count_line_id),
+  UNIQUE (gain_count_line_id, loss_count_line_id)
+);
+CREATE INDEX inventory_count_relocations_loss_idx ON public.inventory_count_relocations (loss_count_line_id);
+CREATE INDEX inventory_count_relocations_org_idx ON public.inventory_count_relocations (organization_id, reconciled_at DESC);
+
+CREATE FUNCTION public.tg_guard_inventory_count_relocation()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path TO 'public'
+AS $function$
+BEGIN
+  IF TG_OP = 'DELETE' AND NOT EXISTS (SELECT 1 FROM public.organizations WHERE id = OLD.organization_id) THEN
+    RETURN OLD;
+  END IF;
+  RAISE EXCEPTION 'Count reconciliations are append-only' USING ERRCODE = '42501';
+END;
+$function$;
+CREATE TRIGGER inventory_count_relocations_guard
+  BEFORE UPDATE OR DELETE ON public.inventory_count_relocations
+  FOR EACH ROW EXECUTE FUNCTION public.tg_guard_inventory_count_relocation();
 
 -- When a balance last went down, whoever lowered it: a move, a correction or an invoice removal
 -- (which deletes its receipt rows, so the ledger alone cannot tell). Every quantity change goes
@@ -441,9 +486,12 @@ CREATE TRIGGER inventory_location_balances_stamp_decrease
 ALTER TABLE public.inventory_location_items ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.inventory_location_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.inventory_item_requests ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON public.inventory_location_items, public.inventory_location_events, public.inventory_item_requests
+ALTER TABLE public.inventory_count_relocations ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.inventory_location_items, public.inventory_location_events, public.inventory_item_requests,
+  public.inventory_count_relocations
   FROM PUBLIC, anon, authenticated, service_role;
-GRANT SELECT ON public.inventory_location_items, public.inventory_location_events, public.inventory_item_requests
+GRANT SELECT ON public.inventory_location_items, public.inventory_location_events, public.inventory_item_requests,
+  public.inventory_count_relocations
   TO service_role;
 
 -- ===========================================================================================
@@ -1631,7 +1679,8 @@ $overview$;
 -- ===========================================================================================
 
 -- C1. The one implementation of the count rules, with rule U: a gain is held while the same
--- item has stock in Unassigned. Every other line of count-review-v1 is unchanged.
+-- item has stock in Unassigned; and rule M: a gain is held while there is evidence that the same
+-- stock is recorded elsewhere. Every other line of count-review-v1 is unchanged.
 CREATE OR REPLACE FUNCTION public.inventory_count_review_evaluate(
   _organization_id uuid, _inventory_item_id uuid, _inventory_location_id uuid, _system_quantity numeric,
   _counted_quantity numeric, _submitted_at timestamp with time zone)
@@ -1686,6 +1735,16 @@ BEGIN
   -- count-review-v2, rule U (G1-D9): the gain may be stock still recorded in Unassigned.
   IF _gain > 0 AND public.inventory_unassigned_quantity(_organization_id, _inventory_item_id) > 0 THEN
     _codes := _codes || 'U'::text;
+  END IF;
+  -- Rule M (R-2): the gain may be stock recorded at another place. Only with evidence there: an
+  -- unsettled loss, or stock that arrived in the last 30 days and was not counted since. Stock
+  -- elsewhere is no reason by itself.
+  IF _gain > 0 AND (
+      EXISTS (SELECT 1 FROM public.inventory_open_loss_places(
+        _organization_id, _inventory_item_id, _inventory_location_id, 'infinity'))
+      OR EXISTS (SELECT 1 FROM public.inventory_uncounted_receivers(
+        _organization_id, _inventory_item_id, _inventory_location_id, window_start, 'infinity'))) THEN
+    _codes := _codes || 'M'::text;
   END IF;
 
   held := cardinality(_codes) > 0;
@@ -1775,8 +1834,8 @@ BEGIN
 END;
 $function$;
 
--- The 7G.4 page, save and preview, each re-created from its own deployed definition with exactly
--- one insertion. Saving checks right after the version check, under the same item locks.
+-- The 7G.4 page, save, preview and decision, each re-created from its own deployed definition with
+-- exactly these insertions. Saving checks right after the version check, under the item locks.
 DO $observed$
 DECLARE
   _change record;
@@ -1786,12 +1845,28 @@ BEGIN
     ('public.get_inventory_count_location(uuid, uuid)'::regprocedure,
      '          ''version'', countable.version,',
      '          ''version'', countable.version,
-          ''unassignedLeftAt'', public.inventory_unassigned_left_at(_organization_id, countable.inventory_item_id),'),
+          ''unassignedLeftAt'', public.inventory_unassigned_left_at(_organization_id, countable.inventory_item_id),
+          ''needsEntry'', public.inventory_count_entry_needed(
+            _organization_id, countable.inventory_item_id, _location.id, ''infinity''),'),
     ('public.inventory_count_submit(uuid, uuid, jsonb, text, jsonb, boolean)'::regprocedure,
      '  SELECT count(*) INTO _changed',
      '  PERFORM public.inventory_count_gains_moved(_organization_id, _location.id, _lines, true);
 
   SELECT count(*) INTO _changed'),
+    ('public.inventory_count_submit(uuid, uuid, jsonb, text, jsonb, boolean)'::regprocedure,
+     'location_label_snapshot, applied_adjustment_id)',
+     'location_label_snapshot, applied_adjustment_id, quantity_confirmed)'),
+    ('public.inventory_count_submit(uuid, uuid, jsonb, text, jsonb, boolean)'::regprocedure,
+     '_location.name, _adjustment_id);',
+     '_location.name, _adjustment_id,
+       public.inventory_count_confirmation(_organization_id, _item_ids[_i], _location.id,
+         _quantities[_i] - _previous, _lines, _submitted_at));'),
+    -- An item''s losses before its gains, so that a gain is judged after the losses decided with it.
+    ('public.decide_inventory_count_lines(uuid, uuid[], text, text, boolean, text, jsonb)'::regprocedure,
+     'ORDER BY evaluation.inventory_item_id, evaluation.count_line_id
+',
+     'ORDER BY evaluation.inventory_item_id, sign(evaluation.delta), evaluation.count_line_id
+'),
     ('public.preview_inventory_count(uuid, uuid, jsonb)'::regprocedure,
      '  RETURN jsonb_build_object(''ruleVersion''',
      '  _stale := _stale OR public.inventory_count_gains_moved(_organization_id, _location.id, _lines, false);
@@ -1808,56 +1883,341 @@ BEGIN
 END
 $observed$;
 
+-- What happened to one item, for the two checks below: its counts, the changes of its balances and
+-- its moves, each once. Every one of them is made while the item is locked, so the times are in
+-- order. (A correction is stamped when its transaction began: at most moments early. One that waited
+-- for another request on the same item can sort before it; see the specification, section 19.7.)
+--   step 1, a count: quantity is the difference found; standing is 'applied', 'waiting' (for an
+--     administrator) or 'refused' (rejected, or replaced by a later count).
+--   step 2, a balance changed by quantity. from_count: an applied count.
+--   step 3, quantity moved from place_id to to_place_id.
+CREATE FUNCTION public.inventory_item_history(
+  _organization_id uuid, _inventory_item_id uuid, _since timestamptz, _before timestamptz)
+RETURNS TABLE(at timestamptz, step integer, place_id uuid, to_place_id uuid, quantity numeric,
+  count_line_id uuid, counted_quantity numeric, quantity_confirmed boolean, standing text, from_count boolean)
+LANGUAGE sql
+STABLE SECURITY DEFINER
+SET search_path TO 'public'
+AS $function$
+  SELECT happened.* FROM (
+    SELECT coalesce(evaluation.submitted_at, line.created_at) AS at, 1, line.inventory_location_id, NULL::uuid, line.delta,
+      line.id, line.counted_quantity, evaluation.quantity_confirmed,
+      CASE WHEN evaluation.outcome IS DISTINCT FROM 'held' OR decided.decision = 'approved' THEN 'applied'
+           WHEN decided.decision IS NULL THEN 'waiting' ELSE 'refused' END, NULL::boolean
+    FROM public.inventory_count_lines line
+    LEFT JOIN public.inventory_count_line_evaluations evaluation ON evaluation.count_line_id = line.id
+    LEFT JOIN public.inventory_count_line_decisions decided ON decided.evaluation_id = evaluation.id
+    WHERE line.organization_id = _organization_id AND line.inventory_item_id = _inventory_item_id
+    UNION ALL
+    SELECT coalesce(decided.decided_at, evaluation.submitted_at, change.created_at), 2, change.inventory_location_id, NULL,
+      change.adjustment_amount, NULL, NULL, NULL, NULL, change.inventory_count_line_id IS NOT NULL
+    FROM public.inventory_adjustments change
+    LEFT JOIN public.inventory_count_line_evaluations evaluation ON evaluation.count_line_id = change.inventory_count_line_id
+    LEFT JOIN public.inventory_count_line_decisions decided ON decided.evaluation_id = evaluation.id
+    WHERE change.organization_id = _organization_id AND change.inventory_item_id = _inventory_item_id
+      AND change.inventory_location_id IS NOT NULL
+    UNION ALL
+    SELECT moved.created_at, 3, moved.from_inventory_location_id, moved.to_inventory_location_id, moved.quantity,
+      NULL, NULL, NULL, NULL, NULL
+    FROM public.inventory_transfers moved
+    WHERE moved.organization_id = _organization_id AND moved.inventory_item_id = _inventory_item_id
+  ) happened
+  WHERE happened.at >= _since AND happened.at < _before;
+$function$;
+
+-- R-1. Places whose records of this item are in doubt because a count there found less and that
+-- loss is not settled. A loss is settled by its approval, or by a later count there that was
+-- applied and whose number the counter stated. Rejecting it, replacing it, saving the expected
+-- number again, or a later count that was itself refused settles nothing. It also ends for good
+-- once the place had no more on record than was counted: by a correction, or because the stock was
+-- moved out. Stock moved out of a place in doubt takes the doubt along, until it is counted where
+-- it went or nothing is left there. No row: nothing in doubt.
+--   state 'waiting': an administrator can still decide count_line_id;
+--   state 'recount': only another count can settle it; state 'moved': stock came from such a place;
+--   state 'review': a later count there found more and is waiting to be decided.
+-- One pass over the item's history since the first such loss, in the order it happened.
+CREATE FUNCTION public.inventory_open_loss_places(
+  _organization_id uuid, _inventory_item_id uuid, _except_location_id uuid, _before timestamptz)
+RETURNS TABLE(place_id uuid, count_line_id uuid, missing numeric, state text)
+LANGUAGE plpgsql
+STABLE SECURITY DEFINER
+SET search_path TO 'public'
+AS $function$
+#variable_conflict use_column
+DECLARE
+  _since timestamptz;
+  _event record;
+  _here text;
+  _there text;
+  _on_record jsonb;
+  _doubt jsonb := '{}';
+BEGIN
+  SELECT min(evaluation.submitted_at) INTO _since
+  FROM public.inventory_count_line_evaluations evaluation
+  LEFT JOIN public.inventory_count_line_decisions decided ON decided.evaluation_id = evaluation.id
+  WHERE evaluation.organization_id = _organization_id AND evaluation.inventory_item_id = _inventory_item_id
+    AND evaluation.outcome = 'held' AND evaluation.delta < 0 AND decided.decision IS DISTINCT FROM 'approved';
+  IF _since IS NULL OR _since >= _before THEN RETURN; END IF;
+
+  -- On record at each place just before that: today's balance less every change since.
+  SELECT coalesce(jsonb_object_agg(balance.inventory_location_id, balance.quantity - coalesce(later.quantity, 0)), '{}')
+  INTO _on_record
+  FROM public.inventory_location_balances balance
+  LEFT JOIN (
+    SELECT change.location_id, sum(change.quantity) AS quantity
+    FROM public.inventory_item_history(_organization_id, _inventory_item_id, _since, 'infinity') event
+    CROSS JOIN LATERAL (VALUES
+      (event.place_id, CASE event.step WHEN 2 THEN event.quantity WHEN 3 THEN -event.quantity END),
+      (event.to_place_id, event.quantity)) AS change(location_id, quantity)
+    WHERE event.step > 1 GROUP BY change.location_id) later ON later.location_id = balance.inventory_location_id
+  WHERE balance.organization_id = _organization_id AND balance.inventory_item_id = _inventory_item_id;
+
+  FOR _event IN SELECT event.* FROM public.inventory_item_history(_organization_id, _inventory_item_id, _since, _before) event
+                ORDER BY event.at, event.step, event.count_line_id LOOP
+    _here := _event.place_id::text;
+    IF _event.step = 1 AND _event.quantity < 0 AND _event.standing <> 'applied' THEN
+      _doubt := _doubt || jsonb_build_object(_here, jsonb_build_object('counted', _event.counted_quantity,
+        'line', _event.count_line_id, 'missing', -_event.quantity,
+        'state', CASE _event.standing WHEN 'waiting' THEN 'waiting' ELSE 'recount' END));
+    ELSIF _event.step = 1 AND _event.standing = 'applied' THEN
+      IF _event.quantity <> 0 OR _event.quantity_confirmed IS TRUE THEN _doubt := _doubt - _here; END IF;
+    ELSIF _event.step = 1 AND _event.standing = 'waiting' AND _doubt ? _here THEN
+      _doubt := jsonb_set(_doubt, ARRAY[_here, 'state'], '"review"');
+    ELSIF _event.step = 2 THEN
+      _on_record := _on_record || jsonb_build_object(_here, coalesce((_on_record->>_here)::numeric, 0) + _event.quantity);
+    ELSIF _event.step = 3 THEN
+      _there := _event.to_place_id::text;
+      IF _doubt ? _here AND NOT _doubt ? _there THEN
+        _doubt := _doubt || jsonb_build_object(_there, jsonb_build_object('counted', 0, 'state', 'moved'));
+      END IF;
+      _on_record := _on_record || jsonb_build_object(
+        _here, coalesce((_on_record->>_here)::numeric, 0) - _event.quantity,
+        _there, coalesce((_on_record->>_there)::numeric, 0) + _event.quantity);
+    END IF;
+    IF _doubt ? _here AND coalesce((_on_record->>_here)::numeric, 0) <= (_doubt->_here->>'counted')::numeric THEN
+      _doubt := _doubt - _here;
+    END IF;
+  END LOOP;
+
+  RETURN QUERY
+  SELECT place.id, (doubt.value->>'line')::uuid, (doubt.value->>'missing')::numeric, doubt.value->>'state'
+  FROM jsonb_each(_doubt) doubt
+  JOIN public.inventory_locations place
+    ON place.id = doubt.key::uuid AND place.kind = 'storage' AND place.id IS DISTINCT FROM _except_location_id;
+END;
+$function$;
+
+-- The unsettled losses that stop a gain at _inventory_location_id from being approved: all of
+-- them, with one exception. When this place is in doubt itself, a place whose newer count waits
+-- ('review') does not stop it. Those two would block each other for ever.
+CREATE FUNCTION public.inventory_blocking_losses(
+  _organization_id uuid, _inventory_item_id uuid, _inventory_location_id uuid)
+RETURNS TABLE(place_id uuid, count_line_id uuid, missing numeric, state text)
+LANGUAGE sql
+STABLE SECURITY DEFINER
+SET search_path TO 'public'
+AS $function$
+  WITH doubt AS MATERIALIZED (
+    SELECT open.* FROM public.inventory_open_loss_places(_organization_id, _inventory_item_id, NULL, 'infinity') open)
+  SELECT doubt.place_id, doubt.count_line_id, doubt.missing, doubt.state FROM doubt
+  WHERE doubt.place_id <> _inventory_location_id
+    AND (doubt.state <> 'review' OR NOT EXISTS (SELECT 1 FROM doubt own WHERE own.place_id = _inventory_location_id));
+$function$;
+
 -- Storage places that may now hold on paper what a count at _counted_location_id found there:
 -- they received the item since then from Unassigned, from the counted location, by a correction,
--- or from another such place, still hold some and have not been counted since. NULL if none.
--- Stock moved on from a place after that place was counted was really there: not followed, unless
--- that count found less and the loss was never approved.
+-- or from another such place, still hold some and have not been counted since. Counts from
+-- _before on are ignored. Stock moved on from a place after that place was counted was really
+-- there: not followed, unless that count found less and the loss was never approved. A count that
+-- was asked to confirm the number and did not (quantity_confirmed false), and a gain that was
+-- refused, count for nothing here. One pass over the item's history, in the order it happened.
 CREATE FUNCTION public.inventory_uncounted_receivers(
-  _organization_id uuid, _inventory_item_id uuid, _counted_location_id uuid, _since timestamptz)
+  _organization_id uuid, _inventory_item_id uuid, _counted_location_id uuid, _since timestamptz, _before timestamptz)
+RETURNS TABLE(place_id uuid)
+LANGUAGE plpgsql
+STABLE SECURITY DEFINER
+SET search_path TO 'public'
+AS $function$
+#variable_conflict use_column
+DECLARE
+  _unassigned uuid;
+  _event record;
+  _here text;
+  _arrived jsonb := '{}';
+BEGIN
+  SELECT location.id INTO _unassigned FROM public.inventory_locations location
+  WHERE location.organization_id = _organization_id AND location.kind = 'unassigned';
+  -- A correction is stamped when its transaction began, which can be just before the count it
+  -- waited for: hence the margin (longer than any request may run).
+  FOR _event IN SELECT event.* FROM public.inventory_item_history(
+                  _organization_id, _inventory_item_id, _since - interval '10 seconds', _before) event
+                ORDER BY event.at, event.step, event.count_line_id LOOP
+    _here := _event.place_id::text;
+    IF _event.step = 1 THEN
+      IF _event.quantity_confirmed IS FALSE THEN
+        CONTINUE;
+      ELSIF _event.quantity < 0 AND _event.standing <> 'applied' THEN
+        -- Counted, so R-1 speaks for this place; but what leaves it may still not have been there.
+        IF _arrived ? _here THEN _arrived := _arrived || jsonb_build_object(_here, 'counted short'); END IF;
+      ELSIF _event.standing <> 'refused' THEN
+        _arrived := _arrived - _here;
+      END IF;
+    ELSIF _event.step = 2 THEN
+      -- An approved count is not stock arriving.
+      IF _event.quantity > 0 AND NOT _event.from_count THEN _arrived := _arrived || jsonb_build_object(_here, 'uncounted'); END IF;
+    ELSIF _arrived ? _here OR (_event.at >= _since AND _event.place_id IN (_unassigned, _counted_location_id)) THEN
+      _arrived := _arrived || jsonb_build_object(_event.to_place_id::text, 'uncounted');
+    END IF;
+  END LOOP;
+
+  RETURN QUERY
+  SELECT place.id
+  FROM jsonb_each_text(_arrived) arrival
+  JOIN public.inventory_locations place
+    ON place.id = arrival.key::uuid AND place.kind = 'storage' AND place.id <> _counted_location_id
+  JOIN public.inventory_location_balances balance
+    ON balance.inventory_location_id = place.id AND balance.inventory_item_id = _inventory_item_id AND balance.quantity > 0
+  WHERE arrival.value = 'uncounted';
+END;
+$function$;
+
+-- The paths of these places in one phrase. NULL for none.
+CREATE FUNCTION public.inventory_place_names(_organization_id uuid, _place_ids uuid[])
 RETURNS text
 LANGUAGE sql
 STABLE SECURITY DEFINER
 SET search_path TO 'public'
 AS $function$
-  WITH RECURSIVE arrival AS (
-    SELECT transfer.to_inventory_location_id AS place_id, transfer.created_at AS at
-    FROM public.inventory_transfers transfer
-    JOIN public.inventory_locations origin ON origin.id = transfer.from_inventory_location_id
-    WHERE transfer.organization_id = _organization_id AND transfer.inventory_item_id = _inventory_item_id
-      AND transfer.created_at >= _since AND (origin.kind = 'unassigned' OR origin.id = _counted_location_id)
-    UNION
-    -- A correction is stamped when its transaction began, which can be just before the count it
-    -- waited for: hence the margin (longer than any request may run). An approved count is not
-    -- stock arriving.
-    SELECT adjustment.inventory_location_id, adjustment.created_at
-    FROM public.inventory_adjustments adjustment
-    WHERE adjustment.organization_id = _organization_id AND adjustment.inventory_item_id = _inventory_item_id
-      AND adjustment.created_at >= _since - interval '10 seconds' AND adjustment.adjustment_amount > 0
-      AND adjustment.source_type IS DISTINCT FROM 'physical_count'
-    UNION
-    SELECT onward.to_inventory_location_id, onward.created_at
-    FROM arrival
-    JOIN public.inventory_transfers onward
-      ON onward.organization_id = _organization_id AND onward.inventory_item_id = _inventory_item_id
-     AND onward.from_inventory_location_id = arrival.place_id AND onward.created_at >= arrival.at
-    WHERE NOT EXISTS (SELECT 1 FROM public.inventory_count_lines counted
-                      WHERE counted.inventory_item_id = _inventory_item_id AND counted.inventory_location_id = arrival.place_id
-                        AND counted.created_at >= arrival.at AND counted.created_at <= onward.created_at
-                        AND NOT EXISTS (
-                          SELECT 1 FROM public.inventory_count_line_evaluations missing
-                          WHERE missing.count_line_id = counted.id AND missing.outcome = 'held' AND missing.delta < 0
-                            AND NOT EXISTS (SELECT 1 FROM public.inventory_count_line_decisions decided
-                                            WHERE decided.evaluation_id = missing.id AND decided.decision = 'approved'))))
-  SELECT string_agg(public.inventory_location_path(place.organization_id, place.id), ' and ' ORDER BY place.name, place.id)
-  FROM (SELECT place_id, max(at) AS at FROM arrival GROUP BY place_id) last_arrival
-  JOIN public.inventory_locations place
-    ON place.id = last_arrival.place_id AND place.kind = 'storage' AND place.id <> _counted_location_id
-  JOIN public.inventory_location_balances balance
-    ON balance.inventory_location_id = place.id AND balance.inventory_item_id = _inventory_item_id AND balance.quantity > 0
-  WHERE NOT EXISTS (SELECT 1 FROM public.inventory_count_lines counted
-                    WHERE counted.inventory_item_id = _inventory_item_id AND counted.inventory_location_id = place.id
-                      AND counted.created_at >= last_arrival.at);
+  SELECT string_agg(public.inventory_location_path(_organization_id, place.id), ' and ' ORDER BY place.name, place.id)
+  FROM public.inventory_locations place
+  WHERE place.organization_id = _organization_id AND place.id = ANY (_place_ids);
+$function$;
+
+-- R-3. Counted losses of this item that could explain a gain at _except_location_id: a loss still
+-- waiting, or one applied in the last 30 days, less what gains already matched to it took and less
+-- what was later added at the same place by a correction or delivery. An applied loss is also less
+-- every gain a count applied since, at any place, that is not matched to a loss: it may have been
+-- that stock, so using the loss again could raise the total above what it was before the loss.
+CREATE FUNCTION public.inventory_linkable_losses(
+  _organization_id uuid, _inventory_item_id uuid, _except_location_id uuid)
+RETURNS TABLE(count_line_id uuid, place_id uuid, available numeric, applied boolean, counted_at timestamptz)
+LANGUAGE sql
+STABLE SECURITY DEFINER
+SET search_path TO 'public'
+AS $function$
+  SELECT loss.count_line_id, loss.inventory_location_id, loss.available, loss.applied, loss.submitted_at
+  FROM (
+    SELECT evaluation.count_line_id, evaluation.inventory_location_id, evaluation.submitted_at,
+      evaluation.outcome = 'auto_applied' OR decided.decision IS NOT NULL AS applied,
+      -evaluation.delta
+        - coalesce((SELECT sum(matched.quantity) FROM public.inventory_count_relocations matched
+                    WHERE matched.loss_count_line_id = evaluation.count_line_id), 0)
+        - coalesce((SELECT sum(found.adjustment_amount) FROM public.inventory_adjustments found
+                    WHERE found.inventory_item_id = evaluation.inventory_item_id
+                      AND found.inventory_location_id = evaluation.inventory_location_id
+                      AND found.adjustment_amount > 0 AND found.inventory_count_line_id IS NULL
+                      AND found.created_at > evaluation.submitted_at), 0)
+        - CASE WHEN evaluation.outcome = 'held' AND decided.decision IS NULL THEN 0 ELSE
+            coalesce((SELECT sum(gain.delta - coalesce((SELECT sum(matched.quantity) FROM public.inventory_count_relocations matched
+                                                        WHERE matched.gain_count_line_id = gain.count_line_id), 0))
+                      FROM public.inventory_count_line_evaluations gain
+                      LEFT JOIN public.inventory_count_line_decisions approval ON approval.evaluation_id = gain.id
+                      WHERE gain.organization_id = _organization_id AND gain.inventory_item_id = _inventory_item_id
+                        AND gain.delta > 0 AND (gain.outcome = 'auto_applied' OR approval.decision = 'approved')
+                        AND coalesce(approval.decided_at, gain.submitted_at) > evaluation.submitted_at), 0) END AS available
+    FROM public.inventory_count_line_evaluations evaluation
+    LEFT JOIN public.inventory_count_line_decisions decided ON decided.evaluation_id = evaluation.id
+    WHERE evaluation.organization_id = _organization_id AND evaluation.inventory_item_id = _inventory_item_id
+      AND evaluation.inventory_location_id <> _except_location_id AND evaluation.delta < 0
+      AND ((evaluation.outcome = 'held' AND decided.decision IS NULL)
+        OR coalesce(decided.decided_at, evaluation.submitted_at) > clock_timestamp() - interval '30 days')
+      AND (decided.decision IS NULL OR decided.decision = 'approved')
+  ) loss
+  WHERE loss.available > 0;
+$function$;
+
+-- R-3. Where else an administrator should look before calling a gain new stock: active places that
+-- have the item on record, or that recently lost some of it in a count and are not matched yet.
+CREATE FUNCTION public.inventory_recorded_elsewhere(
+  _organization_id uuid, _inventory_item_id uuid, _except_location_id uuid)
+RETURNS jsonb
+LANGUAGE sql
+STABLE SECURITY DEFINER
+SET search_path TO 'public'
+AS $function$
+  SELECT coalesce(jsonb_agg(jsonb_build_object('locationId', place.id, 'path', place.path,
+    'quantity', trim_scale(place.quantity)::text, 'recentlyMissing', trim_scale(place.missing)::text)
+    ORDER BY place.path, place.id), '[]'::jsonb)
+  FROM (
+    SELECT location.id, public.inventory_location_path(_organization_id, location.id) AS path,
+      coalesce(balance.quantity, 0) AS quantity, coalesce(lost.missing, 0) AS missing
+    FROM public.inventory_locations location
+    LEFT JOIN public.inventory_location_balances balance
+      ON balance.inventory_location_id = location.id AND balance.inventory_item_id = _inventory_item_id
+    LEFT JOIN (SELECT linkable.place_id, sum(linkable.available) AS missing
+               FROM public.inventory_linkable_losses(_organization_id, _inventory_item_id, _except_location_id) linkable
+               WHERE linkable.applied GROUP BY linkable.place_id) lost ON lost.place_id = location.id
+    WHERE location.organization_id = _organization_id AND location.kind = 'storage' AND location.active
+      AND location.id <> _except_location_id
+      AND (coalesce(balance.quantity, 0) > 0 OR lost.missing > 0)
+  ) place;
+$function$;
+
+-- R-4. Must the counter state this number, rather than accept the expected one? Only when an
+-- answer is open that this count can give:
+--   * a loss here, or stock that came from a place with one, is not settled;
+--   * a gain found here is waiting or was sent back, and nobody has stated a number since; or
+--   * a gain found elsewhere in the last 30 days may be stock that arrived here and was not
+--     counted since.
+-- Every other line keeps the ordinary count: change what differs, save.
+CREATE FUNCTION public.inventory_count_entry_needed(
+  _organization_id uuid, _inventory_item_id uuid, _inventory_location_id uuid, _before timestamptz)
+RETURNS boolean
+LANGUAGE sql
+STABLE SECURITY DEFINER
+SET search_path TO 'public'
+AS $function$
+  SELECT EXISTS (SELECT 1 FROM public.inventory_open_loss_places(_organization_id, _inventory_item_id, NULL, _before) doubt
+                 WHERE doubt.place_id = _inventory_location_id)
+    OR EXISTS (
+      SELECT 1 FROM public.inventory_count_line_evaluations gain
+      LEFT JOIN public.inventory_count_line_decisions decided ON decided.evaluation_id = gain.id
+      WHERE gain.organization_id = _organization_id AND gain.inventory_item_id = _inventory_item_id
+        AND gain.outcome = 'held' AND gain.delta > 0 AND decided.decision IS DISTINCT FROM 'approved'
+        AND gain.submitted_at < _before
+        AND gain.submitted_at > least(_before, clock_timestamp()) - interval '30 days'
+        AND NOT EXISTS (
+          SELECT 1 FROM public.inventory_count_line_evaluations later
+          LEFT JOIN public.inventory_count_line_decisions approval ON approval.evaluation_id = later.id
+          WHERE later.organization_id = _organization_id AND later.inventory_item_id = _inventory_item_id
+            AND later.inventory_location_id = gain.inventory_location_id
+            AND later.submitted_at > gain.submitted_at AND later.submitted_at < _before
+            AND CASE WHEN gain.inventory_location_id = _inventory_location_id
+              THEN later.delta <> 0 OR later.quantity_confirmed IS TRUE
+              ELSE later.delta > 0 AND approval.decision = 'approved' END)
+        AND (gain.inventory_location_id = _inventory_location_id
+          OR EXISTS (SELECT 1 FROM public.inventory_uncounted_receivers(_organization_id, _inventory_item_id,
+                       gain.inventory_location_id, gain.submitted_at - interval '30 days', _before) receiver
+                     WHERE receiver.place_id = _inventory_location_id)));
+$function$;
+
+-- R-4. What a saved line says about its number (inventory_count_line_evaluations.quantity_confirmed).
+CREATE FUNCTION public.inventory_count_confirmation(
+  _organization_id uuid, _inventory_item_id uuid, _inventory_location_id uuid, _delta numeric,
+  _lines jsonb, _submitted_at timestamptz)
+RETURNS boolean
+LANGUAGE sql
+STABLE SECURITY DEFINER
+SET search_path TO 'public'
+AS $function$
+  SELECT CASE
+    WHEN _delta <> 0 OR EXISTS (
+        SELECT 1 FROM jsonb_array_elements(_lines) AS line
+        WHERE lower(line.value->>'inventoryItemId') = _inventory_item_id::text
+          AND line.value->'quantityConfirmed' = 'true'::jsonb) THEN true
+    WHEN public.inventory_count_entry_needed(
+        _organization_id, _inventory_item_id, _inventory_location_id, _submitted_at) THEN false
+  END;
 $function$;
 
 -- C5. Is a held gain still approvable? NULL while it is; otherwise the places to recount. A gain
@@ -1890,8 +2250,10 @@ BEGIN
   JOIN public.inventory_locations location ON location.id = balance.inventory_location_id
   WHERE balance.organization_id = _held.organization_id AND balance.inventory_item_id = _held.inventory_item_id
     AND location.kind = 'unassigned';
-  -- The first of the unresolved gains here: this one, or an earlier one it replaced (30 days). An
-  -- approved gain, or a later count that found no gain, resolves the ones before it.
+  -- The first of the unresolved gains here: this one, or an earlier one it replaced (30 days). Only
+  -- an approved gain resolves the ones before it, or a later count here that states at least what the
+  -- gain found and agrees with the record: that stock is on record here now. Any other count here
+  -- without a gain resolves nothing: it does not say where the stock is.
   SELECT coalesce(min(earlier.submitted_at), _held.submitted_at) INTO _since
   FROM public.inventory_count_line_evaluations earlier
   JOIN public.inventory_count_line_decisions decided ON decided.evaluation_id = earlier.id AND decided.decision <> 'approved'
@@ -1908,9 +2270,12 @@ BEGIN
       SELECT 1 FROM public.inventory_count_line_evaluations agreed
       WHERE agreed.organization_id = _held.organization_id AND agreed.inventory_item_id = _held.inventory_item_id
         AND agreed.inventory_location_id = _held.inventory_location_id AND agreed.delta <= 0
+        AND (agreed.delta <> 0 OR agreed.quantity_confirmed IS TRUE)
+        AND agreed.counted_quantity >= earlier.counted_quantity
         AND agreed.submitted_at > earlier.submitted_at AND agreed.submitted_at < _held.submitted_at);
-  _others := public.inventory_uncounted_receivers(
-    _held.organization_id, _held.inventory_item_id, _held.inventory_location_id, _since);
+  _others := public.inventory_place_names(_held.organization_id, ARRAY(
+    SELECT receiver.place_id FROM public.inventory_uncounted_receivers(
+      _held.organization_id, _held.inventory_item_id, _held.inventory_location_id, _since, 'infinity') receiver));
   IF EXISTS (
       SELECT 1 FROM public.inventory_count_lines line
       JOIN public.inventory_location_balances balance
@@ -1926,7 +2291,11 @@ $function$;
 -- C3. Ledger guard, for whichever function writes the row. An approved gain must still be
 -- current (C5), acknowledged or not. Then no count may increase stock at a location while the
 -- item has stock in Unassigned, unless an administrator is approving it as additional stock
--- (C6). A gain applied at submission has no evaluation row yet and was version-checked there.
+-- (C6). An approved gain must also say where it came from when the system has the item on record
+-- elsewhere: matched to a loss (R-5), which never raises the total, or new stock (C6). Unless it is
+-- matched, no loss of the item may be unsettled at another place (R-1), acknowledged or not.
+-- A gain applied at submission has no evaluation row yet: it was version-checked there, and rule M
+-- found no such evidence under the same item lock.
 CREATE FUNCTION public.tg_guard_inventory_count_gain()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -1938,6 +2307,12 @@ DECLARE
   _here text;
   _unassigned numeric;
   _item public.inventory_items%ROWTYPE;
+  _places uuid[];
+  _moved boolean;
+  _in_review boolean;
+  _elsewhere jsonb;
+  _additional boolean := coalesce(current_setting('medspend.count_additional_stock', true), '') = 'on';
+  _matched boolean := coalesce(current_setting('medspend.count_relocation', true), '') = 'on';
 BEGIN
   SELECT * INTO _item FROM public.inventory_items WHERE id = NEW.inventory_item_id;
   _recount := public.inventory_count_gain_recount(NEW.inventory_count_line_id, 1);
@@ -1950,8 +2325,33 @@ BEGIN
     RAISE EXCEPTION 'Stock of % moved after an earlier count here, so approving this count could count the same stock twice. Recount % first.',
       _item.name, _recount USING ERRCODE = '55000';
   END IF;
+  IF NOT _matched AND EXISTS (SELECT 1 FROM public.inventory_count_line_evaluations held
+                              WHERE held.count_line_id = NEW.inventory_count_line_id AND held.outcome = 'held') THEN
+    SELECT coalesce(array_agg(doubt.place_id), '{}'), bool_and(doubt.state = 'moved'), bool_and(doubt.state = 'review')
+    INTO _places, _moved, _in_review
+    FROM public.inventory_blocking_losses(NEW.organization_id, NEW.inventory_item_id, NEW.inventory_location_id) doubt;
+    IF cardinality(_places) > 0 THEN
+      IF _in_review THEN
+        RAISE EXCEPTION '% was counted short at %, and a newer count there is waiting. Decide that count first.',
+          _item.name, public.inventory_place_names(NEW.organization_id, _places) USING ERRCODE = '55000';
+      END IF;
+      IF _moved THEN
+        RAISE EXCEPTION 'Stock of % now at % came from a place that was counted short, so this may be the same stock. Count % at % first.',
+          _item.name, public.inventory_place_names(NEW.organization_id, _places), _item.name,
+          public.inventory_place_names(NEW.organization_id, _places) USING ERRCODE = '55000';
+      END IF;
+      RAISE EXCEPTION '% was counted short at %, and that is not settled, so this may be the same stock. Settle both together, or count % again first.',
+        _item.name, public.inventory_place_names(NEW.organization_id, _places),
+        public.inventory_place_names(NEW.organization_id, _places) USING ERRCODE = '55000';
+    END IF;
+    _elsewhere := public.inventory_recorded_elsewhere(NEW.organization_id, NEW.inventory_item_id, NEW.inventory_location_id);
+    IF NOT _additional AND jsonb_array_length(_elsewhere) > 0 THEN
+      RAISE EXCEPTION '% is also recorded at %. Say whether this is the same stock or new stock before approving. Refresh the page if you cannot see that choice.',
+        _item.name, (SELECT string_agg(place.value->>'path', ' and ') FROM jsonb_array_elements(_elsewhere) place) USING ERRCODE = '55000';
+    END IF;
+  END IF;
   _unassigned := public.inventory_unassigned_quantity(NEW.organization_id, NEW.inventory_item_id);
-  IF _unassigned > 0 AND coalesce(current_setting('medspend.count_additional_stock', true), '') <> 'on' THEN
+  IF _unassigned > 0 AND NOT _additional THEN
     RAISE EXCEPTION '% % of % are still in Unassigned. Put them away (or correct Unassigned) and recount, or approve this count as additional stock.',
       trim_scale(_unassigned), _item.unit, _item.name USING ERRCODE = '55000';
   END IF;
@@ -1959,14 +2359,16 @@ BEGIN
 END;
 $function$;
 
+-- After the row is written: the balance is changed first, so only then do the ledger and the
+-- balance agree, which the check of the item's history relies on.
 CREATE TRIGGER inventory_adjustments_unassigned_gain_guard
-  BEFORE INSERT ON public.inventory_adjustments
+  AFTER INSERT ON public.inventory_adjustments
   FOR EACH ROW
   WHEN (NEW.source_type = 'physical_count' AND NEW.adjustment_amount > 0)
   EXECUTE FUNCTION public.tg_guard_inventory_count_gain();
 
--- C4. Gain approvals record the Unassigned quantity they were decided against, and whether they
--- were acknowledged as additional stock. Computed here, never taken from the caller.
+-- C4. Gain approvals record the Unassigned quantity they were decided against, where else the item
+-- was recorded, and whether they were acknowledged as additional stock. Computed here, never taken from the caller.
 CREATE FUNCTION public.tg_check_inventory_count_gain_decision()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -1975,8 +2377,11 @@ SET search_path TO 'public'
 AS $function$
 BEGIN
   NEW.unassigned_quantity := public.inventory_unassigned_quantity(NEW.organization_id, NEW.inventory_item_id);
+  NEW.recorded_elsewhere := public.inventory_recorded_elsewhere(
+    NEW.organization_id, NEW.inventory_item_id, NEW.inventory_location_id);
   NEW.additional_stock_acknowledged :=
-    coalesce(current_setting('medspend.count_additional_stock', true), '') = 'on' AND NEW.unassigned_quantity > 0;
+    coalesce(current_setting('medspend.count_additional_stock', true), '') = 'on'
+    AND (NEW.unassigned_quantity > 0 OR jsonb_array_length(NEW.recorded_elsewhere) > 0);
   RETURN NEW;
 END;
 $function$;
@@ -1987,8 +2392,9 @@ CREATE TRIGGER inventory_count_line_decisions_unassigned_gain
   WHEN (NEW.decision = 'approved' AND NEW.applied_delta > 0)
   EXECUTE FUNCTION public.tg_check_inventory_count_gain_decision();
 
--- C6. Approve held gains as genuinely additional stock: stock that is not what Unassigned holds.
--- It answers that one question; it never makes a stale count current (C5 still refuses it). Every
+-- C6. Approve held gains as genuinely additional stock: not what Unassigned or another place holds.
+-- It answers that one question; it never makes a stale count current (C5) or settles a loss (R-1),
+-- both of which still refuse it. Every
 -- 7G.4 approval rule applies unchanged (decide_inventory_count_lines does the work): a different
 -- administrator, or the flagged single-administrator exception; expected versions;
 -- all-or-nothing; replay.
@@ -2019,9 +2425,147 @@ BEGIN
 END;
 $function$;
 
--- What the review screen needs to know about waiting gains: how much is still in Unassigned, and
--- where to recount when the gain can no longer be approved (null while it can). Advisory; the
--- ledger guard decides.
+-- R-5. The gain is stock counted short at another place: approve both sides in one decision. The
+-- losses are waiting (approved here, before the gains) or were applied in the last 30 days and are
+-- not matched yet; a rejected or replaced loss never qualifies. The gains may not exceed them, so
+-- the organization's total never rises above what it was before the losses. One item at a time. The
+-- decision itself is decide_inventory_count_lines, with every 7G.4 approval rule; Unassigned (U)
+-- and stale counts (C5) still refuse it.
+CREATE FUNCTION public.reconcile_inventory_count_lines(
+  _organization_id uuid, _gain_line_ids uuid[], _loss_line_ids uuid[], _reason text, _exceptional boolean,
+  _request_key text, _expected_versions jsonb)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'public'
+AS $function$
+DECLARE
+  _key text := 'relocated:' || btrim(coalesce(_request_key, ''));
+  _gains uuid[] := ARRAY(SELECT DISTINCT unnest(_gain_line_ids) ORDER BY 1);
+  _losses uuid[] := ARRAY(SELECT DISTINCT unnest(_loss_line_ids) ORDER BY 1);
+  _items uuid[];
+  _waiting uuid[];
+  _name text;
+  _gain record;
+  _loss record;
+  _left numeric;
+  _take numeric;
+  _found numeric;
+  _missing numeric;
+  _previous text := current_setting('medspend.count_relocation', true);
+  _result jsonb;
+BEGIN
+  PERFORM public.inventory_assert_admin(_organization_id);
+  IF _key = 'relocated:' OR char_length(_key) > 200 THEN
+    RAISE EXCEPTION 'A review request key is required' USING ERRCODE = '22023';
+  END IF;
+  IF cardinality(_gains) = 0 OR cardinality(_losses) = 0 OR cardinality(_gains) + cardinality(_losses) > 200
+     OR array_position(_gains || _losses, NULL) IS NOT NULL OR _gains && _losses THEN
+    RAISE EXCEPTION 'Choose the extra stock and the missing stock it matches' USING ERRCODE = '22023';
+  END IF;
+  -- Foreign and unknown ids read the same.
+  SELECT array_agg(DISTINCT evaluation.inventory_item_id) INTO _items
+  FROM public.inventory_count_line_evaluations evaluation
+  WHERE evaluation.organization_id = _organization_id
+    AND ((evaluation.count_line_id = ANY (_gains) AND evaluation.delta > 0 AND evaluation.outcome = 'held')
+      OR (evaluation.count_line_id = ANY (_losses) AND evaluation.delta < 0))
+  HAVING count(*) = cardinality(_gains) + cardinality(_losses);
+  IF _items IS NULL THEN
+    RAISE EXCEPTION 'One or more of these counts cannot be matched' USING ERRCODE = 'P0002';
+  END IF;
+  IF cardinality(_items) <> 1 THEN
+    RAISE EXCEPTION 'Match one item at a time' USING ERRCODE = '22023';
+  END IF;
+  SELECT item.name INTO _name FROM public.inventory_items item WHERE item.id = _items[1] FOR UPDATE;
+
+  -- The same request again: the original outcome, or refused when it is a different one.
+  IF EXISTS (SELECT 1 FROM public.inventory_count_line_decisions decided
+             WHERE decided.organization_id = _organization_id AND decided.request_key = _key) THEN
+    IF ARRAY(SELECT DISTINCT matched.loss_count_line_id FROM public.inventory_count_relocations matched
+             WHERE matched.organization_id = _organization_id AND matched.request_key = _key ORDER BY 1) <> _losses THEN
+      RAISE EXCEPTION 'This review request key was already used for a different decision' USING ERRCODE = '23505';
+    END IF;
+    RETURN public.decide_inventory_count_lines(_organization_id,
+      _gains || ARRAY(SELECT decided.count_line_id FROM public.inventory_count_line_decisions decided
+                      WHERE decided.organization_id = _organization_id AND decided.request_key = _key
+                        AND decided.count_line_id = ANY (_losses)),
+      'approve', _reason, coalesce(_exceptional, false), _key, _expected_versions);
+  END IF;
+
+  -- Every loss must still be usable for every gain, and at another place.
+  IF EXISTS (
+      SELECT 1 FROM public.inventory_count_line_evaluations gain CROSS JOIN unnest(_losses) AS chosen(line_id)
+      WHERE gain.count_line_id = ANY (_gains)
+        AND NOT EXISTS (SELECT 1 FROM public.inventory_linkable_losses(_organization_id, _items[1], gain.inventory_location_id) usable
+                        WHERE usable.count_line_id = chosen.line_id)) THEN
+    RAISE EXCEPTION 'Missing stock of % can no longer be matched here: it was rejected, replaced or already matched, or is at the same place. Reload the review list.',
+      _name USING ERRCODE = '55000';
+  END IF;
+  _waiting := ARRAY(SELECT evaluation.count_line_id FROM public.inventory_count_line_evaluations evaluation
+                    WHERE evaluation.count_line_id = ANY (_losses) AND evaluation.outcome = 'held'
+                      AND NOT EXISTS (SELECT 1 FROM public.inventory_count_line_decisions decided
+                                      WHERE decided.evaluation_id = evaluation.id));
+  IF jsonb_typeof(_expected_versions) IS DISTINCT FROM 'object'
+     OR EXISTS (SELECT 1 FROM unnest(_gains || _waiting) AS line(id) WHERE NOT _expected_versions ? line.id::text) THEN
+    RAISE EXCEPTION 'Reload the review list and match these counts again' USING ERRCODE = '22023';
+  END IF;
+  -- A waiting loss whose place changed since may already be explained by that change.
+  SELECT public.inventory_location_path(_organization_id, line.inventory_location_id) AS path INTO _loss
+  FROM public.inventory_count_lines line
+  JOIN public.inventory_location_balances balance
+    ON balance.inventory_item_id = line.inventory_item_id AND balance.inventory_location_id = line.inventory_location_id
+  WHERE line.id = ANY (_waiting) AND balance.version <> line.observed_version + 1
+  ORDER BY line.id LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION 'Recount needed: stock of % at % changed after it was counted. Recount it there first.', _name, _loss.path
+      USING ERRCODE = '55000';
+  END IF;
+  SELECT sum(gain.delta) INTO _found FROM public.inventory_count_line_evaluations gain WHERE gain.count_line_id = ANY (_gains);
+  SELECT sum(usable.available) INTO _missing
+  FROM public.inventory_linkable_losses(_organization_id, _items[1],
+    (SELECT gain.inventory_location_id FROM public.inventory_count_line_evaluations gain WHERE gain.count_line_id = _gains[1])) usable
+  WHERE usable.count_line_id = ANY (_losses);
+  IF _found > _missing THEN
+    RAISE EXCEPTION '% extra of % is more than the % missing. Choose more missing stock, or approve the missing stock on its own and then this count as new stock, saying which part is new.',
+      trim_scale(_found), _name, trim_scale(_missing) USING ERRCODE = '55000';
+  END IF;
+
+  -- Which loss explains which gain: in the order counted, each used up before the next.
+  -- Written before the decision, while the losses still count as waiting; undone if that is refused.
+  FOR _gain IN SELECT gain.count_line_id, gain.delta, gain.inventory_location_id
+               FROM public.inventory_count_line_evaluations gain
+               WHERE gain.count_line_id = ANY (_gains) ORDER BY gain.submitted_at, gain.count_line_id LOOP
+    _left := _gain.delta;
+    FOR _loss IN SELECT usable.* FROM public.inventory_linkable_losses(_organization_id, _items[1], _gain.inventory_location_id) usable
+                 WHERE usable.count_line_id = ANY (_losses) ORDER BY usable.counted_at, usable.count_line_id LOOP
+      EXIT WHEN _left = 0;
+      _take := least(_left, _loss.available);
+      INSERT INTO public.inventory_count_relocations
+        (organization_id, inventory_item_id, gain_count_line_id, loss_count_line_id, quantity, reconciled_by, request_key)
+      VALUES (_organization_id, _items[1], _gain.count_line_id, _loss.count_line_id, _take, auth.uid(), _key);
+      _left := _left - _take;
+    END LOOP;
+    IF _left > 0 THEN
+      RAISE EXCEPTION 'The extra % could not be matched. Reload the review list.', _name USING ERRCODE = '55000';
+    END IF;
+  END LOOP;
+  IF ARRAY(SELECT DISTINCT matched.loss_count_line_id FROM public.inventory_count_relocations matched
+           WHERE matched.organization_id = _organization_id AND matched.request_key = _key ORDER BY 1) <> _losses THEN
+    RAISE EXCEPTION 'Choose only the missing stock that is needed to explain the extra %', _name USING ERRCODE = '22023';
+  END IF;
+
+  PERFORM set_config('medspend.count_relocation', 'on', true);
+  _result := public.decide_inventory_count_lines(_organization_id, _gains || _waiting, 'approve', _reason,
+    coalesce(_exceptional, false), _key, _expected_versions);
+  PERFORM set_config('medspend.count_relocation', coalesce(_previous, ''), true);
+  RETURN _result;
+END;
+$function$;
+
+-- What the review screen needs to know about waiting gains: how much is still in Unassigned, where
+-- to recount when the gain can no longer be approved (null while it can), where a loss of the item
+-- is unsettled, which losses it can be matched to, and where else the item is recorded. Advisory;
+-- the ledger guard decides.
 CREATE FUNCTION public.list_inventory_count_gain_checks(_organization_id uuid, _count_line_ids uuid[])
 RETURNS SETOF jsonb
 LANGUAGE plpgsql
@@ -2037,7 +2581,30 @@ BEGIN
   SELECT jsonb_build_object('countLineId', evaluation.count_line_id,
     'unassignedQuantity', trim_scale(public.inventory_unassigned_quantity(_organization_id, evaluation.inventory_item_id))::text,
     'recountPlaces', recount.places,
-    'recountHere', coalesce(recount.places = here.path OR starts_with(recount.places, here.path || ' and '), false))
+    'recountHere', coalesce(recount.places = here.path OR starts_with(recount.places, here.path || ' and '), false),
+    'openLosses', (SELECT coalesce(jsonb_agg(jsonb_build_object('locationId', doubt.place_id,
+        'path', public.inventory_location_path(_organization_id, doubt.place_id), 'state', doubt.state,
+        'countLineId', doubt.count_line_id, 'missing', trim_scale(doubt.missing)::text)
+        ORDER BY public.inventory_location_path(_organization_id, doubt.place_id), doubt.place_id), '[]'::jsonb)
+      FROM public.inventory_blocking_losses(
+        _organization_id, evaluation.inventory_item_id, evaluation.inventory_location_id) doubt),
+    -- Counted short as well, but not stopping this gain (see inventory_blocking_losses).
+    'alsoInDoubt', (SELECT coalesce(jsonb_agg(jsonb_build_object('locationId', doubt.place_id,
+        'path', public.inventory_location_path(_organization_id, doubt.place_id))
+        ORDER BY public.inventory_location_path(_organization_id, doubt.place_id), doubt.place_id), '[]'::jsonb)
+      FROM public.inventory_open_loss_places(_organization_id, evaluation.inventory_item_id,
+        evaluation.inventory_location_id, 'infinity') doubt
+      WHERE NOT EXISTS (SELECT 1 FROM public.inventory_blocking_losses(
+        _organization_id, evaluation.inventory_item_id, evaluation.inventory_location_id) blocking
+        WHERE blocking.place_id = doubt.place_id)),
+    'matchableLosses', (SELECT coalesce(jsonb_agg(jsonb_build_object('countLineId', usable.count_line_id,
+        'locationId', usable.place_id, 'path', public.inventory_location_path(_organization_id, usable.place_id),
+        'missing', trim_scale(usable.available)::text, 'applied', usable.applied, 'countedAt', usable.counted_at)
+        ORDER BY usable.applied, usable.counted_at, usable.count_line_id), '[]'::jsonb)
+      FROM public.inventory_linkable_losses(
+        _organization_id, evaluation.inventory_item_id, evaluation.inventory_location_id) usable),
+    'recordedElsewhere', public.inventory_recorded_elsewhere(
+      _organization_id, evaluation.inventory_item_id, evaluation.inventory_location_id))
   FROM public.inventory_count_line_evaluations evaluation
   CROSS JOIN LATERAL (SELECT public.inventory_count_gain_recount(evaluation.count_line_id, 0) AS places) recount
   CROSS JOIN LATERAL (SELECT public.inventory_location_path(_organization_id, evaluation.inventory_location_id) AS path) here
@@ -2066,6 +2633,7 @@ BEGIN
     'decidedBy', decision.decided_by, 'reason', decision.reason,
     'appliedDelta', trim_scale(decision.applied_delta)::text,
     'unassignedQuantity', trim_scale(decision.unassigned_quantity)::text,
+    'recordedElsewhere', decision.recorded_elsewhere,
     'exceptionalSelfApproval', decision.exceptional_self_approval,
     'inventoryItemId', decision.inventory_item_id, 'itemName', item.name, 'unit', item.unit,
     'inventoryLocationId', decision.inventory_location_id,
@@ -2075,6 +2643,38 @@ BEGIN
   WHERE decision.organization_id = _organization_id AND decision.additional_stock_acknowledged
     AND (_before IS NULL OR decision.decided_at < _before)
   ORDER BY decision.decided_at DESC, decision.id DESC
+  LIMIT _limit;
+END;
+$function$;
+
+-- Admin history of extra stock matched to missing stock (R-5).
+CREATE FUNCTION public.list_inventory_count_relocations(
+  _organization_id uuid, _limit integer DEFAULT 50, _before timestamp with time zone DEFAULT NULL)
+RETURNS SETOF jsonb
+LANGUAGE plpgsql
+STABLE SECURITY DEFINER
+SET search_path TO 'public'
+AS $function$
+BEGIN
+  PERFORM public.inventory_assert_admin(_organization_id);
+  IF _limit IS NULL OR _limit < 1 OR _limit > 50 THEN
+    RAISE EXCEPTION 'Page size must be between 1 and 50' USING ERRCODE = '22023';
+  END IF;
+  RETURN QUERY
+  SELECT jsonb_build_object('relocationId', matched.id, 'reconciledAt', matched.reconciled_at,
+    'reconciledBy', matched.reconciled_by, 'quantity', trim_scale(matched.quantity)::text,
+    'inventoryItemId', matched.inventory_item_id, 'itemName', item.name, 'unit', item.unit,
+    'gainCountLineId', matched.gain_count_line_id, 'lossCountLineId', matched.loss_count_line_id,
+    'fromPath', public.inventory_location_path(_organization_id, loss.inventory_location_id),
+    'toPath', public.inventory_location_path(_organization_id, gain.inventory_location_id),
+    'reason', decided.reason)
+  FROM public.inventory_count_relocations matched
+  JOIN public.inventory_items item ON item.id = matched.inventory_item_id
+  JOIN public.inventory_count_lines gain ON gain.id = matched.gain_count_line_id
+  JOIN public.inventory_count_lines loss ON loss.id = matched.loss_count_line_id
+  JOIN public.inventory_count_line_decisions decided ON decided.count_line_id = matched.gain_count_line_id
+  WHERE matched.organization_id = _organization_id AND (_before IS NULL OR matched.reconciled_at < _before)
+  ORDER BY matched.reconciled_at DESC, matched.id DESC
   LIMIT _limit;
 END;
 $function$;
@@ -2570,7 +3170,15 @@ BEGIN
     'public.inventory_lock_location_tree(uuid)', 'public.inventory_location_path(uuid, uuid)',
     'public.inventory_unassigned_quantity(uuid, uuid)', 'public.inventory_unassigned_left_at(uuid, uuid)',
     'public.inventory_count_gains_moved(uuid, uuid, jsonb, boolean)',
-    'public.inventory_uncounted_receivers(uuid, uuid, uuid, timestamptz)',
+    'public.inventory_uncounted_receivers(uuid, uuid, uuid, timestamptz, timestamptz)',
+    'public.inventory_item_history(uuid, uuid, timestamptz, timestamptz)',
+    'public.inventory_open_loss_places(uuid, uuid, uuid, timestamptz)',
+    'public.inventory_blocking_losses(uuid, uuid, uuid)',
+    'public.inventory_place_names(uuid, uuid[])', 'public.inventory_linkable_losses(uuid, uuid, uuid)',
+    'public.inventory_recorded_elsewhere(uuid, uuid, uuid)',
+    'public.inventory_count_entry_needed(uuid, uuid, uuid, timestamptz)',
+    'public.inventory_count_confirmation(uuid, uuid, uuid, numeric, jsonb, timestamptz)',
+    'public.tg_guard_inventory_count_relocation()',
     'public.inventory_location_event(uuid, uuid, text, uuid, jsonb, public.org_role)',
     'public.inventory_assign_location_item(uuid, uuid, uuid, text, public.org_role)',
     'public.inventory_transfer_internal(uuid, uuid, uuid, uuid, numeric, text, text, public.org_role)']::regprocedure[]
@@ -2594,6 +3202,8 @@ BEGIN
     'public.list_inventory_item_requests(uuid, text, integer, timestamptz)',
     'public.resolve_inventory_item_request(uuid, uuid, text, uuid, boolean, text, text)',
     'public.approve_inventory_count_lines_as_additional(uuid, uuid[], text, boolean, text, jsonb)',
+    'public.reconcile_inventory_count_lines(uuid, uuid[], uuid[], text, boolean, text, jsonb)',
+    'public.list_inventory_count_relocations(uuid, integer, timestamptz)',
     'public.list_inventory_count_gain_checks(uuid, uuid[])',
     'public.list_inventory_additional_stock_approvals(uuid, integer, timestamptz)']::regprocedure[]
   LOOP
@@ -2614,9 +3224,15 @@ COMMENT ON COLUMN public.inventory_location_balances.last_decreased_at IS
 COMMENT ON COLUMN public.inventory_count_line_decisions.unassigned_quantity IS
   'Phase 7G.1 (G1-D9): the item''s Unassigned balance when a gain was approved.';
 COMMENT ON COLUMN public.inventory_count_line_decisions.additional_stock_acknowledged IS
-  'Phase 7G.1 (G1-D9): approved as genuinely additional stock while the item had stock in Unassigned.';
+  'Phase 7G.1 (G1-D9): approved as genuinely additional stock while the item had stock in Unassigned or was recorded elsewhere.';
+COMMENT ON COLUMN public.inventory_count_line_decisions.recorded_elsewhere IS
+  'Phase 7G.1 (R-3): where else the item was recorded, or recently counted short, when a gain was approved.';
+COMMENT ON COLUMN public.inventory_count_line_evaluations.quantity_confirmed IS
+  'Phase 7G.1 (R-4): true = the counter stated the number; false = asked to and did not; null = ordinary unchanged line. An attestation, not proof.';
+COMMENT ON TABLE public.inventory_count_relocations IS
+  'Phase 7G.1 (R-5): append-only. A counted gain matched by an administrator to the counted loss of the same stock at another place.';
 COMMENT ON FUNCTION public.inventory_count_review_evaluate(uuid, uuid, uuid, numeric, numeric, timestamptz) IS
-  'count-review-v2 (Phase 7G.1): count-review-v1 plus rule U. The one implementation of the count rules.';
+  'count-review-v2 (Phase 7G.1): count-review-v1 plus rules U and M. The one implementation of the count rules.';
 
 -- ===========================================================================================
 -- 19. Postcheck: abort the whole migration if anything is off.
@@ -2689,6 +3305,9 @@ BEGIN
         'approve_inventory_count_lines_as_additional', 'list_inventory_additional_stock_approvals',
         'list_inventory_count_gain_checks', 'inventory_count_gain_recount',
         'inventory_count_gains_moved', 'inventory_uncounted_receivers', 'inventory_unassigned_left_at',
+        'inventory_item_history', 'inventory_blocking_losses', 'inventory_open_loss_places', 'inventory_place_names', 'inventory_linkable_losses',
+        'inventory_recorded_elsewhere', 'inventory_count_entry_needed', 'inventory_count_confirmation',
+        'reconcile_inventory_count_lines', 'list_inventory_count_relocations', 'decide_inventory_count_lines',
         'get_inventory_count_location', 'inventory_count_submit', 'preview_inventory_count',
         'inventory_transfer_internal', 'inventory_assign_location_item', 'inventory_location_event',
         'move_inventory_stock', 'issue_inventory_location_label', 'revoke_inventory_location_labels',
@@ -2704,13 +3323,15 @@ BEGIN
         'inventory_assert_member', 'inventory_assert_admin', 'inventory_lock_location_tree',
         'inventory_location_path', 'inventory_unassigned_quantity', 'inventory_countable_balances',
         'inventory_count_gain_recount', 'inventory_count_gains_moved', 'inventory_uncounted_receivers',
+        'inventory_item_history', 'inventory_blocking_losses', 'inventory_open_loss_places', 'inventory_place_names', 'inventory_linkable_losses',
+        'inventory_recorded_elsewhere', 'inventory_count_entry_needed', 'inventory_count_confirmation',
         'inventory_unassigned_left_at')
       AND has_function_privilege('authenticated', p.oid, 'EXECUTE')) THEN
     RAISE EXCEPTION 'Phase 7G.1 postcheck: an internal function is client-callable';
   END IF;
   IF EXISTS (
     SELECT 1 FROM unnest(ARRAY['public.inventory_location_items', 'public.inventory_location_events',
-                               'public.inventory_item_requests']::regclass[]) relation,
+                               'public.inventory_item_requests', 'public.inventory_count_relocations']::regclass[]) relation,
                   unnest(ARRAY['anon', 'authenticated']) grantee,
                   unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) privilege
     WHERE has_table_privilege(grantee, relation, privilege)) THEN
@@ -2720,7 +3341,7 @@ BEGIN
   -- append-only triggers).
   IF EXISTS (
     SELECT 1 FROM unnest(ARRAY['public.inventory_location_items', 'public.inventory_location_events',
-                               'public.inventory_item_requests']::regclass[]) relation,
+                               'public.inventory_item_requests', 'public.inventory_count_relocations']::regclass[]) relation,
                   unnest(ARRAY['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']) privilege
     WHERE has_table_privilege('service_role', relation, privilege)
        OR NOT has_table_privilege('service_role', relation, 'SELECT')) THEN

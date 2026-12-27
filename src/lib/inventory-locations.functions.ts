@@ -11,7 +11,11 @@ import {
   type LocationNode,
   type StockSearchRow,
 } from "@/inventory/staff-locations";
-import type { ItemRequestRow, AdditionalStockApproval } from "@/inventory/item-requests";
+import type {
+  AdditionalStockApproval,
+  CountRelocation,
+  ItemRequestRow,
+} from "@/inventory/item-requests";
 
 // Phase 7G.1 Staff locations. Every call checks the role here and again inside its SECURITY
 // DEFINER database function. Nothing here reads an inventory table directly, and no price,
@@ -453,6 +457,60 @@ export const approveAdditionalStockFn = createServerFn({ method: "POST" })
     });
     if (error) throw new Error(error.message);
     return { ok: true };
+  });
+
+// The extra stock is stock counted short at another place: both sides in one decision.
+export const settleCountLinesFn = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((value: unknown) =>
+    z
+      .object({
+        organizationId: uuid,
+        gainLineIds: z.array(uuid).min(1).max(100),
+        lossLineIds: z.array(uuid).min(1).max(100),
+        reason: z.string().trim().max(500).default(""),
+        exceptional: z.boolean().default(false),
+        requestKey,
+        expectedVersions: z.record(uuid, z.number().int().positive()),
+      })
+      .parse(value),
+  )
+  .handler(async ({ data, context }) => {
+    await assertInventoryAdmin(context.supabase, context.userId, data.organizationId);
+    const { error } = await context.supabase.rpc("reconcile_inventory_count_lines", {
+      _organization_id: data.organizationId,
+      _gain_line_ids: data.gainLineIds,
+      _loss_line_ids: data.lossLineIds,
+      _reason: data.reason,
+      _exceptional: data.exceptional,
+      _request_key: data.requestKey,
+      _expected_versions: data.expectedVersions,
+    });
+    if (error) throw new Error(error.message);
+    return { ok: true };
+  });
+
+export const listCountRelocationsFn = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((value: unknown) =>
+    z
+      .object({ organizationId: uuid, limit: z.number().int().min(1).max(50).default(50) })
+      .parse(value),
+  )
+  .handler(async ({ data, context }): Promise<CountRelocation[]> => {
+    await assertInventoryAdmin(context.supabase, context.userId, data.organizationId);
+    const { data: rows, error } = await context.supabase.rpc("list_inventory_count_relocations", {
+      _organization_id: data.organizationId,
+      _limit: data.limit,
+    });
+    if (error) throw new Error(error.message);
+    const names = await memberNames(context.supabase, data.organizationId);
+    return ((rows ?? []) as unknown as Array<CountRelocation & { reconciledBy: string }>).map(
+      ({ reconciledBy, ...row }) => ({
+        ...row,
+        reconciledByName: names.get(reconciledBy) ?? null,
+      }),
+    );
   });
 
 export const listAdditionalStockApprovalsFn = createServerFn({ method: "POST" })

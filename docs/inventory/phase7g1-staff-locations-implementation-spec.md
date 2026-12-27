@@ -895,7 +895,7 @@ There are two paths to it today:
 |---|---|---|---|
 | C1 | **Rule `U`** in `inventory_count_review_evaluate`: if `_gain > 0` and the item's Unassigned balance is > 0, add code `U`. Because the line then has a code, it is held (the existing `held := cardinality(codes) > 0`). The function looks the balance up itself through the org's `kind = 'unassigned'` location. | Replaces one internal function. Same signature, grants and return shape. Two added statements | `inventory_count_submit` (both submit signatures) and `preview_inventory_count` call it as before. Their count rules are unchanged; the version literal changes (§16.10) and each gains the C10 call |
 | C2 | The `inventory_count_line_evaluations.rule_codes` CHECK is swapped to allow `U`. | Constraint swap; validates existing rows (small) | Existing rows are unaffected |
-| C3 | **Ledger guard**, trigger `inventory_adjustments_unassigned_gain_guard` (function `tg_guard_inventory_count_gain`): `BEFORE INSERT ON inventory_adjustments`, only for `source_type = 'physical_count' AND adjustment_amount > 0`. For an approved gain it first calls C5 and refuses with `55000` when the line is stale: "Stock of <item> moved or changed after this count, so approving it could count the same stock twice. Recount <places>; the new count replaces this one." Then, if the item's Unassigned balance is > 0 and the transaction-local setting `medspend.count_additional_stock` is not `'on'`, it raises `55000`: "N <unit> of <item> are still in Unassigned. Put them away (or correct Unassigned) and recount, or approve this count as additional stock." | New trigger. Its name sorts after the existing `inventory_adjustments_default_location`, so it fires second (PostgreSQL fires same-event triggers in name order) | This is the structural backstop for D9-1 and D9-3, for whichever function writes the row, independent of C1. Normally C1 holds such lines, so the automatic path never reaches it. The approval path hits it unless acknowledged |
+| C3 | **Ledger guard**, trigger `inventory_adjustments_unassigned_gain_guard` (function `tg_guard_inventory_count_gain`): `AFTER INSERT ON inventory_adjustments`, only for `source_type = 'physical_count' AND adjustment_amount > 0`. For an approved gain it first calls C5 and refuses with `55000` when the line is stale: "Stock of <item> moved or changed after this count, so approving it could count the same stock twice. Recount <places>; the new count replaces this one." Then, if the item's Unassigned balance is > 0 and the transaction-local setting `medspend.count_additional_stock` is not `'on'`, it raises `55000`: "N <unit> of <item> are still in Unassigned. Put them away (or correct Unassigned) and recount, or approve this count as additional stock." | New trigger. It fires after the row is written, so after the existing `inventory_adjustments_default_location` has set the location; an error still undoes the row (changed from `BEFORE INSERT`, §19.9) | This is the structural backstop for D9-1 and D9-3, for whichever function writes the row, independent of C1. Normally C1 holds such lines, so the automatic path never reaches it. The approval path hits it unless acknowledged |
 | C4 | **Decision fields:** `inventory_count_line_decisions` gains `unassigned_quantity numeric NULL` and `additional_stock_acknowledged boolean NOT NULL DEFAULT false`, plus two CHECKs: (1) `NOT additional_stock_acknowledged OR (decision = 'approved' AND applied_delta > 0 AND char_length(btrim(coalesce(reason,''))) >= 10)`; (2) `decision <> 'approved' OR applied_delta <= 0 OR unassigned_quantity IS NOT NULL`, added **`NOT VALID`**. It binds every new gain approval to record the Unassigned quantity without asserting anything about pre-7G.1 rows. | `ADD COLUMN` with a constant default: no rewrite and no UPDATE, so the append-only guard does not fire | Old rows: `NULL` / `false` |
 | C5 | **Recount check** `inventory_count_gain_recount(count_line_id, own_changes)`, internal. NULL while the gain is current; otherwise the places to recount. Stale when (a) the balance version at the counted location is not the one the count left (`observed_version + 1`, plus the steps the calling approval itself made), or (b) the item's Unassigned `last_decreased_at` (C8) is at or after the evaluation's `submitted_at`. The places are the counted location, then every storage location the stock can have reached since: from Unassigned, from the counted location, by a correction, or onward from such a place. Stock moved on out of a place that was counted meanwhile is not followed, unless that count found less and the loss was not approved. Places that hold none, or were counted since, are left out (`inventory_uncounted_receivers`); a move between two unrelated locations names neither. A current gain is still refused while such places remain from an earlier **unresolved** gain at this location whose stock had left Unassigned. Unresolved: in the last 30 days, not approved, and no later count here without a gain: "Stock of <item> moved after an earlier count here … Recount <places> first." | New function. It names no other function and no transfer source: only item, place, version and time | The decision trigger `inventory_count_line_decisions_unassigned_gain` (function `tg_check_inventory_count_gain_decision`) now only records the C4 fields; `decide_inventory_count_lines` body unchanged |
 | C6 | **Admin RPC** `approve_inventory_count_lines_as_additional(org, count_line_ids, reason, exceptional, request_key, expected_versions)`, `is_org_admin`, plus the Admin read `list_inventory_additional_stock_approvals(org, limit ≤ 50, before)` (item, location path, applied delta, Unassigned quantity, reason, approver, time). The 7G.4 history read stays unchanged. It requires a reason of at least 10 characters, sets `medspend.count_additional_stock = 'on'` for the transaction only, calls `decide_inventory_count_lines(org, ids, 'approve', reason, exceptional, 'additional:' || request_key, expected_versions)`, then resets the setting. | New RPC | Every 7G.4 approval rule is inherited unchanged: a different Admin must approve, the single-Admin flagged exception, expected versions, "Recount needed", all-or-nothing, idempotent replay. The `additional:` key prefix keeps its replays apart from plain approvals |
@@ -983,11 +983,8 @@ None of the routes moves stock because of a count: a put-away is always a separa
 1. **Rule-version label: resolved as `count-review-v2`** (G1-D10, §16.10).
 2. **More held lines while Unassigned is non-empty.** Every gain of that item is held, even +1. That is the point, but it means put-away hygiene matters, and leftover unit residue in Unassigned holds gains until corrected (route B). At FCC the only Admin is the Owner, who can correct today; 7G.1c makes Admin corrections idempotent. 7G.1c should follow 7G.1 closely.
 3. **Additional-stock approval is a deliberate override.** It is controlled by the 7G.4 different-Admin rule, a mandatory reason, the recorded Unassigned quantity and a visible history. It is not silent.
-4. **Stock recorded on the wrong shelf.** The system cannot know that stock put away on paper to shelf B is really on shelf A. D9-3 refuses the old count, names both shelves, and refuses a second gain at A until B is counted too (suite, X3 and X4). What remains:
-   - **Small gains.** +1 or +2 at A is applied without review once Unassigned is empty, as under 7G.4 (just under 3 per 30 days per item and location), also when an earlier gain here was refused.
-   - **Moved before the page was opened, or a refused save.** Stock put on paper on B before A's page was opened looks like any other gain at A: held from +3, and approved or not by an admin. The same holds after a save was refused (C10): it stores nothing, so the reloaded count is a first count.
-   - **B counted, its loss still waiting.** Once B is counted, A's gain can be approved. The total is too high until B's loss is approved as well.
-   - **Saved unchanged.** A count of A that leaves the item at the recorded number resolves the earlier gain. The form starts at that number, so someone counting other items can save it without checking this one.
+4. **Stock recorded on the wrong shelf.** The system cannot know that stock put away on paper to shelf B is really on shelf A. D9-3 refuses the old count, names both shelves, and refuses a second gain at A until B is counted too (suite, X3 and X4).
+   - Four further limits listed here on 2026-12-27 (small gains, stock moved before the page was opened, a loss at B still waiting, a count saved unchanged) were not accepted. §19 closes them; what is left is in §19.7.
 5. **Manual adjustments.** Owner/Admin manual increases at a storage location are explicit, reasoned acts, not count reconciliations. In 7G.1c they adopt the same acknowledgment when Unassigned > 0.
 6. **Preview is advisory.** A delivery posted between preview and submit can add `U` at submit. The submit result reports the held lines, as for any hold.
 
@@ -1300,7 +1297,7 @@ CHECK shape: open ⇒ no resolution fields; added ⇒ item set; declined ⇒ not
 
 ---
 
-## 18. As built (2026-12-26)
+## 18. As built (2026-12-26, §18.4 and §18.5 updated 2026-12-27)
 
 The migration is `20261214120000_phase7g1_staff_locations.sql`; the release procedure is `supabase/release/phase7g1/README.md`. §3 to §17 describe the build, with these differences.
 
@@ -1347,23 +1344,25 @@ UA-7 (vocabulary and no commercial data) and UA-8 (quantity, unit and place on e
 
 ### 18.4 Test results
 
-Run on 2026-12-27 after the amendment in §16.12, on disposable local databases. "Main" is `4ebd998`.
+Run on 2026-12-27 with the reconciliation rules of §19, on disposable local databases. "Main" is `4ebd998`.
 
-**Environment.** Docker did not respond, so these runs used a local PostgreSQL 18 with a small stand-in for PostgREST. Production is PostgreSQL 17. The generated release files do not change between the two: every row this amendment did not touch came out as it had on PostgreSQL 17. The suites should be repeated once on the PostgreSQL 17 image and the real PostgREST before the production migration.
+**Environment.** Docker did not respond, so these runs used a local PostgreSQL 18 with a small stand-in for PostgREST. Production is PostgreSQL 17. The suites must be repeated once on the PostgreSQL 17 image and the real PostgREST before the production migration.
 
 | Check | Result |
 |---|---|
 | 7G.1 behavior suite, with the three exploits, their variants and the controls (§16.9) | pass; it fails on the migration as first reviewed |
-| 7G.1 concurrency | 31 of 31 scenarios (10 new) |
-| 7G.1 mutation check | 77 of 77 caught |
-| Random concurrent use (8 connections, all roles, about 103,000 transactions, with count pages left open while stock moves), then stock, ledger, count and approval checks | 0 violations, no deadlock. A similar run on the migration as first reviewed approved 187 gains after stock had left Unassigned |
+| Reconciliation suite (§19.8) | pass |
+| 7G.1 concurrency | 41 of 41 scenarios |
+| 7G.1 mutation check | 133 of 133 caught |
+| Random concurrent use (8 connections, all roles), then stock, ledger, count and approval checks | 36,450 transactions, 0 violations, no deadlock; about 103,000 on the version before §19 |
+| Random use against known physical stock: 60 items of 30 units carried between shelves with and without recording it, counted, approved, rejected and settled | 16,822 transactions: no item ever recorded above 30. The version before §19 recorded 4 items too high (up to 35) in 19,641. Afterwards honest counts and settling brought all 56 used items to the true quantities on every shelf, 55 in one round and one in two |
 | 7G.1 release check: precheck, induced failure, migration, postcheck, rollback to a byte-identical precheck, re-apply, the deployed application's calls, gains already waiting | pass |
 | 7G.4 behavior, concurrency and mutation check on the 7G.1 schema | pass; 13 cases; 57 of 60 caught by assertions, 3 by constraints, as at its release |
-| All SQL suites | 41 of 46. `phase5a5_…` and `phase5a8b_…` fail identically on main. `admin_order_prep…`, `phase7b5_…` and `phase7f1a_…` fail only on PostgreSQL 18 (its wording of foreign-key errors and its listing of NOT NULL constraints) |
-| `npm test` | 1156 tests: 979 pass, 16 fail, 161 skipped. Main fails the same 16 |
+| All SQL suites | 42 of 47. `phase5a5_…` and `phase5a8b_…` fail identically on main. `admin_order_prep…`, `phase7b5_…` and `phase7f1a_…` fail only on PostgreSQL 18 (its wording of foreign-key errors and its listing of NOT NULL constraints) |
+| `npm test`, with the Henry Schein files present | 1194 tests: 1032 pass, 0 fail, 162 skipped |
 | Type check, build | pass |
 
-The 16 failures are all Henry Schein catalog tests that read untracked files in `inputs/` and `outputs/`. With those files present they pass, on main and on this branch.
+Without the untracked files in `inputs/` and `outputs/`, 16 Henry Schein catalog tests fail, on main as well.
 
 ### 18.5 Integration suites
 
@@ -1371,17 +1370,101 @@ The 16 failures are all Henry Schein catalog tests that read untracked files in 
 
 | Suite | Result |
 |---|---|
-| 7G.1, including the three exploits through the application's own server functions | 12 of 12 |
+| 7G.1, including the three exploits and settling through the application's own server functions | 13 of 13 |
 | 7G.4; 7A.2; 7B.1; 7D | 7 of 7; 7 of 7; 15 of 15; 6 of 6 |
-| Invoice review; 5A.10; 6B.1; 6C.3 | 14 of 14; 6 of 6; 4 of 4; 13 of 13 |
+| Invoice review; 5A.10; 6C.3 | 14 of 14; 6 of 6; 13 of 13 |
+| 6B.1 | 3 of 4 or 4 of 4 from run to run. One time budget is missed on this stand-in; main misses one too (request context 288 ms) |
 | 7B.2; 7B.3; 7B.4; 7B.5; 7C.0; 7C receiving | 9 of 9; 8 of 8; 5 of 5; 8 of 8; 9 of 9; 5 of 5 |
 | 6C.4 | 14 of 15. It deletes a posted invoice directly, which the 7E migration refuses. Main fails it too |
 | 7E | 3 of 4. The summary at 250,000 lines misses its 500 ms budget on this stand-in. Main misses it too; the figures reconcile |
 
 Expectations changed because 7G.1 changed the rule, not to obtain a pass:
 
-- **7A.2 (SQL suite):** the exact list of fields on the count page gains `unassignedLeftAt` (C10).
+- **7A.2 (SQL suite):** the exact list of fields on the count page gains `unassignedLeftAt` (C10) and `needsEntry` (R-4). Its zero-stock item, and those of the **7G.4** suite, are made by correcting a unit away instead of moving it to another shelf: a shelf that just received the item and was not counted now holds a gain (R-2).
+- **7G.4 (SQL suite):** its direct insert of an evaluation also sets `quantity_confirmed`. The mutation script expects six asserted insertions instead of three.
+- **7G.1 suite:** scenarios X3, X4 and X10 end by settling both shelves, and five controls (OK1, OK2, OK7 to OK9) approve a gain as new stock with a reason, because the item is recorded elsewhere.
 - **7A.2:** any member may issue a label, so the refusals are now checked with an outsider and another organization's owner. A scanned label also returns the location's path.
 - **7B.1:** an admin may now manage locations, labels and moves. The test keeps what is still refused: adjusting quantities, and items and categories. It still checks that nothing changed.
 - **7D:** an admin may now set keep at least / fill up to, and move stock. The refusals are checked with another organization's owner and with Staff. The fixture lists its items at their locations, as the migration does. The timestamp check accepts fewer than six decimals.
 
+## 19. Reconciling the same stock at two places (approved by the user 2026-12-27)
+
+### 19.1 Problem
+
+§16 protects against stock that is still in, or just left, Unassigned. The same error exists between two shelves. With 15 units recorded as 5 at A and 10 at B, all of them standing at A, a count finds 10 more at A and 10 fewer at B. Before this section, an admin could approve A alone (total 25), or reject B and approve A (total 25 for good). A gain of 1 or 2 at A was applied without any review.
+
+**Rule:** a gain is never approved while the same item is missing elsewhere without an explanation, and the database never guesses that explanation from quantities. Stock recorded elsewhere is, on its own, no reason to hold or block a gain.
+
+### 19.2 The rules
+
+| # | Rule | Where |
+|---|---|---|
+| **R-1** | **A counted loss is unsettled until it is dealt with.** It is settled by its approval, or by a later count there that was applied and whose number was stated. Rejection, replacement by a new count, saving the expected number again, and a later higher count that is itself refused settle nothing. It also ends, for good, once the place had no more on record than was counted (a correction, or the stock was moved out). There is no time limit. Stock moved out of a place in doubt takes the doubt along until it is counted where it went, or nothing is left there; the same holds for Unassigned, which ends when it was once empty. While a later higher count there waits for review, the loss is still unsettled: that count is decided first. One exception: when the place with the gain is in doubt itself, the waiting count elsewhere does not stop it, because two such places would block each other for ever. "New stock" with a reason is then possible, and the review screen names the other place (`alsoInDoubt`) | `inventory_open_loss_places`, `inventory_blocking_losses` |
+| **R-2** | **Rule `M`.** A gain of any size is held when an unsettled loss of the item exists elsewhere, or when another place received the item in the last 30 days (from Unassigned, from the counted place, or by a correction) and has not been counted since | `inventory_count_review_evaluate` |
+| **R-3** | **A held gain needs an answer when the item is recorded elsewhere**, or was found missing elsewhere in the last 30 days: the same stock (R-5), or new stock with a reason of at least 10 characters. While a loss is unsettled, "new stock" is refused as well (exception: R-1). The decision stores the places and quantities on record at that moment (`recorded_elsewhere`), read by the database | `tg_guard_inventory_count_gain`, `tg_check_inventory_count_gain_decision` |
+| **R-4** | **Stated quantities.** `quantity_confirmed` is true when the counter entered or confirmed the number (a changed number always is), false when there was an open question and the expected number was saved without confirming it, and null for ordinary unchanged lines. False settles nothing. It is an attestation, not proof; the count session holds who and when | `inventory_count_entry_needed`, `inventory_count_confirmation` |
+| **R-5** | **Settling both sides.** An admin matches held gains to counted losses of the same item at other places, in one transaction, losses first. The losses are waiting, or were applied in the last 30 days and are not used up. Rejected and replaced losses never qualify. The gains may not exceed the losses. An applied loss is also reduced by every gain applied since then, at any place, that was not matched to a loss, because that gain may have been the same stock. The organization total therefore never rises above what it was before the losses | `reconcile_inventory_count_lines`, `inventory_count_relocations` |
+
+Rule `U`, stale counts (D9-3), the different-admin rule with the flagged single-admin exception, expected versions, all-or-nothing and replay apply to every one of these decisions unchanged. `count-review-v2` keeps its name; it was never released without rule `M`.
+
+### 19.3 What the admin sees
+
+A gain that needs an answer shows **"Where did it come from?"** in place of Approve:
+
+- **Another place** lists the counted losses that can explain it. Choosing them settles both sides.
+- **New stock** asks for the reason, and names where else the item is recorded.
+- **Not sure yet** leaves the count waiting and explains which place to recount. It writes nothing: an unanswered count is already on record as waiting, and stays there.
+
+Settled matches and new-stock approvals each have a history. Rejecting a loss warns that the stock stays in question until the place is counted again.
+
+### 19.4 What Staff see
+
+Nothing changes for an ordinary count. Only an item with an open question starts empty, with "enter what you see": a place with an unsettled loss, a gain here that is waiting or was sent back, or stock that arrived here while a gain is waiting elsewhere.
+
+### 19.5 What is stored
+
+Everything that can be derived from the count, decision, ledger and transfer records is derived. Two facts cannot be, and one is kept as evidence:
+
+| Stored | Why it cannot be derived |
+|---|---|
+| `inventory_count_line_evaluations.quantity_confirmed` | Whether a person stated an unchanged number |
+| `inventory_count_relocations` (append-only) | That an admin judged a loss and a gain to be the same stock. Equal quantities do not show it |
+| `inventory_count_line_decisions.recorded_elsewhere` | What the database had on record elsewhere when it was decided. The screen shows the same list as of when the review was opened |
+
+### 19.6 Locks
+
+No new kind of lock. The settling function locks the item row first, as every stock change does, and then calls the 7G.4 decision function. Within one decision, `decide_inventory_count_lines` now orders an item's losses before its gains.
+
+### 19.7 What remains
+
+1. **A small gain with nothing against it** (+1 or +2, no unsettled loss, no uncounted arrival) is still applied without review, as under 7G.4: under 3 per item, place and 30 days. If the stock came from a shelf nobody has counted, the total is that much too high until that shelf is counted.
+2. **Both answers are a person's judgment.** If "new stock" is wrong and the other shelf has not been counted, the total is too high until it is. If a gain is matched to the wrong loss, the total stays within what it was before the losses, but can be too high until the right shelf is counted. The choice, places and reviewer are on record.
+3. **An unchanged count is weak evidence.** Saved at a place before any question exists, it counts as having checked recent arrivals there.
+4. **More waiting.** After a put-away to B, a small gain at A waits until B is counted, for up to 30 days.
+5. **A gain larger than the losses** cannot be split across the two answers. Approve the loss on its own, then the whole gain as new stock with a reason that says which part is new, or recount.
+6. **Older losses** rejected before 7G.1 become open questions again if the shelf still has more on record than was counted.
+7. A match needs an empty Unassigned for that item, as every gain does.
+8. **A gain in between uses up a loss.** After an unmatched gain elsewhere, even an unrelated +1, a loss that was already applied explains that much less. The remaining answer is "new stock" with a reason, or a recount.
+9. **An admin's corrections are taken at their word.** Correcting B down and C up, instead of recording a move from B to C, settles B without putting C in doubt. A correction carries the time its request began. If it had to wait for another request on the same item, it can be read as earlier, and a doubt can end too early. That takes two requests on one item in the same moments.
+10. **Two places in doubt at once.** With the exception in R-1, an admin who wrongly answers "new stock" can raise the total (15 to 25 in the reviewer's example) until the other place is counted. Both places stay flagged, and the reason is on record.
+11. Several gains of one item sent in one "new stock" request can be refused because of the order they are decided in. Nothing is written, and the screen sends one at a time.
+12. If Unassigned is never empty after stock in doubt went into it, every shelf that gets the item from there is asked for its number once.
+
+### 19.8 Tests
+
+`supabase/tests/phase7g1_count_reconciliation_behavior.sql` covers each scenario in the user's brief and checks, for each, the organization total, every place's balance, a rebuild of the balances from the ledger, the decisions, and that a refusal changes nothing. Races s32 to s41 cover different admins on different lines, settling against counts, moves and rejections. Results: §18.4.
+
+### 19.9 Review of this section
+
+An independent adversarial review (verdict C) found four problems, and its re-review two more. All are fixed above and covered by tests:
+
+| Finding | Fix |
+|---|---|
+| A loss could explain two gains: one approved as new stock, then another matched to the loss. 27 on record, 17 real, 15 before the loss | R-5: unmatched gains since an applied loss reduce it (scenarios ONCE, BITS, EACH) |
+| A higher count at B, itself refused, settled B's loss | R-1: only an applied count settles (HIGH, WAIT, BOTH) |
+| Doubt that went through Unassigned never ended, and a corrected loss came back with the next delivery | R-1: it ends for good once the place, or Unassigned, held no more than was counted (AFTER, THRU) |
+| Found in the re-review of these fixes: an approval was refused for a doubt that had ended, because the guard ran before the ledger row existed | The guard runs after the row is written (SELFEND) |
+| Found in the re-review: while a newer count at B waited, A could be approved without B being mentioned | That count is decided first, with the exception in R-1 (HIGH, NEXT, BOTH) |
+| The two history checks slowed down steeply: 26 s for 2,000 moves and 1,000 counts of one item | One pass over the item's history in order (`inventory_item_history`): 10 ms for 3,300 events |
+
+Final verdict: **B, approve with non-blocking notes.** Of its three notes, the review screen now names the other place in doubt, and the source dialog says which count to decide first. The third (order within one "new stock" request) is in 19.7. These last changes only read data and were not reviewed again. The reviewer asked for the owner's yes to the exception in R-1.

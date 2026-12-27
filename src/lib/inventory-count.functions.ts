@@ -25,6 +25,7 @@ const countLine = z.object({
   inventoryItemId: uuid,
   observedVersion: z.number().int().positive(),
   observedUnassignedLeftAt: z.string().max(40).nullish(),
+  quantityConfirmed: z.literal(true).optional(),
   countedQuantity: z
     .string()
     .trim()

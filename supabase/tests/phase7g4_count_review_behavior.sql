@@ -143,10 +143,9 @@ BEGIN
   _location := public.create_inventory_location(_organization, 'Shelf ' || _code);
   PERFORM public.move_inventory_stock(_organization, _item, pg_temp.unassigned(_organization), _location, _placed, 'fx-in-' || _code);
   IF _quantity = 0 THEN
-    -- Phase 7G.1: the unit goes to a separate shelf, not Unassigned, so rule U (count-review-v2)
-    -- does not fire on opening counts that test the count-review-v1 rules.
-    PERFORM public.move_inventory_stock(_organization, _item, _location,
-      public.create_inventory_location(_organization, 'Overflow ' || _code), 1, 'fx-out-' || _code);
+    -- Phase 7G.1: the unit is corrected away, not moved to Unassigned or another shelf, so rules U
+    -- and M (count-review-v2) do not fire on opening counts that test the count-review-v1 rules.
+    PERFORM public.adjust_inventory_location_quantity(_organization, _item, _location, -1, 'Correction');
   END IF;
   PERFORM pg_temp.put('item:' || _code, to_jsonb(_item));
   PERFORM pg_temp.put('loc:' || _code, to_jsonb(_location));
@@ -1252,10 +1251,10 @@ SELECT pg_temp.expect_error($$INSERT INTO public.inventory_count_line_decisions 
   'duplicate key');
 SELECT pg_temp.expect_error($$INSERT INTO public.inventory_count_line_evaluations (organization_id, count_line_id, count_session_id,
     inventory_item_id, inventory_location_id, submitted_at, counter_role, system_quantity, counted_quantity, delta, outcome,
-    rule_version, rule_codes, prior_loss, prior_gain, window_start, prior_line_ids, location_label_snapshot)
+    rule_version, rule_codes, prior_loss, prior_gain, window_start, prior_line_ids, location_label_snapshot, quantity_confirmed)
   SELECT organization_id, count_line_id, count_session_id, inventory_item_id, inventory_location_id, submitted_at, counter_role,
     system_quantity, counted_quantity, delta, outcome, rule_version, rule_codes, prior_loss, prior_gain, window_start, prior_line_ids,
-    location_label_snapshot
+    location_label_snapshot, quantity_confirmed
   FROM public.inventory_count_line_evaluations WHERE count_line_id = pg_temp.l('ap')$$,
   'duplicate key');
 -- Every evaluation matches its count line; every approval its ledger row.

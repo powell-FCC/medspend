@@ -119,7 +119,7 @@ added="$(comm -13 <(sort "$work/pages_pre") <(sort "$work/pages_post"))"; gone="
 [ -z "$gone" ] && [ "$(wc -l <<<"$added" | tr -d ' ')" = 2 ] || fail "count pages changed: gone [$gone] added [$added]"
 [ "$(scan)" = "available|$(loc 'Side Cart')" ] || fail "a printed label resolves differently: $(scan)"
 changed_rows="$(diff <(grep '^rows |' "$work/pre.txt") <(grep '^rows |' "$work/post.txt") | grep '^>' | cut -d'|' -f2 | sort | tr -d '\n' || true)"
-[ "$changed_rows" = " inventory_item_requests hash  inventory_location_balances hash  inventory_location_events hash  inventory_location_items hash " ] || fail "unexpected data changes: $changed_rows"
+[ "$changed_rows" = " inventory_count_relocations hash  inventory_item_requests hash  inventory_location_balances hash  inventory_location_events hash  inventory_location_items hash " ] || fail "unexpected data changes: $changed_rows"
 grep -q '^setup | assignments by source | backfill=[0-9]* rule=2$' "$work/post.txt" || fail "backfill: $(grep '^setup' "$work/post.txt")"
 echo "ok - count pages identical ($(wc -l < "$work/pages_pre" | tr -d ' ') lines) plus the 2 products that had only a rule; the printed label opens the same location; no other row changed"
 
@@ -145,9 +145,9 @@ item="$(run -c "SELECT inventory_item_id FROM public.inventory_location_balances
 as_user "$owner" "SELECT public.move_inventory_stock('$org', '$item', '$bulk', '$old', 10, 'old-move', 'manual')" >/dev/null
 as_user "$owner" "SELECT public.update_inventory_location('$org', '$old', 'Old App Shelf 2', NULL)" >/dev/null
 as_user "$owner" "SELECT public.issue_inventory_location_label('$org', '$old')" >/dev/null
-as_user "$staff" "SELECT public.preview_inventory_count('$org', '$old', '$(count_lines "$old" -1)'::jsonb)" | grep -q '"ruleVersion": "count-review-v2"' || fail "preview"
-as_user "$staff" "SELECT public.submit_inventory_count('$org', '$old', '$(count_lines "$old" -1)'::jsonb, 'old-c4')" | grep -q '"changedCount": 1' || fail "four-argument count"
-as_user "$staff" "SELECT public.submit_inventory_count('$org', '$old', '$(count_lines "$old" -5)'::jsonb, 'old-c5', '{}'::jsonb)" | grep -q '"heldCount": 1' || fail "five-argument count"
+grep -q '"ruleVersion": "count-review-v2"' <<<"$(as_user "$staff" "SELECT public.preview_inventory_count('$org', '$old', '$(count_lines "$old" -1)'::jsonb)")" || fail "preview"
+grep -q '"changedCount": 1' <<<"$(as_user "$staff" "SELECT public.submit_inventory_count('$org', '$old', '$(count_lines "$old" -1)'::jsonb, 'old-c4')")" || fail "four-argument count"
+grep -q '"heldCount": 1' <<<"$(as_user "$staff" "SELECT public.submit_inventory_count('$org', '$old', '$(count_lines "$old" -5)'::jsonb, 'old-c5', '{}'::jsonb)")" || fail "five-argument count"
 expect_failure "old-app archive of a shelf with stock" "Move all stock out of Old App Shelf 2 before archiving it" as_user "$owner" "SELECT public.set_inventory_location_active('$org', '$old', false)"
 # Its counts carry no marker for stock leaving Unassigned. A gain after a put-away to this shelf
 # is saved; one after stock went elsewhere is refused, because that stock may be what was counted.
@@ -155,13 +155,13 @@ late="$(run -c "SELECT id FROM public.inventory_items WHERE name = 'Old App Item
 [ -n "$late" ] || late="$(run -c "INSERT INTO public.inventory_items (organization_id, name, unit, quantity, active) VALUES ('$org', 'Old App Item', 'each', 8, true) RETURNING id")"
 gain="$(as_user "$owner" "SELECT public.create_inventory_location('$org', 'Old App Gain', NULL)")"
 as_user "$owner" "SELECT public.move_inventory_stock('$org', '$late', '$un', '$gain', 5, 'old-gain', 'manual')" >/dev/null
-as_user "$staff" "SELECT public.submit_inventory_count('$org', '$gain', '$(count_lines "$gain" 0)'::jsonb, 'old-g0')" | grep -q '"changedCount": 0' || fail "old-app unchanged count"
+grep -q '"changedCount": 0' <<<"$(as_user "$staff" "SELECT public.submit_inventory_count('$org', '$gain', '$(count_lines "$gain" 0)'::jsonb, 'old-g0')")" || fail "old-app unchanged count"
 as_user "$owner" "SELECT public.move_inventory_stock('$org', '$late', '$gain', '$un', 1, 'old-back', 'manual')" >/dev/null
 as_user "$owner" "SELECT public.move_inventory_stock('$org', '$late', '$un', '$gain', 1, 'old-gain2', 'manual')" >/dev/null
-as_user "$staff" "SELECT public.submit_inventory_count('$org', '$gain', '$(count_lines "$gain" 3)'::jsonb, 'old-g1', '{}'::jsonb)" | grep -q '"heldCount": 1' || fail "old-app gain after a put-away here"
+grep -q '"heldCount": 1' <<<"$(as_user "$staff" "SELECT public.submit_inventory_count('$org', '$gain', '$(count_lines "$gain" 3)'::jsonb, 'old-g1', '{}'::jsonb)")" || fail "old-app gain after a put-away here"
 as_user "$owner" "SELECT public.move_inventory_stock('$org', '$late', '$un', '$bulk', 3, 'old-away', 'manual')" >/dev/null
 expect_failure "old-app gain after stock went elsewhere" "Refresh the page to update SportSpend, then count again. Nothing was saved." as_user "$staff" "SELECT public.submit_inventory_count('$org', '$gain', '$(count_lines "$gain" 3)'::jsonb, 'old-g2', '{}'::jsonb)"
-as_user "$staff" "SELECT public.submit_inventory_count('$org', '$gain', '$(count_lines "$gain" -1)'::jsonb, 'old-g3', '{}'::jsonb)" | grep -q '"changedCount": 1' || fail "old-app loss after stock went elsewhere"
+grep -q '"changedCount": 1' <<<"$(as_user "$staff" "SELECT public.submit_inventory_count('$org', '$gain', '$(count_lines "$gain" -1)'::jsonb, 'old-g3', '{}'::jsonb)")" || fail "old-app loss after stock went elsewhere"
 echo "ok - the deployed application's create, move, rename, label, preview and count calls work"
 
 # A line held under count-review-v1 before the migration is still decided.
@@ -176,6 +176,23 @@ v1_approve 1 >/dev/null || fail "a v1 gain with nothing in Unassigned could not 
 expect_failure "v1 gain, then put away on another shelf" "Recount V1 Shelf and V1 Kit; the new count replaces this one" v1_approve 2
 expect_failure "v1 gain, then Unassigned corrected" "Recount V1 Shelf; the new count replaces this one" v1_approve 3
 [ "$(v1_total 1)/$(v1_total 2)/$(v1_total 3)" = "8/8/5" ] || fail "v1 gains: totals $(v1_total 1)/$(v1_total 2)/$(v1_total 3)"
+# Counted by the deployed application: 10 more on one shelf, 10 fewer on another (15 exist). Its
+# plain approval of the gain is refused in words it can show; the new one settles both.
+swap="$(run -c "INSERT INTO public.inventory_items (organization_id, name, unit, quantity, active) VALUES ('$org', 'Swap Item', 'each', 15, true) RETURNING id")"
+sa="$(as_user "$owner" "SELECT public.create_inventory_location('$org', 'Swap A', NULL)")"; sb="$(as_user "$owner" "SELECT public.create_inventory_location('$org', 'Swap B', NULL)")"
+as_user "$owner" "SELECT public.move_inventory_stock('$org', '$swap', '$un', '$sb', 10, 'swap-b', 'manual')" >/dev/null
+as_user "$owner" "SELECT public.move_inventory_stock('$org', '$swap', '$un', '$sa', 5, 'swap-a', 'manual')" >/dev/null
+as_user "$staff" "SELECT public.submit_inventory_count('$org', '$sa', '$(count_lines "$sa" 10)'::jsonb, 'swap-ca', '{}'::jsonb)" >/dev/null
+as_user "$staff" "SELECT public.submit_inventory_count('$org', '$sb', '$(count_lines "$sb" -10)'::jsonb, 'swap-cb', '{}'::jsonb)" >/dev/null
+swap_line() { run -c "SELECT id FROM public.inventory_count_lines WHERE inventory_item_id = '$swap' AND inventory_location_id = '$1'"; }
+swap_total() { run -c "SELECT trim_scale(quantity) FROM public.inventory_items WHERE id = '$swap'"; }
+decide_swap() { as_user "$admin" "SELECT public.decide_inventory_count_lines('$org', ARRAY['$1']::uuid[], '$2', 'Old app', false, 'swap-$2')"; }
+expect_failure "old-app approval of a gain while another shelf is short" "Swap Item was counted short at Swap B, and that is not settled" decide_swap "$(swap_line "$sa")" approve
+[ "$(swap_total)" = 15 ] || fail "swap total $(swap_total)"
+as_user "$admin" "SELECT public.reconcile_inventory_count_lines('$org', ARRAY['$(swap_line "$sa")']::uuid[], ARRAY['$(swap_line "$sb")']::uuid[], NULL, false, 'swap',
+  (SELECT jsonb_object_agg(q->>'countLineId', (q->>'currentVersion')::bigint) FROM jsonb_array_elements(public.list_inventory_count_review_queue('$org', NULL, 200, NULL, NULL)->'rows') q))" >/dev/null || fail "settling both shelves"
+[ "$(swap_total)" = 15 ] || fail "swap total after settling $(swap_total)"
+echo "ok - gain and loss at two shelves: refused one-sided, settled together, total unchanged"
 # Staff: a cabinet inside a room, an item at zero, stock put away, a request.
 room="$(as_user "$staff" "SELECT public.create_inventory_location('$org', 'First Team ATR', NULL, NULL, 'room', 'n1')->>'locationId'")"
 cab="$(as_user "$staff" "SELECT public.create_inventory_location('$org', 'Cabinet A', NULL, '$room', 'cabinet', 'n2')->>'locationId'")"
@@ -183,7 +200,7 @@ spare="$(run -c "SELECT inventory_item_id FROM public.inventory_location_balance
 as_user "$staff" "SELECT public.assign_inventory_location_items('$org', '$cab', ARRAY['$spare']::uuid[])" >/dev/null
 as_user "$staff" "SELECT public.put_away_inventory_stock('$org', '$spare', '$cab', 3, 'n3')" >/dev/null
 as_user "$staff" "SELECT public.request_inventory_item('$org', '$cab', 'Leukotape P', NULL, 'n4')" >/dev/null
-as_user "$staff" "SELECT public.submit_inventory_count('$org', '$cab', '$(count_lines "$cab" 1)'::jsonb, 'n5', '{}'::jsonb)" | grep -q '"heldCount": 1' || fail "a gain over Unassigned stock was not held"
+grep -q '"heldCount": 1' <<<"$(as_user "$staff" "SELECT public.submit_inventory_count('$org', '$cab', '$(count_lines "$cab" 1)'::jsonb, 'n5', '{}'::jsonb)")" || fail "a gain over Unassigned stock was not held"
 readonly_editor "$release/postcheck.sql" > "$work/used.txt" || fail "postcheck failed after use"
 ! grep '^integrity | ' "$work/used.txt" | grep -v ' | 0$' || fail "an integrity row is not 0"
 echo "ok - v1 held line approved; Staff set up a cabinet, put stock away and asked for an item; postcheck passes, integrity 0"

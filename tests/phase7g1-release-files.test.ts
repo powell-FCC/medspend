@@ -33,6 +33,7 @@ const NEW_TABLES = [
   "inventory_location_items",
   "inventory_location_events",
   "inventory_item_requests",
+  "inventory_count_relocations",
 ];
 
 // The security audit: every client-callable function that 7G.1 lets reach a balance row, the
@@ -67,7 +68,11 @@ const NEW_ENTRY_POINTS: Record<string, { guard: RegExp; why: string }> = {
   },
   "approve_inventory_count_lines_as_additional(uuid,uuid[],text,boolean,text,jsonb)": {
     guard: ADMIN,
-    why: "applies a held gain while stock is in Unassigned, with a recorded reason",
+    why: "applies a held gain while the item is on record elsewhere, with a recorded reason",
+  },
+  "reconcile_inventory_count_lines(uuid,uuid[],uuid[],text,boolean,text,jsonb)": {
+    guard: ADMIN,
+    why: "applies held gains only up to counted losses at other places, decided together",
   },
 };
 const entryPoints = (sql: string) =>
@@ -132,7 +137,7 @@ test("precheck and postcheck are generated and end with the exact fingerprint SE
       expected(sql, "count").get(`public ${name}`),
     );
   assert.deepEqual(counts(release("precheck.sql")), ["267", "67", "260", "66", "104"]);
-  assert.deepEqual(counts(release("postcheck.sql")), ["303", "70", "275", "66", "111"]);
+  assert.deepEqual(counts(release("postcheck.sql")), ["314", "71", "279", "66", "112"]);
 });
 
 test("nothing outside inventory setup and count review changes between the checks", () => {
@@ -140,9 +145,10 @@ test("nothing outside inventory setup and count review changes between the check
   const post = expected(release("postcheck.sql"), "function");
   const added = [...post.keys()].filter((key) => !pre.has(key));
   const changed = [...pre.keys()].filter((key) => pre.get(key) !== post.get(key));
-  assert.equal(added.length, 36);
+  assert.equal(added.length, 47);
   assert.deepEqual(changed.map((key) => key.replace(/\(.*/, "")).sort(), [
     "create_inventory_location",
+    "decide_inventory_count_lines",
     "get_inventory_count_location",
     "get_inventory_overview",
     "inventory_count_review_evaluate",
@@ -222,11 +228,27 @@ test("the database itself refuses a count gain while the item has stock in Unass
   assert.match(functionBody(migration, "inventory_count_review_evaluate"), /'U'/);
 });
 
+test("the database itself refuses a held gain while the item is short or on record elsewhere", () => {
+  const guard = functionBody(migration, "tg_guard_inventory_count_gain");
+  const loss = guard.indexOf("that is not settled");
+  const elsewhere = guard.indexOf("is also recorded at");
+  assert.ok(loss > 0 && loss < elsewhere);
+  // An unsettled loss is not waived by calling the gain new stock.
+  assert.match(guard, /IF cardinality\(_places\) > 0 THEN/);
+  assert.match(guard, /IF NOT _additional AND jsonb_array_length\(_elsewhere\) > 0 THEN/);
+  assert.match(functionBody(migration, "inventory_count_review_evaluate"), /'M'/);
+  // Only the matching function sets the match, and it decides through the 7G.4 function.
+  const settle = functionBody(migration, "reconcile_inventory_count_lines");
+  assert.match(settle, /set_config\('medspend\.count_relocation', 'on', true\)/);
+  assert.match(settle, /_result := public\.decide_inventory_count_lines\(/);
+  assert.match(settle, /FOR UPDATE/);
+});
+
 test("the database itself refuses a held gain once its stock moved, whatever moved it", () => {
   // The ledger guard asks first, before "additional stock" can be considered.
   const guard = functionBody(migration, "tg_guard_inventory_count_gain");
   const recount = guard.indexOf("inventory_count_gain_recount(NEW.inventory_count_line_id, 1)");
-  assert.ok(recount > 0 && recount < guard.indexOf("medspend.count_additional_stock"));
+  assert.ok(recount > 0 && recount < guard.indexOf("NOT _additional"));
   // Decided by item, place and time; never by which function made the change.
   const rule = functionBody(migration, "inventory_count_gain_recount");
   assert.match(rule, /balance\.version = line\.observed_version \+ 1 \+ _own_changes/);
@@ -252,9 +274,9 @@ test("rollback refuses once 7G.1 is used, then restores before it drops", () => 
   assert.ok(guard > 0);
   const restored = [...text.matchAll(/^CREATE OR REPLACE FUNCTION public\.(\w+)\(/gm)];
   const firstDrop = text.search(/^DROP FUNCTION /m);
-  assert.equal(restored.length, 17);
+  assert.equal(restored.length, 18);
   for (const match of restored) assert.ok(match.index > guard && match.index < firstDrop, match[1]);
-  assert.equal((text.match(/^DROP FUNCTION /gm) ?? []).length, 36);
+  assert.equal((text.match(/^DROP FUNCTION /gm) ?? []).length, 47);
   assert.deepEqual(
     [...text.matchAll(/^DROP TABLE public\.(\w+);/gm)].map((match) => match[1]).sort(),
     [...NEW_TABLES].sort(),
@@ -273,7 +295,7 @@ test("the README covers order, expected differences, the old application and rol
     "Rollback",
   ])
     assert.match(text, new RegExp(`^## ${heading.replace(/[()]/g, "\\$&")}`, "m"), heading);
-  assert.match(text, /267 → 303/);
+  assert.match(text, /267 → 314/);
   // The migration that was reviewed, byte for byte.
   assert.ok(
     text.includes(createHash("sha256").update(migration).digest("hex")),

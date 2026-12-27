@@ -90,7 +90,7 @@ const stubs: Record<string, string> = {
   "@tanstack/react-start": `export const useServerFn = (fn) => fn;`,
   "@/lib/inventory-locations.functions": `
     export const approveAdditionalStockFn = null, listAdditionalStockApprovalsFn = null,
-      listLocationTreeFn = null;`,
+      listCountRelocationsFn = null, listLocationTreeFn = null, settleCountLinesFn = null;`,
   "@/lib/inventory-workspace.functions": `export const getWorkspaceItemBalancesFn = null;`,
 };
 function resolveSource(base: string) {
@@ -146,21 +146,23 @@ const noop = () => {};
 
 test("the UI explains exactly the count-review-v2 rules the database fires", () => {
   assert.equal(COUNT_REVIEW_RULE_VERSION, "count-review-v2");
-  // Phase 7G.1 adds U and changes no threshold; the seven v1 rules keep their codes.
+  // Phase 7G.1 adds U and M and changes no threshold; the seven v1 rules keep their codes.
   const v2 = read("supabase/migrations/20261214120000_phase7g1_staff_locations.sql");
   assert.match(v2, /count-review-v2/);
   assert.match(v2, /'U'/);
+  assert.match(v2, /_codes \|\| 'M'::text/);
   assert.deepEqual(Object.keys(COUNT_REVIEW_RULES).sort(), [
     "CG",
     "CL",
     "G",
     "L1",
     "L2",
+    "M",
     "O",
     "U",
     "Z",
   ]);
-  for (const code of Object.keys(COUNT_REVIEW_RULES).filter((code) => code !== "U"))
+  for (const code of Object.keys(COUNT_REVIEW_RULES).filter((code) => !["M", "U"].includes(code)))
     assert.match(
       migration,
       new RegExp(`_codes := _codes \\|\\| '${code}'::text`),

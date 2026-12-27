@@ -19,7 +19,7 @@ BEGIN
   LOCK TABLE public.inventory_locations, public.inventory_location_items, public.inventory_location_events,
     public.inventory_item_requests, public.inventory_location_balances, public.inventory_transfers,
     public.inventory_adjustments, public.inventory_count_line_evaluations,
-    public.inventory_count_line_decisions IN ACCESS EXCLUSIVE MODE;
+    public.inventory_count_line_decisions, public.inventory_count_relocations IN ACCESS EXCLUSIVE MODE;
   IF EXISTS (SELECT 1 FROM public.inventory_location_events)
      OR EXISTS (SELECT 1 FROM public.inventory_item_requests)
      OR EXISTS (SELECT 1 FROM public.inventory_locations
@@ -28,7 +28,8 @@ BEGIN
      OR EXISTS (SELECT 1 FROM public.inventory_transfers WHERE source IN ('put_away', 'archive_resolution'))
      OR EXISTS (SELECT 1 FROM public.inventory_count_line_evaluations WHERE rule_version <> 'count-review-v1')
      OR EXISTS (SELECT 1 FROM public.inventory_count_line_decisions
-                WHERE unassigned_quantity IS NOT NULL OR additional_stock_acknowledged) THEN
+                WHERE unassigned_quantity IS NOT NULL OR additional_stock_acknowledged)
+     OR EXISTS (SELECT 1 FROM public.inventory_count_relocations) THEN
     RAISE EXCEPTION 'rollback: 7G.1 has been used; the database must not be rolled back (README.md, "Rollback")';
   END IF;
   -- The zero balance rows the migration added for rules, if still untouched.
@@ -74,6 +75,199 @@ END;
 $function$
 ;
 COMMENT ON FUNCTION public.create_inventory_location(uuid,text,text) IS NULL;
+
+CREATE OR REPLACE FUNCTION public.decide_inventory_count_lines(_organization_id uuid, _count_line_ids uuid[], _decision text, _reason text, _exceptional boolean, _request_key text, _expected_versions jsonb DEFAULT NULL::jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+DECLARE
+  _key text := btrim(coalesce(_request_key, ''));
+  _note text := nullif(btrim(coalesce(_reason, '')), '');
+  _is_exceptional boolean := coalesce(_exceptional, false);
+  _ids uuid[];
+  _hash text;
+  _line record;
+  _blocked text;
+  _other_admins integer;
+  _balance public.inventory_location_balances%ROWTYPE;
+  _result jsonb;
+  _adjustment_id uuid;
+  _now timestamptz;
+  _lines jsonb := '[]'::jsonb;
+BEGIN
+  IF auth.uid() IS NULL OR NOT public.is_org_admin(_organization_id, auth.uid()) THEN
+    RAISE EXCEPTION 'Forbidden: owner or admin access required' USING ERRCODE = '42501';
+  END IF;
+  IF _decision IS NULL OR _decision NOT IN ('approve', 'reject') THEN
+    RAISE EXCEPTION 'Choose approve or reject' USING ERRCODE = '22023';
+  END IF;
+  IF _key = '' OR char_length(_key) > 200 THEN
+    RAISE EXCEPTION 'A review request key is required' USING ERRCODE = '22023';
+  END IF;
+  IF char_length(_note) > 500 THEN
+    RAISE EXCEPTION 'A review reason can be at most 500 characters' USING ERRCODE = '22023';
+  END IF;
+  IF _is_exceptional AND _decision <> 'approve' THEN
+    RAISE EXCEPTION 'Only an approval can be exceptional' USING ERRCODE = '22023';
+  END IF;
+  IF _is_exceptional AND char_length(coalesce(_note, '')) < 10 THEN
+    RAISE EXCEPTION 'Explain an exceptional approval in at least 10 characters' USING ERRCODE = '22023';
+  END IF;
+  IF _count_line_ids IS NULL OR cardinality(_count_line_ids) = 0 OR array_position(_count_line_ids, NULL) IS NOT NULL THEN
+    RAISE EXCEPTION 'Choose at least one count to review' USING ERRCODE = '22023';
+  END IF;
+  _ids := ARRAY(SELECT DISTINCT unnest(_count_line_ids) ORDER BY 1);
+  IF cardinality(_ids) > 200 THEN
+    RAISE EXCEPTION 'Review at most 200 counts at a time' USING ERRCODE = '22023';
+  END IF;
+  IF _expected_versions IS NOT NULL AND jsonb_typeof(_expected_versions) NOT IN ('object', 'null') THEN
+    RAISE EXCEPTION 'Expected versions must be keyed by count line' USING ERRCODE = '22023';
+  END IF;
+
+  _hash := encode(extensions.digest(concat_ws('|', _organization_id::text, auth.uid()::text, _decision,
+    _is_exceptional::text, coalesce(_note, ''), array_to_string(_ids, ',')), 'sha256'), 'hex');
+
+  IF EXISTS (SELECT 1 FROM public.inventory_count_line_decisions
+             WHERE organization_id = _organization_id AND request_key = _key) THEN
+    RETURN public.inventory_count_decision_replay(_organization_id, _key, _hash);
+  END IF;
+
+  -- Every id must be a held line of this organization. Foreign and unknown ids read the same.
+  IF (SELECT count(*) FROM public.inventory_count_line_evaluations evaluation
+      WHERE evaluation.organization_id = _organization_id AND evaluation.count_line_id = ANY (_ids)
+        AND evaluation.outcome = 'held') <> cardinality(_ids) THEN
+    RAISE EXCEPTION 'One or more of these counts is not awaiting review' USING ERRCODE = 'P0002';
+  END IF;
+
+  PERFORM 1 FROM public.inventory_items item
+  WHERE item.organization_id = _organization_id
+    AND item.id IN (SELECT evaluation.inventory_item_id FROM public.inventory_count_line_evaluations evaluation
+                    WHERE evaluation.count_line_id = ANY (_ids))
+  ORDER BY item.id FOR UPDATE;
+  PERFORM 1 FROM public.inventory_locations location
+  WHERE location.organization_id = _organization_id
+    AND location.id IN (SELECT evaluation.inventory_location_id FROM public.inventory_count_line_evaluations evaluation
+                        WHERE evaluation.count_line_id = ANY (_ids))
+  ORDER BY location.id FOR UPDATE;
+  -- Holds off a concurrent role or membership change until this decision commits, so the
+  -- single-administrator check below cannot be overtaken.
+  PERFORM 1 FROM public.organization_memberships membership
+  WHERE membership.organization_id = _organization_id
+  ORDER BY membership.id FOR SHARE;
+
+  IF NOT public.is_org_admin(_organization_id, auth.uid()) THEN
+    RAISE EXCEPTION 'Forbidden: owner or admin access required' USING ERRCODE = '42501';
+  END IF;
+
+  -- A concurrent retry of this request committed while we waited for the locks.
+  IF EXISTS (SELECT 1 FROM public.inventory_count_line_decisions
+             WHERE organization_id = _organization_id AND request_key = _key) THEN
+    RETURN public.inventory_count_decision_replay(_organization_id, _key, _hash);
+  END IF;
+
+  -- Still pending, now that nothing else can decide or supersede these lines.
+  SELECT string_agg(format('%s at %s (%s)', line.item_name, location.name,
+      CASE decided.decision WHEN 'approved' THEN 'already approved'
+                            WHEN 'rejected' THEN 'already rejected'
+                            ELSE 'replaced by a later count' END), '; ' ORDER BY line.item_name, line.id)
+  INTO _blocked
+  FROM public.inventory_count_line_decisions decided
+  JOIN public.inventory_count_lines line ON line.id = decided.count_line_id
+  JOIN public.inventory_locations location ON location.id = decided.inventory_location_id
+  WHERE decided.count_line_id = ANY (_ids);
+  IF _blocked IS NOT NULL THEN
+    RAISE EXCEPTION 'These counts are no longer awaiting review: %. Reload the review list.', _blocked
+      USING ERRCODE = '55000';
+  END IF;
+
+  SELECT count(*) INTO _other_admins FROM public.organization_memberships membership
+  WHERE membership.organization_id = _organization_id AND membership.active
+    AND membership.role IN ('owner', 'admin') AND membership.user_id <> auth.uid();
+
+  FOR _line IN
+    SELECT evaluation.*, session.counted_by, line.item_name, line.item_unit, location.name AS location_name,
+      location.active AS location_active
+    FROM public.inventory_count_line_evaluations evaluation
+    JOIN public.inventory_count_sessions session ON session.id = evaluation.count_session_id
+    JOIN public.inventory_count_lines line ON line.id = evaluation.count_line_id
+    JOIN public.inventory_locations location ON location.id = evaluation.inventory_location_id
+    WHERE evaluation.count_line_id = ANY (_ids)
+    ORDER BY evaluation.inventory_item_id, evaluation.count_line_id
+  LOOP
+    IF _decision = 'reject' THEN
+      INSERT INTO public.inventory_count_line_decisions
+        (organization_id, evaluation_id, count_line_id, inventory_item_id, inventory_location_id, decision,
+         decided_by, decided_at, reason, request_key, request_hash)
+      VALUES (_organization_id, _line.id, _line.count_line_id, _line.inventory_item_id, _line.inventory_location_id,
+         'rejected', auth.uid(), clock_timestamp(), _note, _key, _hash);
+      _lines := _lines || jsonb_build_object('countLineId', _line.count_line_id, 'decision', 'rejected');
+      CONTINUE;
+    END IF;
+
+    IF _line.counted_by = auth.uid() THEN
+      IF NOT _is_exceptional THEN
+        RAISE EXCEPTION 'Another administrator must approve your own count of % at %', _line.item_name, _line.location_name
+          USING ERRCODE = '42501';
+      END IF;
+      IF _other_admins > 0 THEN
+        RAISE EXCEPTION 'Exceptional approval is available only when you are the organization''s only administrator. Ask another administrator to approve your count of %.', _line.item_name
+          USING ERRCODE = '42501';
+      END IF;
+    ELSIF _is_exceptional THEN
+      RAISE EXCEPTION 'Exceptional approval applies only to your own counts' USING ERRCODE = '42501';
+    END IF;
+
+    IF NOT _line.location_active THEN
+      RAISE EXCEPTION 'Restore % before approving its counts', _line.location_name USING ERRCODE = '55000';
+    END IF;
+
+    SELECT * INTO _balance FROM public.inventory_location_balances
+    WHERE inventory_item_id = _line.inventory_item_id AND inventory_location_id = _line.inventory_location_id;
+    IF _expected_versions IS NOT NULL AND jsonb_typeof(_expected_versions) = 'object'
+       AND _expected_versions ? (_line.count_line_id::text)
+       AND (_expected_versions->>(_line.count_line_id::text)) IS DISTINCT FROM _balance.version::text THEN
+      RAISE EXCEPTION 'Stock of % at % changed since you opened the review. Reload and review it again.',
+        _line.item_name, _line.location_name USING ERRCODE = '55000';
+    END IF;
+    IF _balance.quantity + _line.delta < 0 THEN
+      RAISE EXCEPTION 'Recount needed: % at % now has % %, so applying the counted difference of % would go below zero. Reject this count and ask for a recount.',
+        _line.item_name, _line.location_name, trim_scale(_balance.quantity), _line.item_unit, trim_scale(_line.delta)
+        USING ERRCODE = '55000';
+    END IF;
+
+    _result := public.inventory_apply_balance_delta(
+      _organization_id, _line.inventory_item_id, _line.inventory_location_id, _line.delta);
+    _now := clock_timestamp();
+    INSERT INTO public.inventory_adjustments
+      (organization_id, inventory_item_id, inventory_location_id, adjustment_amount, previous_quantity,
+       new_quantity, reason, created_by, created_at, source_type, inventory_count_line_id)
+    VALUES (_organization_id, _line.inventory_item_id, _line.inventory_location_id, _line.delta,
+       (_result->>'itemPreviousQuantity')::numeric, (_result->>'itemQuantity')::numeric, 'Physical count',
+       auth.uid(), _now, 'physical_count', _line.count_line_id)
+    RETURNING id INTO _adjustment_id;
+
+    INSERT INTO public.inventory_count_line_decisions
+      (organization_id, evaluation_id, count_line_id, inventory_item_id, inventory_location_id, decision,
+       decided_by, decided_at, reason, exceptional_self_approval, applied_adjustment_id, applied_delta,
+       balance_before, balance_after, request_key, request_hash)
+    VALUES (_organization_id, _line.id, _line.count_line_id, _line.inventory_item_id, _line.inventory_location_id,
+       'approved', auth.uid(), _now, _note, _is_exceptional, _adjustment_id, _line.delta,
+       _balance.quantity, (_result->>'locationQuantity')::numeric, _key, _hash);
+
+    _lines := _lines || jsonb_build_object('countLineId', _line.count_line_id, 'decision', 'approved',
+      'appliedDelta', trim_scale(_line.delta)::text, 'balanceBefore', trim_scale(_balance.quantity)::text,
+      'balanceAfter', trim_scale((_result->>'locationQuantity')::numeric)::text,
+      'appliedAdjustmentId', _adjustment_id);
+  END LOOP;
+
+  RETURN jsonb_build_object('replayed', false, 'decision', _decision, 'exceptional', _is_exceptional,
+    'lines', _lines);
+END;
+$function$
+;
+COMMENT ON FUNCTION public.decide_inventory_count_lines(uuid,uuid[],text,text,boolean,text,jsonb) IS $comment$Owner/admin: approve (apply the observed difference) or reject held count lines, all-or-nothing and idempotent.$comment$;
 
 CREATE OR REPLACE FUNCTION public.get_inventory_count_location(_organization_id uuid, _inventory_location_id uuid)
  RETURNS jsonb
@@ -1121,10 +1315,12 @@ DROP FUNCTION public.create_inventory_location(uuid,text,text,uuid,text,text);
 DROP FUNCTION public.get_inventory_location_home(uuid,uuid);
 DROP FUNCTION public.list_inventory_additional_stock_approvals(uuid,integer,timestamp with time zone);
 DROP FUNCTION public.list_inventory_count_gain_checks(uuid,uuid[]);
+DROP FUNCTION public.list_inventory_count_relocations(uuid,integer,timestamp with time zone);
 DROP FUNCTION public.list_inventory_item_requests(uuid,text,integer,timestamp with time zone);
 DROP FUNCTION public.list_inventory_location_events(uuid,uuid,integer,timestamp with time zone);
 DROP FUNCTION public.list_inventory_location_tree(uuid,boolean);
 DROP FUNCTION public.put_away_inventory_stock(uuid,uuid,uuid,numeric,text);
+DROP FUNCTION public.reconcile_inventory_count_lines(uuid,uuid[],uuid[],text,boolean,text,jsonb);
 DROP FUNCTION public.request_inventory_item(uuid,uuid,text,text,text);
 DROP FUNCTION public.resolve_inventory_item_request(uuid,uuid,text,uuid,boolean,text,text);
 DROP FUNCTION public.search_inventory_stock(uuid,text,uuid,boolean,integer,integer);
@@ -1134,20 +1330,30 @@ DROP FUNCTION public.update_inventory_location_details(uuid,uuid,text,text,text)
 DROP FUNCTION public.inventory_assert_admin(uuid);
 DROP FUNCTION public.inventory_assert_member(uuid);
 DROP FUNCTION public.inventory_assign_location_item(uuid,uuid,uuid,text,org_role);
+DROP FUNCTION public.inventory_blocking_losses(uuid,uuid,uuid);
+DROP FUNCTION public.inventory_count_confirmation(uuid,uuid,uuid,numeric,jsonb,timestamp with time zone);
+DROP FUNCTION public.inventory_count_entry_needed(uuid,uuid,uuid,timestamp with time zone);
 DROP FUNCTION public.inventory_count_gain_recount(uuid,integer);
 DROP FUNCTION public.inventory_count_gains_moved(uuid,uuid,jsonb,boolean);
+DROP FUNCTION public.inventory_item_history(uuid,uuid,timestamp with time zone,timestamp with time zone);
+DROP FUNCTION public.inventory_linkable_losses(uuid,uuid,uuid);
 DROP FUNCTION public.inventory_location_event(uuid,uuid,text,uuid,jsonb,org_role);
 DROP FUNCTION public.inventory_location_path(uuid,uuid);
 DROP FUNCTION public.inventory_lock_location_tree(uuid);
+DROP FUNCTION public.inventory_open_loss_places(uuid,uuid,uuid,timestamp with time zone);
+DROP FUNCTION public.inventory_place_names(uuid,uuid[]);
+DROP FUNCTION public.inventory_recorded_elsewhere(uuid,uuid,uuid);
 DROP FUNCTION public.inventory_transfer_internal(uuid,uuid,uuid,uuid,numeric,text,text,org_role);
 DROP FUNCTION public.inventory_unassigned_left_at(uuid,uuid);
 DROP FUNCTION public.inventory_unassigned_quantity(uuid,uuid);
-DROP FUNCTION public.inventory_uncounted_receivers(uuid,uuid,uuid,timestamp with time zone);
+DROP FUNCTION public.inventory_uncounted_receivers(uuid,uuid,uuid,timestamp with time zone,timestamp with time zone);
+DROP TABLE public.inventory_count_relocations;
 DROP TABLE public.inventory_item_requests;
 DROP TABLE public.inventory_location_events;
 DROP TABLE public.inventory_location_items;
 DROP FUNCTION public.tg_check_inventory_count_gain_decision();
 DROP FUNCTION public.tg_guard_inventory_count_gain();
+DROP FUNCTION public.tg_guard_inventory_count_relocation();
 DROP FUNCTION public.tg_guard_inventory_item_request();
 DROP FUNCTION public.tg_guard_inventory_location_event();
 DROP FUNCTION public.tg_guard_inventory_location_item();
@@ -1160,8 +1366,9 @@ ALTER TABLE public.inventory_locations
 CREATE UNIQUE INDEX inventory_locations_org_name_uq ON public.inventory_locations USING btree (organization_id, lower(btrim(name)));
 ALTER TABLE public.inventory_location_balances DROP COLUMN last_decreased_at;
 ALTER TABLE public.inventory_count_line_decisions
-  DROP COLUMN unassigned_quantity, DROP COLUMN additional_stock_acknowledged;
+  DROP COLUMN unassigned_quantity, DROP COLUMN additional_stock_acknowledged, DROP COLUMN recorded_elsewhere;
 ALTER TABLE public.inventory_count_line_evaluations DROP CONSTRAINT inventory_count_line_evaluations_rule_u_version_check;
+ALTER TABLE public.inventory_count_line_evaluations DROP CONSTRAINT inventory_count_line_evaluations_confirmed_check, DROP COLUMN quantity_confirmed;
 ALTER TABLE public.inventory_count_line_evaluations DROP CONSTRAINT inventory_count_line_evaluations_rule_codes_check;
 ALTER TABLE public.inventory_count_line_evaluations ADD CONSTRAINT inventory_count_line_evaluations_rule_codes_check CHECK ((rule_codes <@ ARRAY['L1'::text, 'L2'::text, 'Z'::text, 'G'::text, 'O'::text, 'CL'::text, 'CG'::text]));
 ALTER TABLE public.inventory_count_line_evaluations DROP CONSTRAINT inventory_count_line_evaluations_rule_version_check;

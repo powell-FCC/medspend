@@ -57,6 +57,7 @@ const INTERNAL = "secdef=false authenticated=false anon=false service_role=false
 // Replaced in place: same signature, same grants.
 const CHANGED_FUNCTIONS = {
   "create_inventory_location(uuid,text,text)": CLIENT,
+  "decide_inventory_count_lines(uuid,uuid[],text,text,boolean,text,jsonb)": CLIENT,
   "get_inventory_count_location(uuid,uuid)": CLIENT,
   "get_inventory_overview(uuid,integer)": CLIENT,
   "issue_inventory_location_label(uuid,uuid)": CLIENT,
@@ -83,10 +84,12 @@ const NEW_FUNCTIONS = {
   "get_inventory_location_home(uuid,uuid)": CLIENT,
   "list_inventory_additional_stock_approvals(uuid,integer,timestamp with time zone)": CLIENT,
   "list_inventory_count_gain_checks(uuid,uuid[])": CLIENT,
+  "list_inventory_count_relocations(uuid,integer,timestamp with time zone)": CLIENT,
   "list_inventory_item_requests(uuid,text,integer,timestamp with time zone)": CLIENT,
   "list_inventory_location_events(uuid,uuid,integer,timestamp with time zone)": CLIENT,
   "list_inventory_location_tree(uuid,boolean)": CLIENT,
   "put_away_inventory_stock(uuid,uuid,uuid,numeric,text)": CLIENT,
+  "reconcile_inventory_count_lines(uuid,uuid[],uuid[],text,boolean,text,jsonb)": CLIENT,
   "request_inventory_item(uuid,uuid,text,text,text)": CLIENT,
   "resolve_inventory_item_request(uuid,uuid,text,uuid,boolean,text,text)": CLIENT,
   "search_inventory_stock(uuid,text,uuid,boolean,integer,integer)": CLIENT,
@@ -96,17 +99,27 @@ const NEW_FUNCTIONS = {
   "inventory_assert_admin(uuid)": null,
   "inventory_assert_member(uuid)": null,
   "inventory_assign_location_item(uuid,uuid,uuid,text,org_role)": null,
+  "inventory_blocking_losses(uuid,uuid,uuid)": null,
+  "inventory_count_confirmation(uuid,uuid,uuid,numeric,jsonb,timestamp with time zone)": null,
+  "inventory_count_entry_needed(uuid,uuid,uuid,timestamp with time zone)": null,
   "inventory_count_gain_recount(uuid,integer)": null,
   "inventory_count_gains_moved(uuid,uuid,jsonb,boolean)": null,
+  "inventory_item_history(uuid,uuid,timestamp with time zone,timestamp with time zone)": null,
+  "inventory_linkable_losses(uuid,uuid,uuid)": null,
   "inventory_location_event(uuid,uuid,text,uuid,jsonb,org_role)": null,
   "inventory_location_path(uuid,uuid)": null,
   "inventory_lock_location_tree(uuid)": null,
+  "inventory_open_loss_places(uuid,uuid,uuid,timestamp with time zone)": null,
+  "inventory_place_names(uuid,uuid[])": null,
+  "inventory_recorded_elsewhere(uuid,uuid,uuid)": null,
   "inventory_transfer_internal(uuid,uuid,uuid,uuid,numeric,text,text,org_role)": null,
   "inventory_unassigned_left_at(uuid,uuid)": null,
   "inventory_unassigned_quantity(uuid,uuid)": null,
-  "inventory_uncounted_receivers(uuid,uuid,uuid,timestamp with time zone)": null,
+  "inventory_uncounted_receivers(uuid,uuid,uuid,timestamp with time zone,timestamp with time zone)":
+    null,
   "tg_check_inventory_count_gain_decision()": null,
   "tg_guard_inventory_count_gain()": null,
+  "tg_guard_inventory_count_relocation()": null,
   "tg_guard_inventory_item_request()": null,
   "tg_guard_inventory_location_event()": null,
   "tg_guard_inventory_location_item()": null,
@@ -117,10 +130,16 @@ const NEW_TABLES = [
   "inventory_location_items",
   "inventory_location_events",
   "inventory_item_requests",
+  "inventory_count_relocations",
 ];
 // Structural rows of existing tables that 7G.1 changes, adds or drops.
 const CHANGED_OBJECTS = {
-  table: ["inventory_locations", "inventory_count_line_decisions", "inventory_location_balances"],
+  table: [
+    "inventory_locations",
+    "inventory_count_line_decisions",
+    "inventory_count_line_evaluations",
+    "inventory_location_balances",
+  ],
   index: [
     "inventory_locations_org_name_uq",
     "inventory_locations_parent_idx",
@@ -129,7 +148,9 @@ const CHANGED_OBJECTS = {
   constraint: [
     "inventory_count_line_decisions.inventory_count_line_decisions_additional_stock_check",
     "inventory_count_line_decisions.inventory_count_line_decisions_gain_evidence_check",
+    "inventory_count_line_decisions.inventory_count_line_decisions_recorded_elsewhere_check",
     "inventory_count_line_decisions.inventory_count_line_decisions_unassigned_quantity_check",
+    "inventory_count_line_evaluations.inventory_count_line_evaluations_confirmed_check",
     "inventory_count_line_evaluations.inventory_count_line_evaluations_rule_codes_check",
     "inventory_count_line_evaluations.inventory_count_line_evaluations_rule_u_version_check",
     "inventory_count_line_evaluations.inventory_count_line_evaluations_rule_version_check",
@@ -156,6 +177,7 @@ const NEW_STOCK_ENTRY_POINTS = [
   "archive_inventory_location(uuid,uuid,uuid,text)",
   "assign_inventory_location_items(uuid,uuid,uuid[])",
   "put_away_inventory_stock(uuid,uuid,uuid,numeric,text)",
+  "reconcile_inventory_count_lines(uuid,uuid[],uuid[],text,boolean,text,jsonb)",
   "resolve_inventory_item_request(uuid,uuid,text,uuid,boolean,text,text)",
   "set_inventory_replenishment_rule(uuid,uuid,uuid,numeric,numeric,timestamp with time zone)",
   "set_inventory_replenishment_rule_enabled(uuid,uuid,boolean,timestamp with time zone)",
@@ -458,7 +480,7 @@ BEGIN
   LOCK TABLE public.inventory_locations, public.inventory_location_items, public.inventory_location_events,
     public.inventory_item_requests, public.inventory_location_balances, public.inventory_transfers,
     public.inventory_adjustments, public.inventory_count_line_evaluations,
-    public.inventory_count_line_decisions IN ACCESS EXCLUSIVE MODE;
+    public.inventory_count_line_decisions, public.inventory_count_relocations IN ACCESS EXCLUSIVE MODE;
   IF EXISTS (SELECT 1 FROM public.inventory_location_events)
      OR EXISTS (SELECT 1 FROM public.inventory_item_requests)
      OR EXISTS (SELECT 1 FROM public.inventory_locations
@@ -467,7 +489,8 @@ BEGIN
      OR EXISTS (SELECT 1 FROM public.inventory_transfers WHERE source IN ('put_away', 'archive_resolution'))
      OR EXISTS (SELECT 1 FROM public.inventory_count_line_evaluations WHERE rule_version <> 'count-review-v1')
      OR EXISTS (SELECT 1 FROM public.inventory_count_line_decisions
-                WHERE unassigned_quantity IS NOT NULL OR additional_stock_acknowledged) THEN
+                WHERE unassigned_quantity IS NOT NULL OR additional_stock_acknowledged)
+     OR EXISTS (SELECT 1 FROM public.inventory_count_relocations) THEN
     RAISE EXCEPTION 'rollback: 7G.1 has been used; the database must not be rolled back (README.md, "Rollback")';
   END IF;
   -- The zero balance rows the migration added for rules, if still untouched.
@@ -488,6 +511,7 @@ DROP TRIGGER inventory_location_balances_stamp_decrease ON public.inventory_loca
 ${restore}
 
 ${dropFunctions(Object.keys(NEW_FUNCTIONS).filter((s) => !s.startsWith("tg_")))}
+DROP TABLE public.inventory_count_relocations;
 DROP TABLE public.inventory_item_requests;
 DROP TABLE public.inventory_location_events;
 DROP TABLE public.inventory_location_items;
@@ -499,8 +523,9 @@ ALTER TABLE public.inventory_locations
 ${one("SELECT pg_get_indexdef('public.inventory_locations_org_name_uq'::regclass)")};
 ALTER TABLE public.inventory_location_balances DROP COLUMN last_decreased_at;
 ALTER TABLE public.inventory_count_line_decisions
-  DROP COLUMN unassigned_quantity, DROP COLUMN additional_stock_acknowledged;
+  DROP COLUMN unassigned_quantity, DROP COLUMN additional_stock_acknowledged, DROP COLUMN recorded_elsewhere;
 ALTER TABLE public.inventory_count_line_evaluations DROP CONSTRAINT inventory_count_line_evaluations_rule_u_version_check;
+ALTER TABLE public.inventory_count_line_evaluations DROP CONSTRAINT inventory_count_line_evaluations_confirmed_check, DROP COLUMN quantity_confirmed;
 ${restoreCheck("inventory_count_line_evaluations", "inventory_count_line_evaluations_rule_codes_check")}
 ${restoreCheck("inventory_count_line_evaluations", "inventory_count_line_evaluations_rule_version_check")}
 ${restoreCheck("inventory_transfers", "inventory_transfers_source_check")}

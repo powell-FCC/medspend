@@ -50,11 +50,11 @@ functions = functions.replace(old.group(0), new.group(0))
 if functions.count("'count-review-v1'") != 2:
     sys.exit("expected the version literal in submit and preview only")
 functions = functions.replace("'count-review-v1'", "'count-review-v2'")
-# It also gave the page, the save and the preview one insertion each (the $observed$ block).
+# It also inserted text into the page, the save, the preview and the decision (the $observed$ block).
 observed = re.search(r"DO \$observed\$\n.*?\n\$observed\$;", open(later).read(), re.S)
 changes = re.findall(r"::regprocedure,\n\s*'((?:[^']|'')*)',\n\s*'((?:[^']|'')*)'\)", observed.group(0)) if observed else []
-if len(changes) != 3:
-    sys.exit("expected three observed-stock insertions")
+if len(changes) != 6:
+    sys.exit("expected six insertions")
 for anchor, replacement in changes:
     anchor, replacement = anchor.replace("''", "'"), replacement.replace("''", "'")
     if functions.count(anchor) != 1:

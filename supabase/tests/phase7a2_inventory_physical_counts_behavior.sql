@@ -182,10 +182,10 @@ SELECT public.move_inventory_stock('7a200000-0000-4000-8000-000000000101', '7a20
 -- The zero item was stocked here once and ran out: its balance row stays at zero.
 SELECT public.move_inventory_stock('7a200000-0000-4000-8000-000000000101', '7a200000-0000-4000-8000-000000000503',
   pg_temp.unassigned('7a200000-0000-4000-8000-000000000101'), pg_temp.loc('cabinet'), 1, 'fx-3');
--- Phase 7G.1: the unit goes to a separate shelf, not Unassigned, so the cabinet's later gain on
--- this item is not stock that may still be in Unassigned (rule U and the ledger guard, G1-D9).
-SELECT public.move_inventory_stock('7a200000-0000-4000-8000-000000000101', '7a200000-0000-4000-8000-000000000503',
-  pg_temp.loc('cabinet'), public.create_inventory_location('7a200000-0000-4000-8000-000000000101', 'Overflow Shelf'), 1, 'fx-4');
+-- Phase 7G.1: the unit is corrected away, not moved, so the cabinet's later gain on this item is
+-- not stock that may still be in Unassigned or on another shelf (rules U and M, G1-D9 and R-3).
+SELECT public.adjust_inventory_location_quantity('7a200000-0000-4000-8000-000000000101', '7a200000-0000-4000-8000-000000000503',
+  pg_temp.loc('cabinet'), -1, 'Correction');
 SELECT public.move_inventory_stock('7a200000-0000-4000-8000-000000000101', '7a200000-0000-4000-8000-000000000504',
   pg_temp.unassigned('7a200000-0000-4000-8000-000000000101'), pg_temp.loc('cabinet'), 5, 'fx-5');
 SELECT public.move_inventory_stock('7a200000-0000-4000-8000-000000000101', '7a200000-0000-4000-8000-000000000505',
@@ -344,7 +344,7 @@ SELECT pg_temp.as_user('7a200000-0000-4000-8000-000000000003');
 SELECT pg_temp.expect_error(format($$SELECT public.get_inventory_count_location('7a200000-0000-4000-8000-000000000101', %L)$$,
   pg_temp.unassigned('7a200000-0000-4000-8000-000000000101')), 'not available for counting');
 SELECT pg_temp.assert((SELECT array_agg(name ORDER BY name) FROM public.list_countable_inventory_locations('7a200000-0000-4000-8000-000000000101'))
-  = ARRAY['Away Cart', 'Cabinet A', 'Overflow Shelf', 'Rehab Closet'], 'fallback list: active storage locations only, no Unassigned');
+  = ARRAY['Away Cart', 'Cabinet A', 'Rehab Closet'], 'fallback list: active storage locations only, no Unassigned');
 SELECT pg_temp.as_user('7a200000-0000-4000-8000-000000000002');
 SELECT pg_temp.assert(jsonb_array_length(pg_temp.page('7a200000-0000-4000-8000-000000000101', pg_temp.loc('cabinet'))->'items') = 4,
   'admins can open counts');
@@ -365,9 +365,9 @@ BEGIN
     = ARRAY['id', 'lastCountedAt', 'name', 'pendingReviewCount'], 'location fields (7G.4 adds pendingReviewCount)');
   FOR _item IN SELECT value FROM jsonb_array_elements(_page->'items') LOOP
     PERFORM pg_temp.assert((SELECT array_agg(key ORDER BY key) FROM jsonb_object_keys(_item) key)
-      = ARRAY['archived', 'inventoryItemId', 'manufacturer', 'name', 'quantity', 'reviewSince', 'reviewState',
+      = ARRAY['archived', 'inventoryItemId', 'manufacturer', 'name', 'needsEntry', 'quantity', 'reviewSince', 'reviewState',
               'sku', 'unassignedLeftAt', 'underReview', 'unit', 'version'],
-      'item fields are exactly the staff-safe set (7G.4 adds the review state, 7G.1 when stock last left Unassigned)');
+      'item fields are exactly the staff-safe set (7G.4 adds the review state, 7G.1 when stock last left Unassigned and whether to state the number)');
   END LOOP;
   PERFORM pg_temp.assert(position('Secret Vendor' IN _page::text) = 0 AND position('9.87' IN _page::text) = 0
     AND position('3.21' IN _page::text) = 0, 'no vendor or price leaks into the page');

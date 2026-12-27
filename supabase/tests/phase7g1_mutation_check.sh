@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Phase 7G.1 mutation check. Proves phase7g1_staff_locations_behavior.sql fails when one rule
-# of 20261214120000_phase7g1_staff_locations.sql is broken. Disposable databases only.
+# Phase 7G.1 mutation check. Proves phase7g1_staff_locations_behavior.sql, or for the rules of spec
+# §19 phase7g1_count_reconciliation_behavior.sql, fails when one rule of
+# 20261214120000_phase7g1_staff_locations.sql is broken. Disposable databases only.
 #
 # Usage: PGHOST=127.0.0.1 PGPORT=<port> supabase/tests/phase7g1_mutation_check.sh <database>
 # <database> must have every migration applied and no open sessions (it is cloned once per
@@ -8,7 +9,7 @@
 # the suite run in one transaction that is rolled back.
 #
 # A mutant counts as killed only when an assertion catches it ("Check failed", "Expected
-# error", "unexpectedly succeeded"). Any other error is reported as SETUP and fails the run,
+# error", "Unexpectedly succeeded"). Any other error is reported as SETUP and fails the run,
 # except for the mutants that name the exact error a second guard must raise instead.
 set -euo pipefail
 database="${1:?usage: $0 <database>}"
@@ -24,8 +25,8 @@ python3 -I - "$root" "$work" <<'PY'
 import re, sys
 root, work = sys.argv[1:3]
 text = open(root + '/supabase/migrations/20261214120000_phase7g1_staff_locations.sql').read()
-suite = open(root + '/supabase/tests/phase7g1_staff_locations_behavior.sql').read()
-assert suite.count('\nBEGIN;\n') == 1
+suites = [open(root + f'/supabase/tests/phase7g1_{name}_behavior.sql').read() for name in ('staff_locations', 'count_reconciliation')]
+assert all(suite.count('\nBEGIN;\n') == 1 for suite in suites)
 blocks = {}
 for body in re.findall(r"(CREATE (?:OR REPLACE )?FUNCTION public\..*?\nAS \$function\$\n.*?\n\$function\$;)", text, re.S):
     name = re.search(r"FUNCTION public\.(\w+)", body).group(1)
@@ -79,19 +80,19 @@ IF m = d THEN RAISE 'mutant text not found'; END IF; EXECUTE m; END $m$;"""),
  ('C5 stock leaving Unassigned ignored', fn(G, 'coalesce(_left_unassigned_at < _held.submitted_at, true)', 'true')),
  ('C5 looks only for moves out of Unassigned', fn(G, 'coalesce(_left_unassigned_at < _held.submitted_at, true)', "NOT EXISTS (SELECT 1 FROM public.inventory_transfers t JOIN public.inventory_locations l ON l.id = t.from_inventory_location_id AND l.kind = 'unassigned' WHERE t.inventory_item_id = _held.inventory_item_id AND t.created_at >= _held.submitted_at)")),
  ('C5 earlier put-aways block', fn(G, 'coalesce(_left_unassigned_at < _held.submitted_at, true)', '_left_unassigned_at IS NULL'), 'Recount OK2; the new count'),
- ('C5 moves between other places block', fn(G, "AND location.kind = 'unassigned';", 'ORDER BY balance.last_decreased_at DESC NULLS LAST LIMIT 1;'), 'Recount OK1'),
+ ('C5 moves between other places block', fn(G, "AND location.kind = 'unassigned';", 'ORDER BY balance.last_decreased_at DESC NULLS LAST LIMIT 1;'), 'Recount X4;'),
  ('C5 names only the counted place', fn(P, "place.kind = 'storage' AND", 'false AND')),
- ('C5 any move between shelves counts', fn(P, "(origin.kind = 'unassigned' OR origin.id = _counted_location_id)", 'true')),
- ('C5 moves out of the counted shelf forgotten', fn(P, " OR origin.id = _counted_location_id", '')),
- ('C5 onward moves not followed', fn(P, 'onward.created_at >= arrival.at', 'false')),
- ('C5 follows stock out of a counted shelf', fn(P, 'counted.created_at <= onward.created_at', 'false')),
- ('C5 an unsettled loss ends the trace', fn(P, 'missing.delta < 0', 'false')),
- ('C5 corrections do not name a place', fn(P, 'adjustment.adjustment_amount > 0', 'false')),
- ('C5 a recount that agreed does not resolve', fn(G, 'agreed.delta <= 0', 'false'), 'Recount OK8 B first'),
+ ('C5 any move between shelves counts', fn(P, '_event.place_id IN (_unassigned, _counted_location_id)', 'true')),
+ ('C5 moves out of the counted shelf forgotten', fn(P, 'IN (_unassigned, _counted_location_id)', 'IN (_unassigned)')),
+ ('C5 onward moves not followed', fn(P, 'ELSIF _arrived ? _here OR (', 'ELSIF (')),
+ ('C5 follows stock out of a counted shelf', fn(P, '        _arrived := _arrived - _here;', '        _arrived := _arrived || jsonb_build_object(_here, \'counted\');')),
+ ('C5 an unsettled loss ends the trace', fn(P, "_event.quantity < 0 AND _event.standing <> 'applied'", 'false')),
+ ('C5 corrections do not name a place', fn(P, '_event.quantity > 0 AND NOT _event.from_count', 'false')),
+ ('C5 a recount that agreed does not resolve', fn(G, 'agreed.delta <= 0\n', 'false\n'), 'Recount OK8 B first'),
  ('C9 says recount here when it is elsewhere', fn('list_inventory_count_gain_checks', "starts_with(recount.places, here.path || ' and ')", 'true')),
  ('C5 names places that hold none', fn(P, ' AND balance.quantity > 0', '')),
- ('C5 an approved count is taken for a delivery', fn(P, "adjustment.source_type IS DISTINCT FROM 'physical_count'", 'true'), 'Recount OK7 B first'),
- ('C5 counted places still block', fn(P, 'counted.created_at >= last_arrival.at', 'false')),
+ ('C5 an approved count is taken for a delivery', fn(P, ' AND NOT _event.from_count', ''), 'Recount OK7 B first'),
+ ('C5 counted places still block', fn(P, '        _arrived := _arrived - _here;', '        NULL;'), 'Recount OK7 B and OK7 C first'),
  ('C5 a second count forgets the first', fn(G, 'CASE WHEN _left_unassigned_at >= _since THEN _others END', 'NULL')),
  ('C5 only the latest count is remembered', fn(G, 'coalesce(min(earlier.submitted_at), _held.submitted_at)', 'coalesce(max(earlier.submitted_at), _held.submitted_at) + interval \'1 day\'')),
  ('C5 an approved gain does not close the chain', fn(G, "approval.decision = 'approved'", 'false'), 'Recount OK7 B first'),
@@ -104,7 +105,7 @@ IF m = d THEN RAISE 'mutant text not found'; END IF; EXECUTE m; END $m$;"""),
  ('decreases stamped at transaction start', fn('tg_stamp_inventory_balance_decrease', 'clock_timestamp()', 'now()')),
  ('staff read gain checks', fn('list_inventory_count_gain_checks', ADMIN, MEMBER)),
  ('gain checks cross organizations', fn('list_inventory_count_gain_checks', 'evaluation.organization_id = _organization_id AND ', '')),
- ('acknowledged without the setting', fn('tg_check_inventory_count_gain_decision', "coalesce(current_setting('medspend.count_additional_stock', true), '') = 'on' AND NEW.unassigned_quantity > 0", 'true'), 'inventory_count_line_decisions_additional_stock_check'),
+ ('acknowledged without the setting', fn('tg_check_inventory_count_gain_decision', "coalesce(current_setting('medspend.count_additional_stock', true), '') = 'on'\n    AND (NEW", "true AND (NEW"), 'inventory_count_line_decisions_additional_stock_check'),
  ('C6 leaves the setting on', fn('approve_inventory_count_lines_as_additional', "coalesce(_previous, '')", "'on'")),
  ('C6 short reasons', fn('approve_inventory_count_lines_as_additional', '< 10 OR', '< 0 OR')),
  ('C6 shares plain keys', fn('approve_inventory_count_lines_as_additional', "'additional:' || btrim(_request_key)", 'btrim(_request_key)')),
@@ -123,11 +124,74 @@ IF m = d THEN RAISE 'mutant text not found'; END IF; EXECUTE m; END $m$;"""),
  ('resolver leaks archived locations', fn('resolve_inventory_count_label', 'NOT public.is_org_member(_label.organization_id, auth.uid())', 'false')),
  ('search treats % as a wildcard', fn('search_inventory_stock', r"""replace(lower(btrim(coalesce(_query, ''))), '\', '\\'), '%', '\%')""", r"""replace(lower(btrim(coalesce(_query, ''))), '\', '\\'), '%', '%')""")),
 ]
-for n, m in enumerate([('unchanged', '')] + mutants):
-    sql = m[1]
-    if n and '$function$' in sql and any(sql == b for bs in blocks.values() for b in bs): sys.exit(f'mutant "{m[0]}" changes nothing')
-    open(f'{work}/{n:02d}.sql', 'w').write(suite.replace('\nBEGIN;\n', '\nBEGIN;\n' + sql + '\n', 1))
-    open(f'{work}/{n:02d}.name', 'w').write(m[0] + '\n' + (m[2] if len(m) > 2 else ''))
+# Reconciliation between places (R-1 to R-5), against the second suite.
+L, M_, N, F, K = 'inventory_open_loss_places', 'inventory_count_review_evaluate', 'inventory_count_entry_needed', 'inventory_linkable_losses', 'reconcile_inventory_count_lines'
+X, Y = 'tg_guard_inventory_count_gain', 'inventory_recorded_elsewhere'
+matching = [
+ ('R1 a rejected loss is settled', fn(L, "_event.quantity < 0 AND _event.standing <> 'applied'", "_event.quantity < 0 AND _event.standing = 'waiting'")),
+ ('R1 a replaced loss is settled', fn('inventory_item_history', "WHEN decided.decision IS NULL THEN 'waiting' ELSE 'refused' END", "WHEN decided.decision IS NULL THEN 'waiting' WHEN decided.decision = 'superseded' THEN 'applied' ELSE 'refused' END")),
+ ('R1 an approved loss stays open', fn('inventory_item_history', " OR decided.decision = 'approved' THEN 'applied'", " THEN 'applied'"), 'BOTH was counted short at BOTH A'),
+ ('R1 an unstated count settles', fn(L, '_event.quantity <> 0 OR _event.quantity_confirmed IS TRUE', 'true')),
+ ('R1 a stated matching count does not settle', fn(L, '_event.quantity <> 0 OR _event.quantity_confirmed IS TRUE', '_event.quantity <> 0')),
+ ('R1 only a gain settles', fn(L, '_event.quantity <> 0 OR _event.quantity_confirmed IS TRUE', '_event.quantity > 0 OR _event.quantity = 0 AND _event.quantity_confirmed IS TRUE')),
+ ('R1 a refused higher count settles', fn(L, "_event.step = 1 AND _event.standing = 'applied'", "_event.step = 1 AND (_event.standing = 'applied' OR _event.standing = 'refused' AND _event.quantity > 0)")),
+ ('R1 a waiting higher count settles', fn(L, "_doubt := jsonb_set(_doubt, ARRAY[_here, 'state'], '\"review\"');", '_doubt := _doubt - _here;')),
+ ('R1 a waiting higher count changes nothing', fn(L, "_doubt := jsonb_set(_doubt, ARRAY[_here, 'state'], '\"review\"');", 'NULL;')),
+ ('R1 doubt stays behind when stock moves', fn(L, '_doubt ? _here AND NOT _doubt ? _there', 'false')),
+ ('R1 a corrected place stays in doubt', fn(L, "<= (_doubt->_here->>'counted')::numeric", '< 0')),
+ ('R1 a newer count at another place does not wait', fn('inventory_blocking_losses', " OR NOT EXISTS (SELECT 1 FROM doubt own WHERE own.place_id = _inventory_location_id)", '')),
+ ('R1 two disputed places block each other', fn('inventory_blocking_losses', "(doubt.state <> 'review' OR NOT EXISTS (SELECT 1 FROM doubt own WHERE own.place_id = _inventory_location_id))", 'true'), 'BOTH was counted short at BOTH B'),
+ ('R1 the guard runs before the ledger row', """DO $m$ DECLARE d text; BEGIN SELECT pg_get_triggerdef(oid) INTO d FROM pg_trigger WHERE tgname = 'inventory_adjustments_unassigned_gain_guard';
+IF position('AFTER INSERT' IN d) = 0 THEN RAISE 'setup'; END IF; DROP TRIGGER inventory_adjustments_unassigned_gain_guard ON public.inventory_adjustments; EXECUTE replace(d, 'AFTER INSERT', 'BEFORE INSERT'); END $m$;""", 'came from a place that was counted short'),
+ ('R1 the reviewer is not told about the other disputed place', fn('list_inventory_count_gain_checks', 'WHERE NOT EXISTS (SELECT 1 FROM public.inventory_blocking_losses(', 'WHERE false AND NOT EXISTS (SELECT 1 FROM public.inventory_blocking_losses(')),
+ ('R1 history starts from nothing', fn(L, 'balance.quantity - coalesce(later.quantity, 0)', 'balance.quantity')),
+ ('R1 ignored on the ledger', fn(X, 'cardinality(_places) > 0', 'false')),
+ ('R1 waived for new stock', fn(X, 'cardinality(_places) > 0', 'NOT _additional AND cardinality(_places) > 0')),
+ ('R2 rule M off', fn(M_, "_codes := _codes || 'M'::text;", 'NULL;')),
+ ('R2 M ignores unsettled losses', fn(M_, "EXISTS (SELECT 1 FROM public.inventory_open_loss_places(\n        _organization_id, _inventory_item_id, _inventory_location_id, 'infinity'))\n      OR ", '')),
+ ('R2 M ignores unchecked arrivals', fn(M_, "\n      OR EXISTS (SELECT 1 FROM public.inventory_uncounted_receivers(\n        _organization_id, _inventory_item_id, _inventory_location_id, window_start, 'infinity'))", '')),
+ ('R2 M whenever stock is elsewhere', fn(M_, "EXISTS (SELECT 1 FROM public.inventory_open_loss_places(\n        _organization_id, _inventory_item_id, _inventory_location_id, 'infinity'))", "jsonb_array_length(public.inventory_recorded_elsewhere(_organization_id, _inventory_item_id, _inventory_location_id)) > 0")),
+ ('R2 M on losses too', fn(M_, 'IF _gain > 0 AND (\n', 'IF _gain + _loss > 0 AND (\n')),
+ ('R3 stock elsewhere needs no answer', fn(X, 'NOT _additional AND jsonb_array_length(_elsewhere) > 0', 'false')),
+ ('R3 a recent loss elsewhere is forgotten', fn(Y, ' OR lost.missing > 0', '')),
+ ('R3 new stock is not recorded as such', fn('tg_check_inventory_count_gain_decision', ' OR jsonb_array_length(NEW.recorded_elsewhere) > 0', '')),
+ ('R4 never asked', fn(N, '  SELECT EXISTS (', '  SELECT false AND EXISTS (') .replace('    OR EXISTS (\n      SELECT 1 FROM public.inventory_count_line_evaluations gain', '    OR false AND EXISTS (\n      SELECT 1 FROM public.inventory_count_line_evaluations gain')),
+ ('R4 asked on every line', fn(N, '  SELECT EXISTS (', '  SELECT true OR EXISTS (')),
+ ('R4 the place of an unsettled loss is not asked', fn(N, 'doubt.place_id = _inventory_location_id', 'false')),
+ ('R4 the place of an open gain is not asked', fn(N, '(gain.inventory_location_id = _inventory_location_id\n', '(false\n')),
+ ('R4 the place of an unchecked arrival is not asked', fn(N, 'receiver.place_id = _inventory_location_id', 'false')),
+ ('R4 every unchanged line counts as stated', fn('inventory_count_confirmation', '_submitted_at) THEN false', '_submitted_at) THEN true')),
+ ('R4 a stated number is ignored', fn('inventory_count_confirmation', "line.value->'quantityConfirmed' = 'true'::jsonb", 'false')),
+ ('R4 unstated counts clear arrivals', fn(P, '_event.quantity_confirmed IS FALSE', 'false')),
+ ('R4 constraint off', 'ALTER TABLE public.inventory_count_line_evaluations DROP CONSTRAINT inventory_count_line_evaluations_confirmed_check;'),
+ ('C5 a matching count forgets an earlier gain', fn(G, 'agreed.counted_quantity >= earlier.counted_quantity', 'true')),
+ ('R5 staff settle', fn(K, ADMIN, MEMBER), 'Forbidden'),
+ ('R5 rejected losses match', fn(F, "(decided.decision IS NULL OR decided.decision = 'approved')", 'true')),
+ ('R5 a loss is matched twice', fn(F, 'matched.loss_count_line_id = evaluation.count_line_id', 'false')),
+ ('R5 a loss explains two gains', fn(F, "(gain.outcome = 'auto_applied' OR approval.decision = 'approved')", 'false')),
+ ('R5 small gains do not use up a loss', fn(F, "(gain.outcome = 'auto_applied' OR approval.decision = 'approved')", "approval.decision = 'approved'")),
+ ('R5 a matched gain uses up every loss', fn(F, 'matched.gain_count_line_id = gain.count_line_id', 'false'), 'Missing stock of EACH can no longer be matched'),
+ ('R5 a corrected loss still matches', fn(F, 'found.adjustment_amount > 0', 'false')),
+ ('R5 a loss at the same place matches', fn(F, 'evaluation.inventory_location_id <> _except_location_id AND ', '')),
+ ('R5 more gain than loss', fn(K, 'IF _found > _missing THEN', 'IF false THEN'), 'could not be matched'),
+ ('R5 a changed loss matches', fn(K, 'balance.version <> line.observed_version + 1', 'false')),
+ ('R5 versions not needed', fn(K, "jsonb_typeof(_expected_versions) IS DISTINCT FROM 'object'\n     OR EXISTS (", 'false AND EXISTS (')),
+ ('R5 several items at once', fn(K, 'cardinality(_items) <> 1', 'false')),
+ ('R5 unneeded losses accepted', re.sub(r"RAISE EXCEPTION 'Choose only the missing stock[^;]*;", 'NULL;', blocks[K][0])),
+ ('R5 a reused key is not noticed', fn(K, "ORDER BY 1) <> _losses THEN\n      RAISE", "ORDER BY 1) IS NULL THEN\n      RAISE")),
+ ('R5 leaves the setting on', fn(K, "coalesce(_previous, '')", "'on'")),
+ ('R5 Unassigned waived', fn(X, '_unassigned > 0 AND NOT _additional', '_unassigned > 0 AND NOT _additional AND NOT _matched')),
+ ('R5 stale gains waived', fn(X, '_recount IS NOT NULL', '_recount IS NOT NULL AND NOT _matched')),
+ ('R5 links can be rewritten', 'ALTER TABLE public.inventory_count_relocations DISABLE TRIGGER USER;'),
+ ('R5 staff read the matches', fn('list_inventory_count_relocations', ADMIN, MEMBER)),
+ ('R5 gains before losses', "DO $m$ DECLARE d text := pg_get_functiondef('public.decide_inventory_count_lines(uuid,uuid[],text,text,boolean,text,jsonb)'::regprocedure); BEGIN IF position('sign(evaluation.delta), ' IN d) = 0 THEN RAISE 'setup'; END IF; EXECUTE replace(d, 'sign(evaluation.delta), ', '-sign(evaluation.delta), '); END $m$;"),
+]
+everything = [(0, ('unchanged', '')), (1, ('unchanged', ''))] + [(0, m) for m in mutants] + [(1, m) for m in matching]
+for n, (which, m) in enumerate(everything):
+    sql, suite = m[1], suites[which]
+    if n > 1 and '$function$' in sql and any(sql == b for bs in blocks.values() for b in bs): sys.exit(f'mutant "{m[0]}" changes nothing')
+    open(f'{work}/{n:03d}.sql', 'w').write(suite.replace('\nBEGIN;\n', '\nBEGIN;\n' + sql + '\n', 1))
+    open(f'{work}/{n:03d}.name', 'w').write(m[0] + '\n' + (m[2] if len(m) > 2 else ''))
 PY
 for k in $(seq 1 "$workers"); do admin -c "DROP DATABASE IF EXISTS mut7g1_$k WITH (FORCE)" -c "CREATE DATABASE mut7g1_$k TEMPLATE $database OWNER postgres"; done
 files=("$work"/*.sql); pids=()
@@ -137,12 +201,12 @@ for k in $(seq 1 "$workers"); do (
     first="$(grep -m1 ERROR <<<"$out" | sed 's/.*ERROR:  //' | cut -c1-150 || true)"
     if [ "$name" = unchanged ]; then [ $rc -eq 0 ] && echo "BASELINE passes" || echo "SETUP baseline fails: $first"
     elif [ $rc -eq 0 ]; then echo "SURVIVED $name"
-    elif grep -qE "Check failed|Expected error|unexpectedly succeeded" <<<"$first"; then echo "KILLED $name :: $first"
+    elif grep -qE "Check failed|Expected error|Expected [0-9A-Z]{5} |nexpectedly succeeded" <<<"$first"; then echo "KILLED $name :: $first"
     elif [ -n "$kind" ] && grep -qF "$kind" <<<"$first"; then echo "KILLED (second guard) $name :: $first"
     else echo "SETUP $name :: $first"; fi
   done > "$work/result.$k" ) & pids+=($!); done
 wait "${pids[@]}"
 sort "$work"/result.*
-killed="$(grep -h '^KILLED' "$work"/result.* | wc -l | tr -d ' ')"; expected=$(( ${#files[@]} - 1 ))
-if grep -qE '^(SURVIVED|SETUP)' "$work"/result.* || [ "$killed" -ne "$expected" ] || ! grep -q '^BASELINE passes' "$work"/result.*; then echo "Phase 7G.1 mutation check: FAIL ($killed of $expected killed)"; exit 1; fi
+killed="$(grep -h '^KILLED' "$work"/result.* | wc -l | tr -d ' ')"; expected=$(( ${#files[@]} - 2 ))
+if grep -qE '^(SURVIVED|SETUP)' "$work"/result.* || [ "$killed" -ne "$expected" ] || [ "$(grep -h '^BASELINE passes' "$work"/result.* | wc -l)" -ne 2 ]; then echo "Phase 7G.1 mutation check: FAIL ($killed of $expected killed)"; exit 1; fi
 echo "Phase 7G.1 mutation check: PASS ($killed of $expected killed)"

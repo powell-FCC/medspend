@@ -242,10 +242,21 @@ test("a count review separates changed, unchanged and invalid lines; submission 
     ],
   );
   assert.equal(review.unchanged, 2);
+  // 7G.1: a changed number is a stated number; an untouched one is not.
   assert.deepEqual(buildCountSubmission(items, entries), [
-    { inventoryItemId: tape.inventoryItemId, observedVersion: 4, countedQuantity: "9" },
+    {
+      inventoryItemId: tape.inventoryItemId,
+      observedVersion: 4,
+      countedQuantity: "9",
+      quantityConfirmed: true,
+    },
     { inventoryItemId: gauze.inventoryItemId, observedVersion: 2, countedQuantity: "2.75" },
-    { inventoryItemId: empty.inventoryItemId, observedVersion: 7, countedQuantity: "3" },
+    {
+      inventoryItemId: empty.inventoryItemId,
+      observedVersion: 7,
+      countedQuantity: "3",
+      quantityConfirmed: true,
+    },
     { inventoryItemId: archived.inventoryItemId, observedVersion: 3, countedQuantity: "5" },
   ]);
 

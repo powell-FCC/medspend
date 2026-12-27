@@ -550,6 +550,115 @@ test(
   },
 );
 
+// 15 units exist: 5 listed on A, 10 on B, all 15 really on A.
+test(
+  "the same stock counted at two places: never one-sided, settled together, the total stays 15",
+  { skip },
+  async () => {
+    const added = await owner.supabase
+      .from("inventory_items")
+      .insert({ organization_id: ORG, name: "Swap", unit: "each", quantity: 0 })
+      .select("id")
+      .single();
+    assert.equal(added.error, null);
+    const item = added.data!.id as string;
+    const received = await owner.supabase.rpc("adjust_inventory_quantity", {
+      _organization_id: ORG,
+      _inventory_item_id: item,
+      _adjustment_amount: 15,
+      _reason: "Correction",
+    });
+    assert.equal(received.error, null);
+    const a = (await create(staff, "Swap A", "shelf")).locationId;
+    const b = (await create(staff, "Swap B", "shelf")).locationId;
+    for (const [toLocationId, quantity] of [
+      [b, "10"],
+      [a, "5"],
+    ])
+      await call("putAwayStockFn", staff, {
+        inventoryItemId: item,
+        toLocationId,
+        quantity,
+        requestKey: randomUUID(),
+      });
+    const total = async () =>
+      (await owner.supabase.from("inventory_items").select("quantity").eq("id", item).single())
+        .data!.quantity;
+    const open = (locationId: string) =>
+      call<CountPage>("getCountLocationFn", staff, { locationId });
+    const save = async (locationId: string, counted: string) => {
+      const page = await open(locationId);
+      return call<{ heldCount: number }>("submitCountFn", staff, {
+        locationId,
+        lines: buildCountSubmission(page.items, { [item]: counted }),
+        requestKey: randomUUID(),
+      });
+    };
+    const rowAt = async (locationId: string) =>
+      (await call<CountReviewQueue>("listCountReviewQueueFn", admin, {})).rows.find(
+        (row) => row.inventoryItemId === item && row.inventoryLocationId === locationId,
+      )!;
+    assert.equal((await open(b)).items[0].needsEntry, false, "an ordinary item is prefilled");
+    assert.equal((await save(a, "15")).heldCount, 1);
+    assert.equal((await open(b)).items[0].needsEntry, true, "B may hold the same stock");
+    assert.equal((await save(b, "0")).heldCount, 1);
+
+    const gain = await rowAt(a);
+    const loss = await rowAt(b);
+    assert.deepEqual(
+      gain.gainCheck?.openLosses.map((open) => [open.path, open.state, open.missing]),
+      [["Swap B", "waiting", "10"]],
+    );
+    const versions = {
+      [gain.countLineId]: gain.currentVersion,
+      [loss.countLineId]: loss.currentVersion,
+    };
+    const alone = {
+      countLineIds: [gain.countLineId],
+      reason: "Really is additional stock",
+      exceptional: false,
+      expectedVersions: versions,
+    };
+    const refused = /counted short at Swap B, and that is not settled/;
+    await assert.rejects(
+      call("decideCountLinesFn", admin, {
+        ...alone,
+        decision: "approve",
+        requestKey: randomUUID(),
+      }),
+      refused,
+    );
+    await assert.rejects(
+      call("approveAdditionalStockFn", admin, { ...alone, requestKey: randomUUID() }),
+      refused,
+    );
+    const settle = {
+      gainLineIds: [gain.countLineId],
+      lossLineIds: [loss.countLineId],
+      reason: "",
+      expectedVersions: versions,
+      requestKey: randomUUID(),
+    };
+    for (const as of [staff, otherOwner, removed, anon])
+      await assert.rejects(call("settleCountLinesFn", as, settle), Error);
+    assert.equal(await total(), 15);
+    await call("settleCountLinesFn", admin, settle);
+    await call("settleCountLinesFn", admin, settle);
+    assert.equal(await total(), 15);
+    assert.deepEqual(
+      [(await itemIn(a, item))?.quantity, (await itemIn(b, item))?.quantity],
+      ["15", "0"],
+    );
+    const settled = await call<Array<Record<string, unknown>>>("listCountRelocationsFn", admin, {});
+    assert.deepEqual(
+      settled.map((row) => [row.itemName, row.quantity, row.fromPath, row.toPath]),
+      [["Swap", "10", "Swap B", "Swap A"]],
+      "a repeated request settles once",
+    );
+    await assert.rejects(call("listCountRelocationsFn", staff, {}), /owner or admin/);
+  },
+);
+
 test(
   "keep at least / fill up to is open to staff, and a stale save is refused",
   { skip },
@@ -715,6 +824,7 @@ test(
         "inventory_location_items",
         "inventory_location_events",
         "inventory_item_requests",
+        "inventory_count_relocations",
       ]) {
         const read = await as.supabase.from(table).select("*").limit(1);
         assert.ok(read.error, `${table} is not readable`);
