@@ -13,14 +13,19 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import {
   additionalStockPlan,
+  allInDoubt,
+  allInDoubtText,
   EXCEPTIONAL_REASON_MIN,
+  doubtHereText,
+  earlierShortText,
   exceptionalReasonError,
-  inDoubtNote,
   mayBeUnassignedStock,
   openLosses,
   placeList,
   REVIEW_REASON_MAX,
   settlePlan,
+  unassignedInDoubt,
+  unassignedInDoubtText,
   type CountReviewQueueRow,
 } from "@/inventory/count-review";
 import { formatCountDateTime } from "@/inventory/count-history";
@@ -101,7 +106,13 @@ export function GainSourceForm({
   const [reason, setReason] = useState("");
   const settle = settlePlan(row, chosen, rows);
   const added = additionalStockPlan(row);
-  const doubt = inDoubtNote(row);
+  // Every answer leads to the same steps while this stands.
+  const checkFirst = unassignedInDoubt(row)
+    ? unassignedInDoubtText(row)
+    : allInDoubt(row)
+      ? allInDoubtText(row)
+      : null;
+  const notes = [doubtHereText(row), earlierShortText(row)].filter(Boolean).join(" ");
   const newerCount = open.length > 0 && open.every((place) => place.state === "review");
   const inUnassigned = mayBeUnassignedStock(row);
   const exceptional = settle.kind === "ready" && settle.exceptional;
@@ -139,7 +150,9 @@ export function GainSourceForm({
         {option("elsewhere", "Another place", "It was moved. It is not counted twice.")}
         {source === "elsewhere" && (
           <div className="space-y-2 pl-2" data-testid="matchable-losses">
-            {inUnassigned ? (
+            {checkFirst ? (
+              <p className="break-words text-sm">{checkFirst}</p>
+            ) : inUnassigned ? (
               <p className="text-sm">
                 Some of it is still in Unassigned. Put that away and count again first.
               </p>
@@ -197,7 +210,9 @@ export function GainSourceForm({
         )}
         {source === "new" && (
           <div className="space-y-2 pl-2">
-            {newerCount ? (
+            {checkFirst ? (
+              <p className="break-words text-sm">{checkFirst}</p>
+            ) : newerCount ? (
               <p className="break-words text-sm">
                 {toCount} was counted short, and a newer count there is waiting. Decide that count
                 first.
@@ -218,7 +233,7 @@ export function GainSourceForm({
                       : `${place.path} (${place.quantity})`,
                   )
                   .join(", ")}
-                . Check that it is not the same stock.{doubt && ` ${doubt}`}
+                . Check that it is not the same stock.{notes && ` ${notes}`}
               </p>
             )}
           </div>
@@ -226,8 +241,8 @@ export function GainSourceForm({
         {option("unknown", "Not sure yet", "Nothing changes. The count keeps waiting.")}
         {source === "unknown" && (
           <p className="break-words pl-2 text-sm">
-            {toCount ? `Counting ${toCount} will usually tell. ` : ""}You can also ask for this
-            place to be counted again.
+            {checkFirst ??
+              `${toCount ? `Counting ${toCount} will usually tell. ` : ""}You can also ask for this place to be counted again.`}
           </p>
         )}
       </fieldset>

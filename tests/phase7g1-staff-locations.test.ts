@@ -11,9 +11,10 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import {
   additionalStockPlan,
+  allInDoubt,
+  allInDoubtText,
   approvalBlock,
   mayBeUnassignedStock,
-  inDoubtNote,
   needsSource,
   rejectWarning,
   reviewErrorKind,
@@ -872,21 +873,25 @@ test("extra stock that is on record elsewhere asks where it came from", () => {
     assert.match(approvalBlock(row) ?? "", why, state);
     assert.deepEqual(additionalStockPlan(row), { allowed: false }, state);
   }
-  // Both places in doubt: approvable, but the reviewer is told about the other one first.
-  const both = queueRow({
-    gainCheck: { ...elsewhereCheck(), alsoInDoubt: [{ locationId: "Kit", path: "Kit" }] },
-  });
-  assert.deepEqual(additionalStockPlan(both), { allowed: true, exceptional: false });
-  assert.equal(
-    inDoubtNote(both),
-    "Kit was also counted short, and a newer count there is waiting. It may be the same stock.",
+  // Both places in doubt: no answer approves it, and the screen names every place to check.
+  const earlier = { counted: "2", countedAt: "2026-12-20T16:00:00Z" };
+  const both = queueRow({ gainCheck: { ...shortAtKit("review"), doubtHere: earlier } });
+  assert.deepEqual(additionalStockPlan(both), { allowed: false });
+  assert.ok(allInDoubt(both) && !allInDoubt(queueRow({ gainCheck: shortAtKit("review") })));
+  assert.ok(!allInDoubt(queueRow({ gainCheck: { ...shortAtKit("recount"), doubtHere: earlier } })));
+  assert.match(approvalBlock(both) ?? "", /^Count .* and .*Kit again\. None of them is settled/);
+  assert.match(
+    allInDoubtText(both),
+    /in doubt at .* and Kit: .* count each again\. If they really hold more .* the owner corrects/,
   );
-  assert.equal(inDoubtNote(recorded), null);
+  assert.ok(allInDoubtText(both).includes(both.locationName));
   // Stock that must be counted again first comes before the question.
   const stale = queueRow({ gainCheck: { ...elsewhereCheck(), recountPlaces: "Kit" } });
   assert.equal(needsSource(stale), false);
   assert.deepEqual(additionalStockPlan(stale), { allowed: false });
   for (const text of [
+    "Stock of Tape is in doubt at Kit and Shelf: less was counted there, or where it came from, and that is not settled.",
+    "Stock of Tape from a place that was counted short went into Unassigned, and Unassigned has not been empty since, so this may be the same stock.",
     "Tape was counted short at Kit, and that is not settled, so this may be the same stock.",
     "Tape is also recorded at Kit. Say whether this is the same stock or new stock before approving.",
     "The missing stock of Tape can no longer be matched: it was rejected, replaced or already matched.",
@@ -1034,6 +1039,65 @@ test("the card and the dialog offer three answers and never guess", () => {
   const unknown = textOf(dialog(elsewhereCheck(), "unknown"));
   assert.match(unknown, /Nothing changes\. The count keeps waiting/);
   assert.match(unknown, /Leave it waiting Request recount/);
+  // A newer count at the other place: decide it first. Both places in doubt: check both.
+  const newer = shortAtKit("review");
+  const decideFirst = /counted short.*newer count there is waiting\. Decide that count first/;
+  assert.match(card(newer), decideFirst);
+  assert.match(textOf(dialog(newer, "new")), decideFirst);
+  assert.match(textOf(dialog(newer, "elsewhere")), /A newer count at Kit is waiting\. Decide that/);
+  const both = { ...newer, doubtHere: { counted: "2", countedAt: "2026-12-20T16:00:00Z" } };
+  const checkAll =
+    /and Kit: less was counted there, or where it came from, and that is not settled\. Check these places and count each again/;
+  for (const text of [
+    card(both),
+    ...["elsewhere", "new", "unknown"].map((s) => textOf(dialog(both, s))),
+  ]) {
+    assert.match(text, checkAll);
+    assert.doesNotMatch(text, /Decide that count first|How do you know it is new/);
+  }
+  assert.match(dialog(both, "new"), /<button[^>]*disabled=""[^>]*>Approve as new stock</);
+  // Doubtful stock moved to Unassigned: no "additional stock", whatever the answer.
+  const parked: Check = {
+    ...check("10"),
+    openLosses: [
+      {
+        locationId: "U",
+        path: "Unassigned",
+        state: "moved",
+        countLineId: null,
+        missing: null,
+        unassigned: true,
+      },
+    ],
+  };
+  const parkedRow = queueRow({ gainCheck: parked });
+  assert.deepEqual(additionalStockPlan(parkedRow), { allowed: false });
+  assert.match(approvalBlock(parkedRow) ?? "", /Put everything away and count it first/);
+  const putAway =
+    /10 rolls in Unassigned may be the same stock: some came from a place that was counted short.*Put everything away, count it there, then count here again/;
+  assert.match(card(parked), putAway);
+  assert.doesNotMatch(card(parked), /Approve as additional/);
+  for (const answer of ["elsewhere", "new", "unknown"])
+    assert.match(textOf(dialog(parked, answer)), putAway);
+  // Ordinary stock in Unassigned while another place is unsettled: both are named.
+  assert.match(
+    card({ ...check("4"), openLosses: newer.openLosses }),
+    /still in Unassigned.*Kit was also counted short/,
+  );
+  // Approvable, but the reviewer is told what it settles and what was counted before.
+  const settles =
+    /An earlier count here found only 2 \(.*\) and was not approved\. Approving this count settles that/;
+  assert.match(card({ ...check("0"), doubtHere: both.doubtHere }), settles);
+  assert.match(
+    card({ ...check("0"), doubtHere: { counted: null, countedAt: null } }),
+    /came from a place that was counted short\. Approving this count settles/,
+  );
+  const before = elsewhereCheck({ doubtHere: both.doubtHere });
+  before.recordedElsewhere[0].shortCount = { counted: "0", countedAt: "2026-12-20T16:00:00Z" };
+  for (const text of [card(before), textOf(dialog(before, "new"))]) {
+    assert.match(text, settles);
+    assert.match(text, /Kit was counted at only 0 on .*, and that was not approved/);
+  }
 });
 
 test("matched stock and new stock keep a readable record", () => {

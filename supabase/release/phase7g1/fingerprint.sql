@@ -40,7 +40,7 @@ SELECT section, key, value FROM (
                ('list_inventory_additional_stock_approvals'), ('inventory_count_submit'),
                ('list_inventory_count_gain_checks'), ('inventory_count_gain_recount'),
                ('inventory_count_gains_moved'), ('inventory_uncounted_receivers'),
-               ('inventory_item_history'), ('inventory_blocking_losses'), ('inventory_open_loss_places'), ('inventory_linkable_losses'),
+               ('inventory_item_history'), ('inventory_open_loss_places'), ('inventory_linkable_losses'),
                ('inventory_recorded_elsewhere'), ('inventory_place_names'),
                ('inventory_count_entry_needed'), ('inventory_count_confirmation'),
                ('reconcile_inventory_count_lines'), ('list_inventory_count_relocations'),

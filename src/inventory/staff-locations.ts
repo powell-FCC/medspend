@@ -384,6 +384,7 @@ const EVENT_TEXT: Record<string, string> = {
   rule_disabled: "Turned off keep at least / fill up to",
   stock_put_away: "Put away",
   archive_resolution: "Moved stock",
+  receipt_removed: "Removed an invoice delivery of",
   item_requested: "Asked for an item",
   item_request_resolved: "Answered an item request",
 };

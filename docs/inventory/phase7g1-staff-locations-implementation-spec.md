@@ -232,7 +232,7 @@ id uuid PK, organization_id uuid NOT NULL → organizations ON DELETE CASCADE,
 inventory_location_id uuid NOT NULL,   -- FK (loc, org) → inventory_locations
 event_type text NOT NULL CHECK (event_type IN ('created','renamed','moved','type_changed','archived',
   'restored','product_assigned','product_unassigned','label_issued','labels_revoked','labels_replaced',
-  'rule_set','rule_disabled','rule_enabled','stock_put_away','archive_resolution')),
+  'rule_set','rule_disabled','rule_enabled','stock_put_away','archive_resolution','receipt_removed')),
 inventory_item_id uuid NULL,           -- no FK: history survives item deletion; item_name snapshot below
 item_name text NULL,
 details jsonb NOT NULL DEFAULT '{}'    -- old/new name, old/new parent id + path, type, label id, quantity, transfer id, reason
@@ -1353,9 +1353,9 @@ Run on 2026-12-27 with the reconciliation rules of §19, on disposable local dat
 | 7G.1 behavior suite, with the three exploits, their variants and the controls (§16.9) | pass; it fails on the migration as first reviewed |
 | Reconciliation suite (§19.8) | pass |
 | 7G.1 concurrency | 41 of 41 scenarios |
-| 7G.1 mutation check | 133 of 133 caught |
-| Random concurrent use (8 connections, all roles), then stock, ledger, count and approval checks | 36,450 transactions, 0 violations, no deadlock; about 103,000 on the version before §19 |
-| Random use against known physical stock: 60 items of 30 units carried between shelves with and without recording it, counted, approved, rejected and settled | 16,822 transactions: no item ever recorded above 30. The version before §19 recorded 4 items too high (up to 35) in 19,641. Afterwards honest counts and settling brought all 56 used items to the true quantities on every shelf, 55 in one round and one in two |
+| 7G.1 mutation check | 142 of 142 caught |
+| Random concurrent use (8 connections, all roles), then stock, ledger, count and approval checks | 38,920 transactions, 0 violations, no deadlock; about 103,000 on the version before §19 |
+| Random use against known physical stock: 60 items of 30 units carried between shelves with and without recording it, counted, approved, rejected and settled | 13,970 transactions: no approval raised an item above 30. Two items stood at 31 or 32 for a while through gains of 1 or 2 applied without review (§19.7). The version before §19 recorded 4 items too high (up to 35) in 19,641. Afterwards honest counts and settling brought all 56 used items to the true quantities on every shelf in one round |
 | 7G.1 release check: precheck, induced failure, migration, postcheck, rollback to a byte-identical precheck, re-apply, the deployed application's calls, gains already waiting | pass |
 | 7G.4 behavior, concurrency and mutation check on the 7G.1 schema | pass; 13 cases; 57 of 60 caught by assertions, 3 by constraints, as at its release |
 | All SQL suites | 42 of 47. `phase5a5_…` and `phase5a8b_…` fail identically on main. `admin_order_prep…`, `phase7b5_…` and `phase7f1a_…` fail only on PostgreSQL 18 (its wording of foreign-key errors and its listing of NOT NULL constraints) |
@@ -1393,15 +1393,15 @@ Expectations changed because 7G.1 changed the rule, not to obtain a pass:
 
 §16 protects against stock that is still in, or just left, Unassigned. The same error exists between two shelves. With 15 units recorded as 5 at A and 10 at B, all of them standing at A, a count finds 10 more at A and 10 fewer at B. Before this section, an admin could approve A alone (total 25), or reject B and approve A (total 25 for good). A gain of 1 or 2 at A was applied without any review.
 
-**Rule:** a gain is never approved while the same item is missing elsewhere without an explanation, and the database never guesses that explanation from quantities. Stock recorded elsewhere is, on its own, no reason to hold or block a gain.
+**Rule:** a gain is never approved on its own while the same item is missing elsewhere without an explanation, and the database never guesses that explanation from quantities. Stock recorded elsewhere is, on its own, no reason to hold or block a gain.
 
 ### 19.2 The rules
 
 | # | Rule | Where |
 |---|---|---|
-| **R-1** | **A counted loss is unsettled until it is dealt with.** It is settled by its approval, or by a later count there that was applied and whose number was stated. Rejection, replacement by a new count, saving the expected number again, and a later higher count that is itself refused settle nothing. It also ends, for good, once the place had no more on record than was counted (a correction, or the stock was moved out). There is no time limit. Stock moved out of a place in doubt takes the doubt along until it is counted where it went, or nothing is left there; the same holds for Unassigned, which ends when it was once empty. While a later higher count there waits for review, the loss is still unsettled: that count is decided first. One exception: when the place with the gain is in doubt itself, the waiting count elsewhere does not stop it, because two such places would block each other for ever. "New stock" with a reason is then possible, and the review screen names the other place (`alsoInDoubt`) | `inventory_open_loss_places`, `inventory_blocking_losses` |
-| **R-2** | **Rule `M`.** A gain of any size is held when an unsettled loss of the item exists elsewhere, or when another place received the item in the last 30 days (from Unassigned, from the counted place, or by a correction) and has not been counted since | `inventory_count_review_evaluate` |
-| **R-3** | **A held gain needs an answer when the item is recorded elsewhere**, or was found missing elsewhere in the last 30 days: the same stock (R-5), or new stock with a reason of at least 10 characters. While a loss is unsettled, "new stock" is refused as well (exception: R-1). The decision stores the places and quantities on record at that moment (`recorded_elsewhere`), read by the database | `tg_guard_inventory_count_gain`, `tg_check_inventory_count_gain_decision` |
+| **R-1** | **A counted loss is unsettled until it is dealt with.** It is settled by its approval, or by a later count there that was applied and whose number was stated. Rejection, replacement by a new count, saving the expected number again, and a later higher count that is itself refused settle nothing. It also ends, for good, once the place had no more on record than was counted (a correction, or the stock was moved out). There is no time limit. Stock moved out of a place in doubt takes the doubt along until it is counted where it went, or nothing is left there; the same holds for Unassigned, which ends when it was once empty. **Moving or archiving such stock into Unassigned does not hide it:** while it is there, no gain of the item can be approved, also not as additional stock. While a later higher count there waits for review, the loss is still unsettled: that count is decided first. **There is no exception** (user decision 2026-12-27): when both places were counted short and both have a newer, higher count waiting, neither gain can be approved on its own, whatever reason is given. §19.10 has the ways out | `inventory_open_loss_places` |
+| **R-2** | **Rule `M`.** A gain of any size is held when an unsettled loss of the item exists elsewhere, when the counted place is in doubt itself, by its own loss or by stock moved there from such a place (a higher count does not settle it without an admin), or when another place received the item in the last 30 days (from Unassigned, from the counted place, or by a correction) and has not been counted since | `inventory_count_review_evaluate` |
+| **R-3** | **A held gain needs an answer when the item is recorded elsewhere**, or was found missing elsewhere in the last 30 days: the same stock (R-5), or new stock with a reason of at least 10 characters. While a loss is unsettled, "new stock" is refused as well. The decision stores the places and quantities on record at that moment (`recorded_elsewhere`), read by the database, with any count there in the last 30 days that found less and was never approved (`shortCount`: the lowest one still below what is on record), even when a later count settled it. The screen shows the same, and says when approving a gain settles an earlier short count of the same place (`doubtHere`) | `tg_guard_inventory_count_gain`, `tg_check_inventory_count_gain_decision` |
 | **R-4** | **Stated quantities.** `quantity_confirmed` is true when the counter entered or confirmed the number (a changed number always is), false when there was an open question and the expected number was saved without confirming it, and null for ordinary unchanged lines. False settles nothing. It is an attestation, not proof; the count session holds who and when | `inventory_count_entry_needed`, `inventory_count_confirmation` |
 | **R-5** | **Settling both sides.** An admin matches held gains to counted losses of the same item at other places, in one transaction, losses first. The losses are waiting, or were applied in the last 30 days and are not used up. Rejected and replaced losses never qualify. The gains may not exceed the losses. An applied loss is also reduced by every gain applied since then, at any place, that was not matched to a loss, because that gain may have been the same stock. The organization total therefore never rises above what it was before the losses | `reconcile_inventory_count_lines`, `inventory_count_relocations` |
 
@@ -1440,15 +1440,16 @@ No new kind of lock. The settling function locks the item row first, as every st
 1. **A small gain with nothing against it** (+1 or +2, no unsettled loss, no uncounted arrival) is still applied without review, as under 7G.4: under 3 per item, place and 30 days. If the stock came from a shelf nobody has counted, the total is that much too high until that shelf is counted.
 2. **Both answers are a person's judgment.** If "new stock" is wrong and the other shelf has not been counted, the total is too high until it is. If a gain is matched to the wrong loss, the total stays within what it was before the losses, but can be too high until the right shelf is counted. The choice, places and reviewer are on record.
 3. **An unchanged count is weak evidence.** Saved at a place before any question exists, it counts as having checked recent arrivals there.
-4. **More waiting.** After a put-away to B, a small gain at A waits until B is counted, for up to 30 days.
+4. **More waiting.** After a put-away to B, a small gain at A waits until B is counted, for up to 30 days. A shelf counted short by mistake and then counted one higher than recorded waits for an admin too.
 5. **A gain larger than the losses** cannot be split across the two answers. Approve the loss on its own, then the whole gain as new stock with a reason that says which part is new, or recount.
 6. **Older losses** rejected before 7G.1 become open questions again if the shelf still has more on record than was counted.
 7. A match needs an empty Unassigned for that item, as every gain does.
 8. **A gain in between uses up a loss.** After an unmatched gain elsewhere, even an unrelated +1, a loss that was already applied explains that much less. The remaining answer is "new stock" with a reason, or a recount.
-9. **An admin's corrections are taken at their word.** Correcting B down and C up, instead of recording a move from B to C, settles B without putting C in doubt. A correction carries the time its request began. If it had to wait for another request on the same item, it can be read as earlier, and a doubt can end too early. That takes two requests on one item in the same moments.
-10. **Two places in doubt at once.** With the exception in R-1, an admin who wrongly answers "new stock" can raise the total (15 to 25 in the reviewer's example) until the other place is counted. Both places stay flagged, and the reason is on record.
+9. **The owner's corrections are taken at their word.** Correcting B down and C up, instead of recording a move from B to C, settles B without putting C in doubt. A correction carries the time its request began. If it had to wait for another request on the same item, it can be read as earlier, and a doubt can end too early. That takes two requests on one item in the same moments.
+10. **Two places in doubt that both really hold more** need the owner (§19.10). Until then both gains stay waiting and the recorded total is too low.
 11. Several gains of one item sent in one "new stock" request can be refused because of the order they are decided in. Nothing is written, and the screen sends one at a time.
-12. If Unassigned is never empty after stock in doubt went into it, every shelf that gets the item from there is asked for its number once.
+12. If Unassigned is never empty after stock in doubt went into it, every shelf that gets the item from there is asked for its number once, and "additional stock" stays refused for that item until Unassigned was empty once.
+13. **A typed number settles a loss, also when it equals the record.** That is the recount the rule asks for. It is stored with who and when, and whoever decides the gain is shown the earlier short count. If the typed number is wrong, the total is wrong until the next count.
 
 ### 19.8 Tests
 
@@ -1461,10 +1462,36 @@ An independent adversarial review (verdict C) found four problems, and its re-re
 | Finding | Fix |
 |---|---|
 | A loss could explain two gains: one approved as new stock, then another matched to the loss. 27 on record, 17 real, 15 before the loss | R-5: unmatched gains since an applied loss reduce it (scenarios ONCE, BITS, EACH) |
-| A higher count at B, itself refused, settled B's loss | R-1: only an applied count settles (HIGH, WAIT, BOTH) |
+| A higher count at B, itself refused, settled B's loss | R-1: only an applied count settles (HIGH, WAIT, OWNUP) |
 | Doubt that went through Unassigned never ended, and a corrected loss came back with the next delivery | R-1: it ends for good once the place, or Unassigned, held no more than was counted (AFTER, THRU) |
 | Found in the re-review of these fixes: an approval was refused for a doubt that had ended, because the guard ran before the ledger row existed | The guard runs after the row is written (SELFEND) |
-| Found in the re-review: while a newer count at B waited, A could be approved without B being mentioned | That count is decided first, with the exception in R-1 (HIGH, NEXT, BOTH) |
+| Found in the re-review: while a newer count at B waited, A could be approved without B being mentioned | That count is decided first (HIGH, NEXT). The review's proposal to let two such places through was rejected by the user (§19.10, BOTH) |
 | The two history checks slowed down steeply: 26 s for 2,000 moves and 1,000 counts of one item | One pass over the item's history in order (`inventory_item_history`): 10 ms for 3,300 events |
 
-Final verdict: **B, approve with non-blocking notes.** Of its three notes, the review screen now names the other place in doubt, and the source dialog says which count to decide first. The third (order within one "new stock" request) is in 19.7. These last changes only read data and were not reviewed again. The reviewer asked for the owner's yes to the exception in R-1.
+Final verdict: **B, approve with non-blocking notes.** Of its three notes, the source dialog now says which count to decide first, and the order within one "new stock" request is in 19.7. The third, an exception for two places in doubt, was rejected and removed (§19.10).
+
+### 19.10 Two places in doubt: no exception (user decision 2026-12-27)
+
+A reason written by an admin does not establish that more stock exists. A gain is therefore never approved on its own while another place has an unsettled loss of the item, also when both places are in doubt. Settling a gain together with a loss (R-5) stays possible while a third place is open: it cannot raise the total above what it was before the losses.
+
+The reviewer's scenario: 5 at A and 10 at B on record, all 15 at A. A counted 2 and B counted 0, both rejected. Then B counted 13 and A counted 15, both waiting.
+
+| | With the exception | Now |
+|---|---|---|
+| "New stock" for A | accepted, 25 on record | refused, 15 on record |
+| "New stock" for B, both together, plain approval, any admin or the owner | could be accepted | refused |
+| B saved unchanged | settled nothing | settles nothing |
+| B counted again: 0 | matched | matched: A and B settled together, 15 on record |
+
+The refusal and the review screen name every place to check. **Ways out**, none of which is new:
+
+1. **Count again.** A place counted lower is a loss an admin decides or matches. A place whose typed number is the recorded one is settled. The other place is then decided on its own.
+2. **Both really hold more.** Counting cannot settle that, so the owner uses the existing correction (owner only, on the ledger with a reason) to bring one place to its verified number, and the place is counted once more. The correction alone settles nothing. The other gain is then decided as usual.
+
+Every count, rejection and replacement stays on record. The rule-`M` hold for a place in doubt itself (R-2) was added with this decision: before it, a typed count of 11 against 10 on record was applied by itself and settled the loss.
+
+**The review of this change found another way round the rule** (verdict C): an admin moved B's 10 to Unassigned, or archived B into it, and approved A as additional stock: 25 on record, 15 real. Fixed: Unassigned counts as a place in doubt while such stock is in it (PARK, SHUT). The ways out are to put the stock away and count that place, or the owner's correction of Unassigned. The same review led to the notes about earlier short counts, and to holding a higher count at a place that received such stock (MOVEUP).
+
+**Removing an invoice does not end a doubt** (second check, verdict B, one point to fix). R-1 rebuilds what was on record from today's balance and the ledger, and removing a posted invoice deletes its receipt from the ledger. If that delivery had been put away before, Unassigned seemed to have been empty in between, and its doubt ended. Now a trigger on `inventory_adjustments` keeps the removed receipt (`receipt_removed` in the location history: quantity, when received, when removed), and `inventory_item_history` reads it. `delete_invoice_internal` itself is unchanged. Scenarios INVA and INVB, with real posted invoices. Removals from before the migration were not kept.
+
+**Final verdict: B, approve, no finding open** (migration `a78b585c…`). Still outstanding: PostgreSQL 17 and real PostgREST.

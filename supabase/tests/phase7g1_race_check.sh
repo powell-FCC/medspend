@@ -244,11 +244,12 @@ s40_other_item_is_not_blocked() { both 240; j="$(item Y 2)"; d="$(loc D)"; move 
 # the total never rises, because nobody says that anything is new.
 s41_no_deadlock_settling() { maker="$admin"; neworg 241; i="$(item X 60)"; j="$(item Y 60)"; a="$(loc A)"; b="$(loc B)"
   for k in "$i" "$j"; do move "$k" "$un" "$a" 30 "ma$k"; move "$k" "$un" "$b" 30 "mb$k"; done
-  worker() { { echo "SELECT pg_catalog.set_config('request.jwt.claim.sub', '$2', false);"; for k in $(seq 1 40); do echo "${3//:k/$1-$k}"; done; } | psql -X -q -U postgres -d "$db" -At >"$work/s41.$1" 2>&1 || true; }
+  worker() { { echo "SELECT pg_catalog.set_config('request.jwt.claim.sub', '$2', false);"; for k in $(seq 1 40); do echo "${3//:k/$1-$round-$k}"; done; } | psql -X -q -U postgres -d "$db" -At >"$work/s41.$1" 2>&1 || true; }
   count_at() { echo "SELECT public.submit_inventory_count('$org', '$1', (SELECT jsonb_agg(jsonb_build_object('inventoryItemId', x->>'inventoryItemId', 'observedVersion', (x->>'version')::bigint, 'observedUnassignedLeftAt', x->'unassignedLeftAt', 'countedQuantity', greatest(0, (x->>'quantity')::numeric + $2)::text, 'quantityConfirmed', true)) FROM jsonb_array_elements(public.get_inventory_count_location('$org', '$1')->'items') x), 'w:k', '{}'::jsonb);"; }
   held_lines="SELECT array_agg(e.count_line_id ORDER BY random()) FROM public.inventory_count_line_evaluations e WHERE e.organization_id = '$org' AND e.outcome = 'held' AND NOT EXISTS (SELECT 1 FROM public.inventory_count_line_decisions d WHERE d.evaluation_id = e.id)"
   vers="(SELECT jsonb_object_agg(l.id, b.version) FROM public.inventory_count_lines l JOIN public.inventory_location_balances b ON b.inventory_item_id = l.inventory_item_id AND b.inventory_location_id = l.inventory_location_id WHERE l.organization_id = '$org')"
-  pids=()
+  # Usually one round. Under load the settling workers may find nothing waiting; then again.
+  for round in 1 2 3 4 5; do pids=()
   worker 1 "$staff" "$(count_at "$a" 5)" & pids+=($!)
   worker 2 "$staff2" "$(count_at "$b" -5)" & pids+=($!)
   worker 3 "$admin" "SELECT public.reconcile_inventory_count_lines('$org', ($held_lines AND e.delta > 0 AND e.inventory_item_id = '$i'), ($held_lines AND e.delta < 0 AND e.inventory_item_id = '$i'), NULL, false, 'w:k', $vers); SELECT pg_sleep(0.03);" & pids+=($!)
@@ -257,6 +258,7 @@ s41_no_deadlock_settling() { maker="$admin"; neworg 241; i="$(item X 60)"; j="$(
   worker 6 "$admin" "SELECT public.move_inventory_stock('$org', '$i', '$a', '$b', 1, 'w:k'); SELECT public.move_inventory_stock('$org', '$i', '$b', '$a', 1, 'x:k');" & pids+=($!)
   wait "${pids[@]}"
   ! grep -l "deadlock detected" "$work"/s41.* >/dev/null || fail "deadlock: $(grep -h -A4 'deadlock detected' "$work"/s41.* | head -6)"
+  [ "$(links)" -eq 0 ] || break; done
   [ "$(links)" -gt 0 ] || fail "nothing was settled: $(grep -h ERROR "$work"/s41.3 "$work"/s41.4 | cut -c1-120 | sort | uniq -c | head -5)"
   expect "totals" "$(sql "SELECT count(*) FROM public.inventory_items WHERE organization_id = '$org' AND quantity > 60")" 0; }
 # Sustained mixed traffic on the same two items and shelves. Business refusals are fine; a

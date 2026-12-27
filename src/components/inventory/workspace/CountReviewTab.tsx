@@ -20,6 +20,10 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import {
   additionalStockPlan,
+  allInDoubt,
+  allInDoubtText,
+  doubtHereText,
+  earlierShortText,
   approvalBlock,
   approvalPlan,
   COUNT_REVIEW_RULE_VERSION,
@@ -33,13 +37,14 @@ import {
   mayBeUnassignedStock,
   needsSource,
   newReviewRequestKey,
-  inDoubtNote,
   openLosses,
   placeList,
   recountPlaces,
   rejectWarning,
   REVIEW_REASON_MAX,
   reviewErrorKind,
+  unassignedInDoubt,
+  unassignedInDoubtText,
   type CountReviewQueueRow,
 } from "@/inventory/count-review";
 import { formatCountDateTime } from "@/inventory/count-history";
@@ -471,6 +476,7 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
                       {(row.gainCheck?.recordedElsewhere ?? [])
                         .map((place) => `${place.path} (${place.quantity})`)
                         .join(", ")}
+                      . {doubtHereText(row)} {earlierShortText(row)}
                     </li>
                   ))}
                 </ul>
@@ -604,13 +610,17 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
 export function GainNotice({ row }: { row: CountReviewQueueRow }) {
   const places = recountPlaces(row);
   const short = openLosses(row);
-  const doubt = inDoubtNote(row);
   // Where the next count helps, when that is not here.
   const countNext =
     places === null && !mayBeUnassignedStock(row)
       ? (short[0] ?? row.gainCheck?.recordedElsewhere[0])
       : undefined;
-  if (places === null && !mayBeUnassignedStock(row) && !needsSource(row)) return null;
+  // Said only when an approval is possible: what it settles, and what was counted elsewhere before.
+  const notes =
+    places === null && short.length === 0
+      ? [doubtHereText(row), earlierShortText(row)].filter(Boolean).join(" ")
+      : "";
+  if (places === null && !mayBeUnassignedStock(row) && !needsSource(row) && !notes) return null;
   return (
     <div
       className="break-words rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-950"
@@ -620,17 +630,24 @@ export function GainNotice({ row }: { row: CountReviewQueueRow }) {
         ? countElsewhereFirst(row)
           ? `This item moved after an earlier count here, so approving could count the same stock twice. Count ${places} first, then approve this.`
           : `This item moved or its stock changed after it was counted here, so approving could count the same stock twice. Recount ${places}.`
-        : !mayBeUnassignedStock(row)
-          ? short.length > 0
-            ? short.some((place) => place.state === "waiting")
-              ? `${placeList(short)} is short of this item, so it may be the same stock. Settle both together.`
-              : short.every((place) => place.state === "review")
-                ? `${placeList(short)} was counted short of this item, and a newer count there is waiting. Decide that count first.`
-                : short.every((place) => place.state === "moved")
-                  ? `${placeList(short)} has stock of this item from a place that was counted short. Count ${placeList(short)} first.`
-                  : `${placeList(short)} was counted short of this item and that is not settled. Count ${placeList(short)} again first.`
-            : `Also on record at ${placeList(row.gainCheck?.recordedElsewhere ?? [])}. ${doubt ? `${doubt} ` : ""}Say whether this is the same stock or new.`
-          : `${quantityWithUnit(formatQuantity(Number(row.gainCheck?.unassignedQuantity)), row.unit)} still in Unassigned. Check that this is not the same stock. If it is, put it away and count again.`}{" "}
+        : unassignedInDoubt(row)
+          ? unassignedInDoubtText(row)
+          : !mayBeUnassignedStock(row)
+            ? allInDoubt(row)
+              ? allInDoubtText(row)
+              : short.length > 0
+                ? short.some((place) => place.state === "waiting")
+                  ? `${placeList(short)} is short of this item, so it may be the same stock. Settle both together.`
+                  : short.every((place) => place.state === "review")
+                    ? `${placeList(short)} was counted short of this item, and a newer count there is waiting. Decide that count first.`
+                    : short.every((place) => place.state === "moved")
+                      ? `${placeList(short)} has stock of this item from a place that was counted short. Count ${placeList(short)} first.`
+                      : `${placeList(short)} was counted short of this item and that is not settled. Count ${placeList(short)} again first.`
+                : needsSource(row)
+                  ? `Also on record at ${placeList(row.gainCheck?.recordedElsewhere ?? [])}. Say whether this is the same stock or new.`
+                  : ""
+            : `${quantityWithUnit(formatQuantity(Number(row.gainCheck?.unassignedQuantity)), row.unit)} still in Unassigned. Check that this is not the same stock. If it is, put it away and count again.${short.length > 0 ? ` ${placeList(short)} was also counted short, and that is not settled.` : ""}`}{" "}
+      {notes && `${notes} `}
       <Link
         to="/inventory/l/$locationId"
         params={{ locationId: countNext?.locationId ?? row.inventoryLocationId }}
@@ -695,7 +712,7 @@ export function AdditionalStockApprovals({
               {Number(row.unassignedQuantity) > 0 &&
                 ` while ${row.unassignedQuantity} were in Unassigned`}
               {(row.recordedElsewhere?.length ?? 0) > 0 &&
-                ` while on record at ${row.recordedElsewhere!.map((place) => `${place.path} (${place.quantity})`).join(", ")}`}{" "}
+                ` while on record at ${row.recordedElsewhere!.map((place) => `${place.path} (${place.quantity}${place.shortCount ? `, counted at ${place.shortCount.counted} before` : ""})`).join(", ")}`}{" "}
               · {row.decidedByName} · {formatCountDateTime(row.decidedAt)}
             </p>
             <p className="break-words">“{row.reason}”</p>

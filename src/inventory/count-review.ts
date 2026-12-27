@@ -1,3 +1,7 @@
+import { formatCountDateTime } from "./count-history.ts";
+import { formatQuantity } from "./locations.ts";
+import { quantityWithUnit } from "./staff-locations.ts";
+
 // Phase 7G.4 count review: what the review queue shows and how a decision is described.
 // count-review-v2 (v1 plus rules U and M, Phase 7G.1) holds a count line for an administrator when any rule fires; these labels
 // explain each rule in plain words. The database is the only place the rule is decided.
@@ -14,7 +18,7 @@ export const COUNT_REVIEW_RULES: Record<CountReviewRuleCode, string> = {
   CL: "Losses of 3 or more here in 30 days",
   CG: "Gains of 3 or more here in 30 days",
   U: "Some of this item was in Unassigned when it was counted",
-  M: "May be stock recorded at another place",
+  M: "Does not fit another count or move of this item",
 };
 
 export function countReviewRuleLabel(code: string): string {
@@ -31,7 +35,7 @@ const STAFF_COUNT_REASONS: Record<CountReviewRuleCode, string> = {
   CL: "this keeps running short here",
   CG: "extra keeps turning up here",
   U: "some of this item has not been put away yet",
-  M: "it may be the same stock as somewhere else",
+  M: "it does not fit other counts of this item",
 };
 export const staffCountReason = (code: string) =>
   STAFF_COUNT_REASONS[code as CountReviewRuleCode] ?? "a large difference";
@@ -91,10 +95,12 @@ export interface GainCheck {
     state: "waiting" | "recount" | "moved" | "review";
     countLineId: string | null;
     missing: string | null;
+    // Stock from such a place, now in Unassigned: it has to be put away before it can be counted.
+    unassigned?: boolean;
   }>;
-  // Counted short as well, with a newer count waiting. It does not stop this gain, because this
-  // place is in doubt itself and the two would block each other.
-  alsoInDoubt?: Array<{ locationId: string; path: string }>;
+  // This place is in doubt itself: what was counted here, or null when the stock was moved here
+  // from such a place. Approving the gain settles it.
+  doubtHere?: { counted: string | null; countedAt: string | null } | null;
   // Missing stock this gain can be matched to: still waiting, or applied in the last 30 days.
   matchableLosses: MatchableLoss[];
   recordedElsewhere: RecordedElsewhere[];
@@ -114,6 +120,8 @@ export interface RecordedElsewhere {
   path: string;
   quantity: string;
   recentlyMissing: string;
+  // A count there in the last 30 days that found less and was never approved.
+  shortCount?: { counted: string; countedAt: string };
 }
 
 export interface CountReviewQueue {
@@ -229,13 +237,46 @@ export const mayBeUnassignedStock = (row: CountReviewQueueRow) =>
 // alone, not even as new stock: match the two, or count the other place again.
 export const openLosses = (row: CountReviewQueueRow) => row.gainCheck?.openLosses ?? [];
 
-// Not a refusal, but the administrator has to know before calling a gain new stock.
-export const inDoubtNote = (row: CountReviewQueueRow): string | null => {
-  const places = row.gainCheck?.alsoInDoubt ?? [];
-  if (places.length === 0) return null;
-  const many = places.length > 1;
-  return `${placeList(places)} ${many ? "were" : "was"} also counted short, and ${many ? "newer counts there are" : "a newer count there is"} waiting. It may be the same stock.`;
-};
+// This place and the others are all in doubt, and all have a newer, higher count waiting.
+// None can be approved, and deciding one first leads back here, so the places must be checked.
+export const allInDoubt = (row: CountReviewQueueRow) =>
+  row.gainCheck?.doubtHere != null &&
+  openLosses(row).length > 0 &&
+  openLosses(row).every((place) => place.state === "review");
+
+const doubtPlaces = (row: CountReviewQueueRow) =>
+  placeList([{ path: row.locationName }, ...openLosses(row)]);
+
+export const allInDoubtText = (row: CountReviewQueueRow) =>
+  `This item is in doubt at ${doubtPlaces(row)}: less was counted there, or where it came from, and that is not settled. Check these places and count each again. If they really hold more than is on record, the owner corrects one place first and it is counted once more.`;
+
+// Stock from a place counted short was moved to Unassigned. It cannot be counted there.
+export const unassignedInDoubt = (row: CountReviewQueueRow) =>
+  recountPlaces(row) === null && openLosses(row).some((place) => place.unassigned);
+
+export const unassignedInDoubtText = (row: CountReviewQueueRow) =>
+  `The ${quantityWithUnit(formatQuantity(Number(row.gainCheck?.unassignedQuantity)), row.unit)} in Unassigned may be the same stock: some came from a place that was counted short, and Unassigned has not been empty since. Put everything away, count it there, then count here again.`;
+
+// What approving this gain settles, for a place that is in doubt itself.
+export function doubtHereText(row: CountReviewQueueRow): string | null {
+  const doubt = row.gainCheck?.doubtHere;
+  if (!doubt) return null;
+  return doubt.counted === null || doubt.countedAt === null
+    ? "Some of the stock here came from a place that was counted short. Approving this count settles that."
+    : `An earlier count here found only ${doubt.counted} (${formatCountDateTime(doubt.countedAt)}) and was not approved. Approving this count settles that.`;
+}
+
+// Places on record that were counted short before, although a later count there settled it.
+export const earlierShortText = (row: CountReviewQueueRow): string | null =>
+  (row.gainCheck?.recordedElsewhere ?? [])
+    .flatMap((place) =>
+      place.shortCount
+        ? [
+            `${place.path} was counted at only ${place.shortCount.counted} on ${formatCountDateTime(place.shortCount.countedAt)}, and that was not approved.`,
+          ]
+        : [],
+    )
+    .join(" ") || null;
 
 // The system has this item on record elsewhere, so an administrator has to say whether the gain is
 // that stock or new stock.
@@ -253,8 +294,11 @@ export function approvalBlock(row: CountReviewQueueRow): string | null {
   if (countElsewhereFirst(row))
     return "Stock moved after an earlier count. Count the other place first.";
   if (recountPlaces(row) !== null) return "Stock moved after this count. Recount it.";
+  if (unassignedInDoubt(row))
+    return "Stock from a place that was counted short went into Unassigned. Put everything away and count it first.";
   if (mayBeUnassignedStock(row)) return "Some of this item is still in Unassigned.";
   const open = openLosses(row);
+  if (allInDoubt(row)) return `Count ${doubtPlaces(row)} again. None of them is settled.`;
   if (open.length > 0 && open.every((place) => place.state === "review"))
     return `Decide the newer count at ${placeList(open)} first.`;
   if (open.length > 0 && open.every((place) => place.state === "moved"))
@@ -375,7 +419,8 @@ export function reviewErrorKind(message: string): ReviewErrorKind {
   if (
     message.includes("Recount needed") ||
     message.includes("still in Unassigned") ||
-    message.includes("counted short at") ||
+    message.includes("counted short") ||
+    message.includes("in doubt at") ||
     message.includes("also recorded at") ||
     message.includes("no longer be matched") ||
     message.includes("count the same stock twice")

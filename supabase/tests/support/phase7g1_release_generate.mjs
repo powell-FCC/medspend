@@ -99,7 +99,6 @@ const NEW_FUNCTIONS = {
   "inventory_assert_admin(uuid)": null,
   "inventory_assert_member(uuid)": null,
   "inventory_assign_location_item(uuid,uuid,uuid,text,org_role)": null,
-  "inventory_blocking_losses(uuid,uuid,uuid)": null,
   "inventory_count_confirmation(uuid,uuid,uuid,numeric,jsonb,timestamp with time zone)": null,
   "inventory_count_entry_needed(uuid,uuid,uuid,timestamp with time zone)": null,
   "inventory_count_gain_recount(uuid,integer)": null,
@@ -124,6 +123,7 @@ const NEW_FUNCTIONS = {
   "tg_guard_inventory_location_event()": null,
   "tg_guard_inventory_location_item()": null,
   "tg_guard_inventory_location_tree()": null,
+  "tg_record_removed_inventory_receipt()": null,
   "tg_stamp_inventory_balance_decrease()": null,
 };
 const NEW_TABLES = [
@@ -164,6 +164,7 @@ const CHANGED_OBJECTS = {
     "inventory_transfers.inventory_transfers_source_check",
   ],
   trigger: [
+    "inventory_adjustments.inventory_adjustments_receipt_removed",
     "inventory_adjustments.inventory_adjustments_unassigned_gain_guard",
     "inventory_count_line_decisions.inventory_count_line_decisions_unassigned_gain",
     "inventory_location_balances.inventory_location_balances_stamp_decrease",
@@ -504,6 +505,7 @@ END
 $phase7g1_rollback$;
 
 DROP TRIGGER inventory_locations_tree_guard ON public.inventory_locations;
+DROP TRIGGER inventory_adjustments_receipt_removed ON public.inventory_adjustments;
 DROP TRIGGER inventory_adjustments_unassigned_gain_guard ON public.inventory_adjustments;
 DROP TRIGGER inventory_count_line_decisions_unassigned_gain ON public.inventory_count_line_decisions;
 DROP TRIGGER inventory_location_balances_stamp_decrease ON public.inventory_location_balances;

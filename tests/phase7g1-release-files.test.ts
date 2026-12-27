@@ -137,7 +137,7 @@ test("precheck and postcheck are generated and end with the exact fingerprint SE
       expected(sql, "count").get(`public ${name}`),
     );
   assert.deepEqual(counts(release("precheck.sql")), ["267", "67", "260", "66", "104"]);
-  assert.deepEqual(counts(release("postcheck.sql")), ["314", "71", "279", "66", "112"]);
+  assert.deepEqual(counts(release("postcheck.sql")), ["314", "71", "280", "66", "113"]);
 });
 
 test("nothing outside inventory setup and count review changes between the checks", () => {

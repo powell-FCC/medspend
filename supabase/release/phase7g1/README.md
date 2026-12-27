@@ -16,7 +16,7 @@ It changes **no quantity, no item total, no existing balance quantity or version
   - `inventory_location_events`: append-only setup history;
   - `inventory_item_requests`: Staff "Can't find it?" requests. They never create an item, stock or a purchase;
   - `inventory_count_relocations`: append-only record of which counted loss an admin matched to which counted gain.
-- **47 new functions:** 19 for signed-in members (each checks the caller's role first), 20 internal and 8 trigger functions, none of which a client can call.
+- **47 new functions:** 19 for signed-in members (each checks the caller's role first), 19 internal and 9 trigger functions, none of which a client can call.
 - **18 replaced functions**, same signature and same grants (listed under "Expected differences").
 - **Count rule U.** A count that finds *more* of an item than expected, while some of that item is still in Unassigned, is held for an admin: it may be the same stock counted twice. A trigger on the ledger enforces this for every writer. An admin can approve genuinely extra stock with a recorded reason.
 - **Stale counts.** A held gain cannot be approved, not even as extra stock, once the item's stock at that location changed after the count, or any of it left Unassigned, whatever moved it. The message names the places to recount, and a second count here cannot be approved until the other places named have been counted too. A gain is refused when it is saved if the item left Unassigned after the count page was opened. For this, `inventory_location_balances` gains `last_decreased_at`, set by a trigger whenever a balance goes down.
@@ -71,7 +71,7 @@ Run each file as its own query: paste the whole file, run it once, and read the 
      - `differs from the reviewed state`: production is not what was reviewed (main `4ebd998`).
      - `stock integrity`: a negative balance, or an item total that disagrees with its balances. Investigate first.
 2. **`20261214120000_phase7g1_staff_locations.sql`**
-   - SHA-256 `155295cddaba7be8ecba999d4a629ca1b21b53915600fa622a1cfc118c8568b8` (`shasum -a 256` on the file you paste). A repository test keeps this line equal to the file.
+   - SHA-256 `a78b585c75d504c3aba897bad364609e6fb5cf9fe07f8e9ebf81545b3d612641` (`shasum -a 256` on the file you paste). A repository test keeps this line equal to the file.
    - One transaction. Any error rolls the whole file back.
    - The Editor may show its "destructive operations" prompt, because the migration drops one index and replaces three check constraints. That is expected.
    - It must **not** offer "Run and enable RLS". If it does, stop.
@@ -91,9 +91,9 @@ Run each file as its own query: paste the whole file, run it once, and read the 
 - **Counts:**
   - functions 267 → 314
   - tables 67 → 71
-  - indexes 260 → 279 (20 new, `inventory_locations_org_name_uq` gone)
+  - indexes 260 → 280 (21 new, `inventory_locations_org_name_uq` gone)
   - policies 66 (unchanged)
-  - triggers 104 → 112
+  - triggers 104 → 113
 - **Replaced functions (new hash, same access):**
   - `create_inventory_location` (3 arguments), `update_inventory_location`, `set_inventory_location_active`
   - `move_inventory_stock`
@@ -142,7 +142,7 @@ The first real cabinet setup is the acceptance test for writes. Run `postcheck.s
 ## Rollback
 
 1. **Application only (always safe).** Redeploy main without 7G.1. The old application runs on the migrated database as described above. Locations, assignments, put-aways and requests made in the meantime are kept. **Once anything has been done under 7G.1, this is the only rollback.** Nested locations then appear as a flat list, and two with the same name inside different rooms look alike.
-2. **Database (only while 7G.1 is unused).** First do level 1, then run `rollback.sql`, then `precheck.sql`, which must pass with the rows of `phase7g1_pre.csv`.
+2. **Database (only while 7G.1 is unused).** Removing a posted invoice also counts as use, because it is kept in the location history. First do level 1, then run `rollback.sql`, then `precheck.sql`, which must pass with the rows of `phase7g1_pre.csv`.
    - `rollback.sql` restores the 18 functions, the index and the constraints, removes the zero rows the backfill added, and drops the new tables and functions. The Editor shows its "destructive operations" prompt; that is expected.
    - It **refuses** once any setup event, item request, nested or typed location, put-away, matched count, or count under `count-review-v2` exists.
 
@@ -153,7 +153,7 @@ The first real cabinet setup is the acceptance test for writes. Run `postcheck.s
 | `supabase/tests/phase7g1_staff_locations_behavior.sql` | behavior, roles, invariants, the phantom-stock guard and item requests (21 sections, disposable database) |
 | `supabase/tests/phase7g1_count_reconciliation_behavior.sql` | the same stock counted at two places: settling, refusals, new stock, stated quantities (12 sections) |
 | `supabase/tests/phase7g1_race_check.sh` | 41 concurrent scenarios: put-aways, moves, archives, corrections, counts, approvals and settling |
-| `supabase/tests/phase7g1_mutation_check.sh` | 133 deliberate faults, each caught by one of the two behavior suites |
+| `supabase/tests/phase7g1_mutation_check.sh` | 142 deliberate faults, each caught by one of the two behavior suites |
 | `supabase/tests/phase7g1_release_check.sh` | this whole procedure on a seeded copy, as the SQL Editor sends it, including the refused runs, rollback and re-application |
 | `supabase/tests/run_phase7g1_locations_integration.sh` | the application's own server functions through PostgREST as each role |
 | `tests/phase7g1-staff-locations.test.ts`, `tests/phase7g1-release-files.test.ts` | screens, Staff wording, these files |

@@ -592,8 +592,10 @@ BEGIN
     AND pg_temp.qty('DIR_GAIN') = 22,
     'F: an approved gain leaves the earlier losses counting');
   PERFORM pg_temp.c('dg5', 'DIR_GAIN', '24');
-  PERFORM pg_temp.assert(pg_temp.ev(pg_temp.l('dg5'))->>'outcome' = 'auto_applied'
-    AND (pg_temp.ev(pg_temp.l('dg5'))->>'prior_gain')::numeric = 0 AND pg_temp.qty('DIR_GAIN') = 24,
+  -- Phase 7G.1: it waits (M alone), because the undecided loss just before it is not settled by a
+  -- higher count. The gain sum was restarted all the same: no CG.
+  PERFORM pg_temp.assert(pg_temp.codes(pg_temp.l('dg5')) = '{M}'
+    AND (pg_temp.ev(pg_temp.l('dg5'))->>'prior_gain')::numeric = 0 AND pg_temp.qty('DIR_GAIN') = 22,
     'F: gains before the approved gain are closed');
 
   -- I. A repeated rejection call: one decision, no stock change, no reset.

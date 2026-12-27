@@ -1195,7 +1195,9 @@ SELECT pg_temp.assert(pg_temp.codes(pg_temp.id('line:w2')) = '{U}', 'gain 1 plus
 SELECT pg_temp.additional(2, ARRAY[pg_temp.id('line:w2')], 'Confirmed as extra stock', 'w2-add');
 SELECT pg_temp.fix_unassigned('W2', -1);
 SELECT pg_temp.assert(pg_temp.codes(pg_temp.c(3, 'W2', '19', 'w2-4')) = '{CL}', 'the loss window was not restarted');
-SELECT pg_temp.assert(pg_temp.codes(pg_temp.c(3, 'W2', '22', 'w2-5')) = '{}', 'the gain window was restarted');
+-- Not CG. M: the loss just before it was never decided, so a higher count waits (spec 19.2, R-2).
+SELECT pg_temp.put('line:w2b', to_jsonb(pg_temp.c(3, 'W2', '22', 'w2-5')));
+SELECT pg_temp.assert(pg_temp.codes(pg_temp.id('line:w2b')) = '{M}' AND (pg_temp.ev(pg_temp.id('line:w2b'))->>'prior_gain')::numeric = 0, 'the gain window was restarted');
 -- A rejection restarts neither.
 SELECT pg_temp.shelf('W3', 20, 0);
 SELECT pg_temp.c(3, 'W3', '22', 'w3-1');

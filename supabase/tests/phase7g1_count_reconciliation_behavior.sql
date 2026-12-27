@@ -169,6 +169,29 @@ BEGIN
   IF _settled AND _a > 0 THEN PERFORM pg_temp.count(pg_temp.staff(_org), _code, 'A', _a); END IF;
   IF _settled AND _b > 0 THEN PERFORM pg_temp.count(pg_temp.staff(_org), _code, 'B', _b); END IF;
 END $$;
+-- A real posted invoice, delivered to Unassigned.
+CREATE FUNCTION pg_temp.receive(_code text, _name text, _quantity numeric) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$
+DECLARE _product uuid; _source uuid := gen_random_uuid(); _invoice uuid := gen_random_uuid(); _vendor uuid;
+BEGIN
+  SELECT product_id INTO _product FROM public.inventory_items WHERE id = pg_temp.id(_code);
+  IF _product IS NULL THEN
+    INSERT INTO public.products (organization_id, name, normalized_name, unit_of_measure, approved, active, staff_requestable)
+      VALUES (pg_temp.u(101), _code, lower(_code), 'each', true, true, true) RETURNING id INTO _product;
+    UPDATE public.inventory_items SET product_id = _product WHERE id = pg_temp.id(_code);
+  END IF;
+  SELECT id INTO _vendor FROM public.vendors WHERE organization_id = pg_temp.u(101);
+  IF _vendor IS NULL THEN
+    INSERT INTO public.vendors (organization_id, name, normalized_name, active) VALUES (pg_temp.u(101), 'Vendor', 'vendor', true) RETURNING id INTO _vendor;
+  END IF;
+  PERFORM pg_temp.keep(_name, _source);
+  INSERT INTO public.vendor_invoices (id, organization_id, uploaded_by, storage_path, original_filename, file_size, mime_type)
+    VALUES (_source, pg_temp.u(101), pg_temp.u(1), pg_temp.u(101) || '/' || _source || '.pdf', _source || '.pdf', 1, 'application/pdf');
+  INSERT INTO public.invoices (id, organization_id, source_file_id, vendor_id, vendor_name, invoice_number, processing_status, invoice_date)
+    VALUES (_invoice, pg_temp.u(101), _source, _vendor, 'Vendor', _source::text, 'review_required', '2026-12-01');
+  INSERT INTO public.invoice_items (invoice_id, organization_id, line_number, sku, description, quantity, unit_of_measure, unit_price, total_price, product_id)
+    VALUES (_invoice, pg_temp.u(101), 1, _code, _code, _quantity, 'each', 1, _quantity, _product);
+  PERFORM pg_temp.as_user(1); PERFORM public.post_reviewed_invoice(pg_temp.u(101), _source); PERFORM pg_temp.stamp(pg_temp.id(_code));
+END $$;
 SET LOCAL ROLE authenticated;
 
 -- ---------------------------------------------------------------------------------------
@@ -289,7 +312,9 @@ SELECT pg_temp.count(5, 'REJ', 'B', 10, 'REJ:B4');
 SELECT pg_temp.assert(pg_temp.ev(pg_temp.id('REJ:B4')) @> '{"quantity_confirmed": true, "delta": 0}' AND NOT pg_temp.needs('REJ', 'B')
   AND pg_temp.ev(pg_temp.id('REJ:B')) = pg_temp.val('rej-old'), 'stated: settled, and the earlier count is untouched');
 SELECT pg_temp.refused($$SELECT pg_temp.approve(2, ARRAY[pg_temp.id('REJ:A')])$$, 'also recorded at REJ B');
+SELECT pg_temp.assert(pg_temp.checks(pg_temp.id('REJ:A'))->'recordedElsewhere' @> '[{"path": "REJ B", "quantity": "10", "shortCount": {"counted": "0"}}]', 'whoever decides sees that B was counted at 0 before');
 SELECT pg_temp.new_stock(2, ARRAY[pg_temp.id('REJ:A')]); SELECT pg_temp.is('REJ', '15/10/0/0/25', 'B has its 10, so these are new');
+SELECT pg_temp.assert(pg_temp.dec(pg_temp.id('REJ:A'))->'recorded_elsewhere' @> '[{"path": "REJ B", "shortCount": {"counted": "0"}}]', 'and the decision keeps it');
 -- A waiting loss replaced by an unchanged save stays unsettled.
 SELECT pg_temp.setup('REP', 5, 10); SELECT pg_temp.count(3, 'REP', 'B', 0); SELECT pg_temp.count(3, 'REP', 'B', NULL, 'REP:B2'); SELECT pg_temp.count(3, 'REP', 'A', 15);
 SELECT pg_temp.assert(pg_temp.dec(pg_temp.id('REP:B'))->>'decision' = 'superseded', 'REP: replaced');
@@ -301,7 +326,7 @@ SELECT pg_temp.setup('PART', 5, 10); SELECT pg_temp.count(3, 'PART', 'B', 0); SE
 SELECT pg_temp.assert(pg_temp.codes(pg_temp.count(3, 'PART', 'A', 6)) = 'auto_applied ', 'PART: settled by a stated count'); SELECT pg_temp.is('PART', '6/9/0/0/15', '1 moved');
 -- A higher count at B that is refused itself settles nothing either.
 SELECT pg_temp.setup('HIGH', 5, 10); SELECT pg_temp.count(3, 'HIGH', 'A', 15); SELECT pg_temp.count(3, 'HIGH', 'B', 0); SELECT pg_temp.reject(2, ARRAY[pg_temp.id('HIGH:B')]);
-SELECT pg_temp.count(3, 'HIGH', 'B', 13, 'HIGH:B2'); SELECT pg_temp.assert(pg_temp.checks(pg_temp.id('HIGH:A'))->'openLosses'->0->>'state' = 'review' AND pg_temp.checks(pg_temp.id('HIGH:A'))->'alsoInDoubt' = '[]', 'B''s newer count waits');
+SELECT pg_temp.count(3, 'HIGH', 'B', 13, 'HIGH:B2'); SELECT pg_temp.assert(pg_temp.checks(pg_temp.id('HIGH:A'))->'openLosses'->0->>'state' = 'review' AND pg_temp.checks(pg_temp.id('HIGH:A'))->'doubtHere' = 'null', 'B''s newer count waits');
 SELECT pg_temp.refused($$SELECT pg_temp.new_stock(2, ARRAY[pg_temp.id('HIGH:A')])$$, 'HIGH was counted short at HIGH B, and a newer count there is waiting. Decide that count first');
 SELECT pg_temp.reject(2, ARRAY[pg_temp.id('HIGH:B2')]);
 SELECT pg_temp.assert(pg_temp.checks(pg_temp.id('HIGH:A'))->'openLosses'->0->>'path' = 'HIGH B' AND pg_temp.needs('HIGH', 'B'), 'refused: B is in doubt again');
@@ -310,14 +335,64 @@ SELECT pg_temp.assert(pg_temp.codes(pg_temp.count(3, 'HIGH', 'A', 7, 'HIGH:A2'))
 -- While it waits, a small gain elsewhere is held too: it may still be refused.
 SELECT pg_temp.setup('WAIT', 5, 10); SELECT pg_temp.count(3, 'WAIT', 'B', 0); SELECT pg_temp.reject(2, ARRAY[pg_temp.id('WAIT:B')]); SELECT pg_temp.count(3, 'WAIT', 'B', 13, 'WAIT:B2');
 SELECT pg_temp.assert(pg_temp.codes(pg_temp.count(3, 'WAIT', 'A', 7)) = 'held M', 'held while B''s answer waits');
--- Two places that were both counted short and are now both higher do not block each other for ever.
-SELECT pg_temp.setup('BOTH', 10, 10); SELECT pg_temp.count(3, 'BOTH', 'A', 5); SELECT pg_temp.count(3, 'BOTH', 'B', 5);
-SELECT pg_temp.reject(2, ARRAY[pg_temp.id('BOTH:A'), pg_temp.id('BOTH:B')]); SELECT pg_temp.count(3, 'BOTH', 'A', 13, 'BOTH:A2');
-SELECT pg_temp.refused($$SELECT pg_temp.new_stock(2, ARRAY[pg_temp.id('BOTH:A2')])$$, 'counted short at BOTH B'); SELECT pg_temp.count(3, 'BOTH', 'B', 14, 'BOTH:B2');
-SELECT pg_temp.assert(pg_temp.checks(pg_temp.id('BOTH:A2'))->'openLosses' = '[]' AND pg_temp.checks(pg_temp.id('BOTH:A2'))->'alsoInDoubt'->0->>'path' = 'BOTH B' AND jsonb_array_length(pg_temp.checks(pg_temp.id('BOTH:A2'))->'alsoInDoubt') = 1, 'the reviewer is told about B');
-SELECT pg_temp.new_stock(2, ARRAY[pg_temp.id('BOTH:A2')]); SELECT pg_temp.new_stock(4, ARRAY[pg_temp.id('BOTH:B2')]); SELECT pg_temp.is('BOTH', '13/14/0/0/27', 'both approved, each with a reason');
+-- A small higher count at B does not settle B's own loss by itself: an administrator decides it.
+SELECT pg_temp.setup('OWNUP', 5, 10); SELECT pg_temp.count(3, 'OWNUP', 'B', 0); SELECT pg_temp.reject(2, ARRAY[pg_temp.id('OWNUP:B')]);
+SELECT pg_temp.assert(pg_temp.codes(pg_temp.count(3, 'OWNUP', 'B', 11, 'OWNUP:B2')) = 'held M', 'the higher count waits'); SELECT pg_temp.is('OWNUP', '5/10/0/0/15', 'not applied');
+SELECT pg_temp.count(3, 'OWNUP', 'A', 15); SELECT pg_temp.refused($$SELECT pg_temp.new_stock(2, ARRAY[pg_temp.id('OWNUP:A')])$$, 'a newer count there is waiting');
+SELECT pg_temp.count(3, 'OWNUP', 'B', 0, 'OWNUP:B3'); SELECT pg_temp.settle(2, ARRAY[pg_temp.id('OWNUP:A')], ARRAY[pg_temp.id('OWNUP:B3')]); SELECT pg_temp.is('OWNUP', '15/0/0/0/15', '15 exist');
+
+-- Two places that were both counted short and are both higher now (the reviewer's scenario). 15
+-- exist, all on A. No reason and no order of deciding approves either one.
+SELECT pg_temp.setup('BOTH', 5, 10); SELECT pg_temp.count(3, 'BOTH', 'A', 2); SELECT pg_temp.count(3, 'BOTH', 'B', 0);
+SELECT pg_temp.reject(2, ARRAY[pg_temp.id('BOTH:A'), pg_temp.id('BOTH:B')]); SELECT pg_temp.count(3, 'BOTH', 'B', 13, 'BOTH:B2'); SELECT pg_temp.count(3, 'BOTH', 'A', 15, 'BOTH:A2');
+SELECT pg_temp.keep('both-before', NULL, jsonb_build_array(pg_temp.ev(pg_temp.id('BOTH:A')), pg_temp.ev(pg_temp.id('BOTH:B')), pg_temp.ev(pg_temp.id('BOTH:A2')), pg_temp.ev(pg_temp.id('BOTH:B2')),
+  pg_temp.dec(pg_temp.id('BOTH:A')), pg_temp.dec(pg_temp.id('BOTH:B'))));
+CREATE FUNCTION pg_temp.both_refused() RETURNS void LANGUAGE plpgsql AS $$ DECLARE _by integer; _why text := 'Stock of BOTH is in doubt at BOTH A and BOTH B: less was counted there, or where it came from, and that is not settled. Check these places and count each again';
+BEGIN
+  FOREACH _by IN ARRAY ARRAY[1, 2, 4] LOOP
+    PERFORM pg_temp.refused(format($q$SELECT pg_temp.new_stock(%s, ARRAY[pg_temp.id('BOTH:A2')], 'Bought locally, I am sure')$q$, _by), _why);
+    PERFORM pg_temp.refused(format($q$SELECT pg_temp.new_stock(%s, ARRAY[pg_temp.id('BOTH:B2')], 'Bought locally, I am sure')$q$, _by), _why);
+    PERFORM pg_temp.refused(format($q$SELECT pg_temp.new_stock(%s, ARRAY[pg_temp.id('BOTH:A2'), pg_temp.id('BOTH:B2')])$q$, _by), _why);
+    PERFORM pg_temp.refused(format($q$SELECT pg_temp.approve(%s, ARRAY[pg_temp.id('BOTH:A2')])$q$, _by), _why);
+  END LOOP;
+END $$;
+SELECT pg_temp.both_refused(); SELECT pg_temp.is('BOTH', '5/10/0/0/15', 'the total stays 15');
+SELECT pg_temp.assert(pg_temp.checks(pg_temp.id('BOTH:A2')) @> '{"doubtHere": {"counted": "2"}, "openLosses": [{"path": "BOTH B", "state": "review", "unassigned": false}]}'
+  AND pg_temp.checks(pg_temp.id('BOTH:B2')) @> '{"doubtHere": {"counted": "0"}, "openLosses": [{"path": "BOTH A", "state": "review", "unassigned": false}]}', 'the reviewer is told about both places');
+-- The rejected losses cannot be matched, and B saved unchanged, with or without the old app, clears nothing.
+SELECT pg_temp.refused($$SELECT pg_temp.settle(2, ARRAY[pg_temp.id('BOTH:A2')], ARRAY[pg_temp.id('BOTH:B')])$$, 'it was rejected, replaced or already matched');
+SELECT pg_temp.count(3, 'BOTH', 'B', NULL, 'BOTH:B3'); SELECT pg_temp.count(5, 'BOTH', 'B', NULL, 'BOTH:B4', true);
+SELECT pg_temp.assert(pg_temp.needs('BOTH', 'A') AND pg_temp.needs('BOTH', 'B'), 'both are still asked for a number');
+SELECT pg_temp.refused($$SELECT pg_temp.new_stock(2, ARRAY[pg_temp.id('BOTH:A2')])$$, 'BOTH was counted short at BOTH B, and that is not settled');
+-- Sending A back does not help either.
+SELECT pg_temp.reject(4, ARRAY[pg_temp.id('BOTH:A2')]); SELECT pg_temp.count(3, 'BOTH', 'A', 15, 'BOTH:A3'); SELECT pg_temp.refused($$SELECT pg_temp.new_stock(2, ARRAY[pg_temp.id('BOTH:A3')])$$, 'counted short at BOTH B');
+-- B is counted again, and it is empty: both places are settled together.
+SELECT pg_temp.count(3, 'BOTH', 'B', 0, 'BOTH:B5'); SELECT pg_temp.refused($$SELECT pg_temp.new_stock(2, ARRAY[pg_temp.id('BOTH:A3')])$$, 'counted short at BOTH B');
+SELECT pg_temp.settle(2, ARRAY[pg_temp.id('BOTH:A3')], ARRAY[pg_temp.id('BOTH:B5')]); SELECT pg_temp.is('BOTH', '15/0/0/0/15', '15 exist');
+SELECT pg_temp.assert(NOT pg_temp.needs('BOTH', 'A') AND NOT pg_temp.needs('BOTH', 'B'), 'nothing is open any more');
+SELECT pg_temp.assert(pg_temp.val('both-before') = jsonb_build_array(pg_temp.ev(pg_temp.id('BOTH:A')), pg_temp.ev(pg_temp.id('BOTH:B')), pg_temp.ev(pg_temp.id('BOTH:A2')), pg_temp.ev(pg_temp.id('BOTH:B2')),
+  pg_temp.dec(pg_temp.id('BOTH:A')), pg_temp.dec(pg_temp.id('BOTH:B'))) AND pg_temp.dec(pg_temp.id('BOTH:B2'))->>'decision' = 'superseded' AND pg_temp.dec(pg_temp.id('BOTH:A2'))->>'decision' = 'rejected', 'every count and decision is still there, unchanged');
+-- Or one place turns out right: its typed number settles it, and the other is decided on its own.
+SELECT pg_temp.setup('ONEOK', 10, 10); SELECT pg_temp.count(3, 'ONEOK', 'A', 5); SELECT pg_temp.count(3, 'ONEOK', 'B', 5); SELECT pg_temp.reject(2, ARRAY[pg_temp.id('ONEOK:A'), pg_temp.id('ONEOK:B')]);
+SELECT pg_temp.count(3, 'ONEOK', 'A', 13, 'ONEOK:A2'); SELECT pg_temp.count(3, 'ONEOK', 'B', 14, 'ONEOK:B2'); SELECT pg_temp.count(3, 'ONEOK', 'A', NULL, 'ONEOK:A3');
+SELECT pg_temp.refused($$SELECT pg_temp.new_stock(2, ARRAY[pg_temp.id('ONEOK:B2')])$$, 'counted short at ONEOK A'); SELECT pg_temp.count(3, 'ONEOK', 'A', 10, 'ONEOK:A4');
+SELECT pg_temp.new_stock(2, ARRAY[pg_temp.id('ONEOK:B2')]); SELECT pg_temp.is('ONEOK', '10/14/0/0/24', 'A has its 10; B is decided');
+-- Both really hold more, however often they are counted. Not a dead end: the owner's correction, which
+-- existed before this phase, then a count of that place. A correction alone settles nothing, and only the owner has it.
+SELECT pg_temp.setup('MORE', 10, 10); SELECT pg_temp.count(3, 'MORE', 'A', 5); SELECT pg_temp.count(3, 'MORE', 'B', 5); SELECT pg_temp.reject(2, ARRAY[pg_temp.id('MORE:A'), pg_temp.id('MORE:B')]);
+SELECT pg_temp.count(3, 'MORE', 'A', 13); SELECT pg_temp.count(3, 'MORE', 'B', 14); SELECT pg_temp.count(5, 'MORE', 'A', 13, 'MORE:A2'); SELECT pg_temp.count(5, 'MORE', 'B', 14, 'MORE:B2');
+SELECT pg_temp.refused($$SELECT pg_temp.new_stock(2, ARRAY[pg_temp.id('MORE:A2')])$$, 'is in doubt at MORE A and MORE B'); SELECT pg_temp.refused($$SELECT pg_temp.new_stock(4, ARRAY[pg_temp.id('MORE:B2')])$$, 'the owner corrects one place first');
+SELECT pg_temp.refused($$SELECT pg_temp.as_user(2), public.adjust_inventory_location_quantity(pg_temp.u(101), pg_temp.id('MORE'), pg_temp.place('MORE', 'A'), 3, 'Correction')$$, 'Forbidden', '42501');
+SELECT pg_temp.correct('MORE', 'A', 3); SELECT pg_temp.refused($$SELECT pg_temp.new_stock(4, ARRAY[pg_temp.id('MORE:B2')])$$, 'in doubt at MORE A');
+SELECT pg_temp.count(3, 'MORE', 'A', 13, 'MORE:A3'); SELECT pg_temp.new_stock(4, ARRAY[pg_temp.id('MORE:B2')]); SELECT pg_temp.is('MORE', '13/14/0/0/27', '27 exist');
+-- Three places in doubt: each of the others has to be settled.
+SELECT pg_temp.setup('TRIO', 5, 10); SELECT pg_temp.move('TRIO', 'B', 'C', 5); SELECT pg_temp.count(3, 'TRIO', 'A', 1); SELECT pg_temp.count(3, 'TRIO', 'B', 0); SELECT pg_temp.count(3, 'TRIO', 'C', 0);
+SELECT pg_temp.reject(2, ARRAY[pg_temp.id('TRIO:A'), pg_temp.id('TRIO:B'), pg_temp.id('TRIO:C')]); SELECT pg_temp.count(3, 'TRIO', 'B', 9, 'TRIO:B2'); SELECT pg_temp.count(3, 'TRIO', 'C', 9, 'TRIO:C2'); SELECT pg_temp.count(3, 'TRIO', 'A', 15, 'TRIO:A2');
+SELECT pg_temp.refused($$SELECT pg_temp.new_stock(2, ARRAY[pg_temp.id('TRIO:A2')])$$, 'TRIO A and TRIO B and TRIO C'); SELECT pg_temp.count(3, 'TRIO', 'B', 0, 'TRIO:B3'); SELECT pg_temp.count(3, 'TRIO', 'C', 0, 'TRIO:C3');
+SELECT pg_temp.settle(2, ARRAY[pg_temp.id('TRIO:A2')], ARRAY[pg_temp.id('TRIO:B3'), pg_temp.id('TRIO:C3')]); SELECT pg_temp.is('TRIO', '15/0/0/0/15', '15 exist');
 -- Or B's newer count is approved: then A is decided on its own.
 SELECT pg_temp.setup('NEXT', 5, 10); SELECT pg_temp.count(3, 'NEXT', 'A', 15); SELECT pg_temp.count(3, 'NEXT', 'B', 0); SELECT pg_temp.reject(2, ARRAY[pg_temp.id('NEXT:B')]); SELECT pg_temp.count(3, 'NEXT', 'B', 13, 'NEXT:B2');
+SELECT pg_temp.assert(pg_temp.checks(pg_temp.id('NEXT:B2'))->'doubtHere'->>'counted' = '0', 'the reviewer is told that this settles the count of 0');
 SELECT pg_temp.new_stock(2, ARRAY[pg_temp.id('NEXT:B2')]); SELECT pg_temp.new_stock(2, ARRAY[pg_temp.id('NEXT:A')]); SELECT pg_temp.is('NEXT', '15/13/0/0/28', 'both are new');
 
 -- ---------------------------------------------------------------------------------------
@@ -395,7 +470,56 @@ SELECT pg_temp.assert(pg_temp.needs('TRAIL', 'C'), 'C is asked to state its numb
 SELECT pg_temp.count(3, 'TRAIL', 'C', 0); SELECT pg_temp.settle(2, ARRAY[pg_temp.id('TRAIL:A')], ARRAY[pg_temp.id('TRAIL:C')]); SELECT pg_temp.is('TRAIL', '15/0/0/0/15', 'settled at C');
 -- An administrator records the real move instead: that resolves it.
 SELECT pg_temp.setup('REAL', 5, 10); SELECT pg_temp.count(3, 'REAL', 'B', 0); SELECT pg_temp.move('REAL', 'B', 'A', 10);
-SELECT pg_temp.assert(pg_temp.codes(pg_temp.count(3, 'REAL', 'A', 16)) = 'auto_applied ', 'REAL: nothing is left in doubt at B'); SELECT pg_temp.is('REAL', '16/0/0/0/16', 'one small gain');
+SELECT pg_temp.assert(pg_temp.codes(pg_temp.count(3, 'REAL', 'A', 16)) = 'held M' AND pg_temp.checks(pg_temp.id('REAL:A')) @> '{"openLosses": [], "doubtHere": {"counted": null}}', 'REAL: nothing is left in doubt at B; the stock moved here is confirmed by an administrator');
+SELECT pg_temp.approve(2, ARRAY[pg_temp.id('REAL:A')]); SELECT pg_temp.is('REAL', '16/0/0/0/16', 'one small gain');
+-- Moved to C: a higher count there does not settle it by itself either, and the preview says so.
+SELECT pg_temp.setup('MOVEUP', 5, 10); SELECT pg_temp.count(3, 'MOVEUP', 'B', 0); SELECT pg_temp.reject(2, ARRAY[pg_temp.id('MOVEUP:B')]); SELECT pg_temp.move('MOVEUP', 'B', 'C', 10); SELECT pg_temp.count(3, 'MOVEUP', 'C', 15);
+SELECT pg_temp.as_user(3); SELECT pg_temp.assert((SELECT public.preview_inventory_count(pg_temp.u(101), pg_temp.place('MOVEUP', 'C'), (SELECT jsonb_agg(jsonb_build_object('inventoryItemId', i->>'inventoryItemId', 'observedVersion', (i->>'version')::bigint, 'countedQuantity', '11'))
+  FROM jsonb_array_elements(public.get_inventory_count_location(pg_temp.u(101), pg_temp.place('MOVEUP', 'C'))->'items') i))->'items'->0->>'predictedOutcome') = 'held', 'the preview agrees');
+SELECT pg_temp.assert(pg_temp.codes(pg_temp.count(3, 'MOVEUP', 'C', 11, 'MOVEUP:C2')) = 'held M', 'held'); SELECT pg_temp.is('MOVEUP', '5/0/10/0/15', 'not applied');
+-- Moving the doubtful stock to Unassigned, or archiving its place, does not hide it: 15 exist, all on A.
+SELECT pg_temp.setup('PARK', 5, 10); SELECT pg_temp.count(3, 'PARK', 'B', 0); SELECT pg_temp.reject(2, ARRAY[pg_temp.id('PARK:B')]); SELECT pg_temp.count(3, 'PARK', 'A', 15); SELECT pg_temp.move('PARK', 'B', 'U', 10);
+SELECT pg_temp.assert(pg_temp.checks(pg_temp.id('PARK:A')) @> '{"openLosses": [{"unassigned": true, "state": "moved"}]}', 'the reviewer is told about Unassigned');
+SELECT pg_temp.refused(format('SELECT pg_temp.new_stock(%s, ARRAY[pg_temp.id(''PARK:A'')])', by), 'from a place that was counted short went into Unassigned') FROM unnest(ARRAY[1, 2, 4]) by;
+SELECT pg_temp.refused($$SELECT pg_temp.approve(2, ARRAY[pg_temp.id('PARK:A')])$$, 'from a place that was counted short went into Unassigned'); SELECT pg_temp.is('PARK', '5/0/0/10/15', 'the total stays 15');
+SELECT pg_temp.put_away('PARK', 'B', 10); SELECT pg_temp.refused($$SELECT pg_temp.new_stock(2, ARRAY[pg_temp.id('PARK:A')])$$, 'Recount PARK A and PARK B');
+SELECT pg_temp.count(3, 'PARK', 'B', 0, 'PARK:B2'); SELECT pg_temp.count(3, 'PARK', 'A', 15, 'PARK:A2'); SELECT pg_temp.settle(2, ARRAY[pg_temp.id('PARK:A2')], ARRAY[pg_temp.id('PARK:B2')]); SELECT pg_temp.is('PARK', '15/0/0/0/15', 'put away, counted, settled together');
+SELECT pg_temp.setup('SHUT', 5, 10); SELECT pg_temp.count(3, 'SHUT', 'B', 0); SELECT pg_temp.reject(2, ARRAY[pg_temp.id('SHUT:B')]); SELECT pg_temp.as_user(2);
+SELECT public.archive_inventory_location(pg_temp.u(101), pg_temp.place('SHUT', 'B'), pg_temp.unassigned(101), 'shut-b'); SELECT pg_temp.count(3, 'SHUT', 'A', 15);
+SELECT pg_temp.refused($$SELECT pg_temp.new_stock(2, ARRAY[pg_temp.id('SHUT:A')])$$, 'from a place that was counted short went into Unassigned'); SELECT pg_temp.is('SHUT', '5/0/0/10/15', 'the total stays 15');
+-- Or the owner corrects Unassigned away.
+SELECT pg_temp.correct('SHUT', 'U', -10); SELECT pg_temp.count(3, 'SHUT', 'A', 15, 'SHUT:A2'); SELECT pg_temp.approve(2, ARRAY[pg_temp.id('SHUT:A2')]); SELECT pg_temp.is('SHUT', '15/0/0/0/15', '15 exist');
+-- Removing an invoice takes its receipt out of the ledger. The doubt in Unassigned stays, also when
+-- the removed delivery had been put away, with and without older stock there. 5 at A and 10 at B are
+-- on record, 15 are at A. All other numbers are real, and every count is honest.
+CREATE FUNCTION pg_temp.remove_invoice(_name text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN PERFORM pg_temp.as_user(1); PERFORM public.remove_posted_financial_document(organization_id, source_file_id, posted_at, invoice_number, 'Posted by mistake')
+  FROM public.invoices WHERE source_file_id = pg_temp.id(_name); END $$;
+CREATE FUNCTION pg_temp.removed_receipt(_code text, _older numeric) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_temp.setup(_code, 5, 10, _older); PERFORM pg_temp.receive(_code, _code || ':1', 5);
+  IF _older = 0 THEN PERFORM pg_temp.put_away(_code, 'C', 5); END IF;
+  PERFORM pg_temp.count(3, _code, 'B', 0); PERFORM pg_temp.reject(2, ARRAY[pg_temp.id(_code || ':B')]);
+  PERFORM pg_temp.move(_code, 'B', 'U', 10); PERFORM pg_temp.put_away(_code, 'C', CASE _older WHEN 0 THEN 6 ELSE _older + 10 END);
+  PERFORM pg_temp.receive(_code, _code || ':2', 7);
+  PERFORM pg_temp.remove_invoice(_code || ':1'); PERFORM pg_temp.receive(_code, _code || ':3', 5);
+  PERFORM pg_temp.count(3, _code, 'C', _older + 5); PERFORM pg_temp.approve(2, ARRAY[pg_temp.id(_code || ':C')]);
+  PERFORM pg_temp.count(3, _code, 'A', 15);
+  PERFORM pg_temp.assert(pg_temp.checks(pg_temp.id(_code || ':A')) @> '{"openLosses": [{"unassigned": true}]}', _code || ': still in doubt after the removal');
+  PERFORM pg_temp.refused(format('SELECT pg_temp.new_stock(2, ARRAY[%L::uuid])', pg_temp.id(_code || ':A')), 'went into Unassigned');
+  PERFORM pg_temp.assert((SELECT count(*) = 1 FROM public.list_inventory_location_events(pg_temp.u(101), pg_temp.unassigned(101), 50) event
+    WHERE event->>'inventoryItemId' = pg_temp.id(_code)::text AND event->>'eventType' = 'receipt_removed' AND event->'details'->>'quantity' = '5' AND event->>'actorRole' = 'owner'), _code || ': the removal is in the history');
+END $$;
+SELECT pg_temp.removed_receipt('INVA', 0); SELECT pg_temp.is('INVA', '5/0/5/11/21', 'nothing added');
+SELECT pg_temp.removed_receipt('INVB', 3); SELECT pg_temp.is('INVB', '5/0/8/12/25', 'nothing added');
+-- The way out: everything is put away and counted.
+SELECT pg_temp.put_away('INVB', 'B', 12); SELECT pg_temp.count(3, 'INVB', 'B', 7, 'INVB:B2'); SELECT pg_temp.approve(2, ARRAY[pg_temp.id('INVB:B2')]);
+SELECT pg_temp.count(3, 'INVB', 'A', 15, 'INVB:A2'); SELECT pg_temp.assert(pg_temp.checks(pg_temp.id('INVB:A2'))->'openLosses' = '[]', 'INVB: settled');
+-- What the reviewer is told about earlier short counts: the lowest one still below the record.
+SELECT pg_temp.setup('LOW', 5, 10); SELECT pg_temp.count(3, 'LOW', 'B', 0); SELECT pg_temp.count(3, 'LOW', 'B', 7, 'LOW:B2'); SELECT pg_temp.count(3, 'LOW', 'B', 10, 'LOW:B3'); SELECT pg_temp.count(3, 'LOW', 'A', 15);
+SELECT pg_temp.assert(pg_temp.checks(pg_temp.id('LOW:A'))->'recordedElsewhere' @> '[{"path": "LOW B", "shortCount": {"counted": "0"}}]', 'LOW: 0, not 7');
+SELECT pg_temp.setup('DOWN', 5, 10); SELECT pg_temp.count(3, 'DOWN', 'B', 6); SELECT pg_temp.count(3, 'DOWN', 'B', 3, 'DOWN:B2'); SELECT pg_temp.approve(2, ARRAY[pg_temp.id('DOWN:B2')]); SELECT pg_temp.count(3, 'DOWN', 'A', 15);
+SELECT pg_temp.assert(NOT pg_temp.checks(pg_temp.id('DOWN:A'))->'recordedElsewhere'->0 ? 'shortCount', 'DOWN: B now has less on record than that count');
 -- Or corrects B to what was counted.
 SELECT pg_temp.setup('CORR', 5, 10); SELECT pg_temp.count(3, 'CORR', 'B', 4); SELECT pg_temp.correct('CORR', 'B', -6);
 SELECT pg_temp.assert(pg_temp.codes(pg_temp.count(3, 'CORR', 'A', 6)) = 'auto_applied ', 'CORR: B holds what was counted');

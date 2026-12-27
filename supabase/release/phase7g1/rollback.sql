@@ -43,6 +43,7 @@ END
 $phase7g1_rollback$;
 
 DROP TRIGGER inventory_locations_tree_guard ON public.inventory_locations;
+DROP TRIGGER inventory_adjustments_receipt_removed ON public.inventory_adjustments;
 DROP TRIGGER inventory_adjustments_unassigned_gain_guard ON public.inventory_adjustments;
 DROP TRIGGER inventory_count_line_decisions_unassigned_gain ON public.inventory_count_line_decisions;
 DROP TRIGGER inventory_location_balances_stamp_decrease ON public.inventory_location_balances;
@@ -1330,7 +1331,6 @@ DROP FUNCTION public.update_inventory_location_details(uuid,uuid,text,text,text)
 DROP FUNCTION public.inventory_assert_admin(uuid);
 DROP FUNCTION public.inventory_assert_member(uuid);
 DROP FUNCTION public.inventory_assign_location_item(uuid,uuid,uuid,text,org_role);
-DROP FUNCTION public.inventory_blocking_losses(uuid,uuid,uuid);
 DROP FUNCTION public.inventory_count_confirmation(uuid,uuid,uuid,numeric,jsonb,timestamp with time zone);
 DROP FUNCTION public.inventory_count_entry_needed(uuid,uuid,uuid,timestamp with time zone);
 DROP FUNCTION public.inventory_count_gain_recount(uuid,integer);
@@ -1358,6 +1358,7 @@ DROP FUNCTION public.tg_guard_inventory_item_request();
 DROP FUNCTION public.tg_guard_inventory_location_event();
 DROP FUNCTION public.tg_guard_inventory_location_item();
 DROP FUNCTION public.tg_guard_inventory_location_tree();
+DROP FUNCTION public.tg_record_removed_inventory_receipt();
 DROP FUNCTION public.tg_stamp_inventory_balance_decrease();
 
 DROP INDEX public.inventory_locations_sibling_name_uq;
