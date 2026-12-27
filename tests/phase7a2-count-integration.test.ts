@@ -108,7 +108,7 @@ test("staff request search still works after the hardening", { skip }, async () 
 });
 
 test(
-  "owners issue labels; nobody else can, and nobody reads labels directly",
+  "only members issue labels (Phase 7G.1), and nobody reads labels directly",
   { skip },
   async () => {
     const created = await owner.rpc("create_inventory_location", {
@@ -117,12 +117,12 @@ test(
     });
     assert.equal(created.error, null);
     locationId = created.data as string;
-    for (const client of [staff, admin, otherOwner]) {
+    for (const client of [otherOwner, stranger]) {
       const refused = await client.rpc("issue_inventory_location_label", {
         _organization_id: ORG,
         _inventory_location_id: locationId,
       });
-      assert.match(refused.error?.message ?? "", /owner access required/);
+      assert.match(refused.error?.message ?? "", /organization membership required/);
     }
     const anonIssue = await anon.rpc("issue_inventory_location_label", {
       _organization_id: ORG,
@@ -151,6 +151,7 @@ test("a token alone authorizes nothing: only members resolve it", { skip }, asyn
     organizationId: ORG,
     locationId,
     locationName: "Integration Cabinet",
+    locationPath: "Integration Cabinet",
   });
   for (const client of [otherOwner, stranger]) {
     const outsider = await client.rpc("resolve_inventory_count_label", { _token: token });
@@ -321,5 +322,5 @@ test("revoked labels stop resolving; members are told it was replaced", { skip }
   const staffStatus = await staff.rpc("list_inventory_location_count_status", {
     _organization_id: ORG,
   });
-  assert.match(staffStatus.error?.message ?? "", /owner access required/);
+  assert.match(staffStatus.error?.message ?? "", /owner or admin access required/);
 });

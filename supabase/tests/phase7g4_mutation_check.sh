@@ -50,6 +50,16 @@ functions = functions.replace(old.group(0), new.group(0))
 if functions.count("'count-review-v1'") != 2:
     sys.exit("expected the version literal in submit and preview only")
 functions = functions.replace("'count-review-v1'", "'count-review-v2'")
+# It also gave the page, the save and the preview one insertion each (the $observed$ block).
+observed = re.search(r"DO \$observed\$\n.*?\n\$observed\$;", open(later).read(), re.S)
+changes = re.findall(r"::regprocedure,\n\s*'((?:[^']|'')*)',\n\s*'((?:[^']|'')*)'\)", observed.group(0)) if observed else []
+if len(changes) != 3:
+    sys.exit("expected three observed-stock insertions")
+for anchor, replacement in changes:
+    anchor, replacement = anchor.replace("''", "'"), replacement.replace("''", "'")
+    if functions.count(anchor) != 1:
+        sys.exit(f"insertion point found {functions.count(anchor)} times: {anchor}")
+    functions = functions.replace(anchor, replacement)
 
 ADMIN = """IF auth.uid() IS NULL OR NOT public.is_org_admin(_organization_id, auth.uid()) THEN
     RAISE EXCEPTION 'Forbidden: owner or admin access required' USING ERRCODE = '42501';

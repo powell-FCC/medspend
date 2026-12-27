@@ -366,8 +366,8 @@ BEGIN
   FOR _item IN SELECT value FROM jsonb_array_elements(_page->'items') LOOP
     PERFORM pg_temp.assert((SELECT array_agg(key ORDER BY key) FROM jsonb_object_keys(_item) key)
       = ARRAY['archived', 'inventoryItemId', 'manufacturer', 'name', 'quantity', 'reviewSince', 'reviewState',
-              'sku', 'underReview', 'unit', 'version'],
-      'item fields are exactly the staff-safe set (7G.4 adds the review state)');
+              'sku', 'unassignedLeftAt', 'underReview', 'unit', 'version'],
+      'item fields are exactly the staff-safe set (7G.4 adds the review state, 7G.1 when stock last left Unassigned)');
   END LOOP;
   PERFORM pg_temp.assert(position('Secret Vendor' IN _page::text) = 0 AND position('9.87' IN _page::text) = 0
     AND position('3.21' IN _page::text) = 0, 'no vendor or price leaks into the page');

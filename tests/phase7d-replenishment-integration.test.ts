@@ -118,7 +118,7 @@ test(
           assert.equal(donor.hasActiveMinimum && typeof donor.minimumQuantity === "number", true);
       }
       assert.equal(row.locationCountState, "counted");
-      assert.match(row.updatedAt, /\.\d{6}|:\d{2}[+Z]/, "versions arrive as full timestamps");
+      assert.match(row.updatedAt, /:\d{2}(\.\d{1,6})?[+Z]/, "versions arrive as full timestamps");
     }
     console.log(`summary ${summaryMs.toFixed(0)} ms, attention page ${firstMs.toFixed(0)} ms`);
     assert.ok(summaryMs < 5000 && firstMs < 5000, "reads stay within budget at 40,000 rules");
@@ -162,7 +162,7 @@ test(
 );
 
 test(
-  "roles: staff, strangers, other organizations and anon are refused; admins cannot write",
+  "roles: staff, strangers, other organizations and anon are refused; other organizations cannot write",
   { skip },
   async () => {
     for (const [label, db] of [
@@ -190,7 +190,7 @@ test(
     const rules = await listLocationReplenishmentRules(owner, ORG, loc(2));
     const rule = rules[0];
     await assert.rejects(
-      setReplenishmentRule(admin, {
+      setReplenishmentRule(otherOwner, {
         organizationId: ORG,
         inventoryItemId: rule.inventoryItemId,
         locationId: loc(2),
@@ -198,16 +198,16 @@ test(
         targetQuantity: 2,
         expectedUpdatedAt: rule.updatedAt,
       }),
-      /owner access required/,
+      /organization membership required/,
     );
     await assert.rejects(
-      setReplenishmentRuleEnabled(admin, {
+      setReplenishmentRuleEnabled(otherOwner, {
         organizationId: ORG,
         ruleId: rule.ruleId,
         enabled: false,
         expectedUpdatedAt: rule.updatedAt,
       }),
-      /owner access required/,
+      /organization membership required/,
     );
     // Raw tables and the internal calculation stay closed, even to owners.
     const raw = await owner
@@ -342,7 +342,7 @@ test(
       _source: "automatic",
     });
     assert.match(unknown.error?.message ?? "", /Unknown move source/);
-    const adminMove = await admin.rpc("move_inventory_stock", {
+    const staffMove = await staff.rpc("move_inventory_stock", {
       _organization_id: ORG,
       _inventory_item_id: item(6),
       _from_inventory_location_id: from,
@@ -351,7 +351,7 @@ test(
       _idempotency_key: "itest-admin",
       _source: "replenishment",
     });
-    assert.match(adminMove.error?.message ?? "", /owner access required/);
+    assert.match(staffMove.error?.message ?? "", /owner or admin access required/);
     const transfers = await owner
       .from("inventory_transfers")
       .select("idempotency_key, source")

@@ -149,12 +149,33 @@ as_user "$staff" "SELECT public.preview_inventory_count('$org', '$old', '$(count
 as_user "$staff" "SELECT public.submit_inventory_count('$org', '$old', '$(count_lines "$old" -1)'::jsonb, 'old-c4')" | grep -q '"changedCount": 1' || fail "four-argument count"
 as_user "$staff" "SELECT public.submit_inventory_count('$org', '$old', '$(count_lines "$old" -5)'::jsonb, 'old-c5', '{}'::jsonb)" | grep -q '"heldCount": 1' || fail "five-argument count"
 expect_failure "old-app archive of a shelf with stock" "Move all stock out of Old App Shelf 2 before archiving it" as_user "$owner" "SELECT public.set_inventory_location_active('$org', '$old', false)"
+# Its counts carry no marker for stock leaving Unassigned. A gain after a put-away to this shelf
+# is saved; one after stock went elsewhere is refused, because that stock may be what was counted.
+late="$(run -c "SELECT id FROM public.inventory_items WHERE name = 'Old App Item'" )"
+[ -n "$late" ] || late="$(run -c "INSERT INTO public.inventory_items (organization_id, name, unit, quantity, active) VALUES ('$org', 'Old App Item', 'each', 8, true) RETURNING id")"
+gain="$(as_user "$owner" "SELECT public.create_inventory_location('$org', 'Old App Gain', NULL)")"
+as_user "$owner" "SELECT public.move_inventory_stock('$org', '$late', '$un', '$gain', 5, 'old-gain', 'manual')" >/dev/null
+as_user "$staff" "SELECT public.submit_inventory_count('$org', '$gain', '$(count_lines "$gain" 0)'::jsonb, 'old-g0')" | grep -q '"changedCount": 0' || fail "old-app unchanged count"
+as_user "$owner" "SELECT public.move_inventory_stock('$org', '$late', '$gain', '$un', 1, 'old-back', 'manual')" >/dev/null
+as_user "$owner" "SELECT public.move_inventory_stock('$org', '$late', '$un', '$gain', 1, 'old-gain2', 'manual')" >/dev/null
+as_user "$staff" "SELECT public.submit_inventory_count('$org', '$gain', '$(count_lines "$gain" 3)'::jsonb, 'old-g1', '{}'::jsonb)" | grep -q '"heldCount": 1' || fail "old-app gain after a put-away here"
+as_user "$owner" "SELECT public.move_inventory_stock('$org', '$late', '$un', '$bulk', 3, 'old-away', 'manual')" >/dev/null
+expect_failure "old-app gain after stock went elsewhere" "Refresh the page to update SportSpend, then count again. Nothing was saved." as_user "$staff" "SELECT public.submit_inventory_count('$org', '$gain', '$(count_lines "$gain" 3)'::jsonb, 'old-g2', '{}'::jsonb)"
+as_user "$staff" "SELECT public.submit_inventory_count('$org', '$gain', '$(count_lines "$gain" -1)'::jsonb, 'old-g3', '{}'::jsonb)" | grep -q '"changedCount": 1' || fail "old-app loss after stock went elsewhere"
 echo "ok - the deployed application's create, move, rename, label, preview and count calls work"
 
 # A line held under count-review-v1 before the migration is still decided.
-line="$(run -c "SELECT e.count_line_id FROM public.inventory_count_line_evaluations e WHERE e.outcome = 'held' AND e.rule_version = 'count-review-v1'
+line="$(run -c "SELECT e.count_line_id FROM public.inventory_count_line_evaluations e WHERE e.outcome = 'held' AND e.rule_version = 'count-review-v1' AND e.delta < 0
   AND NOT EXISTS (SELECT 1 FROM public.inventory_count_line_decisions d WHERE d.evaluation_id = e.id)")"
 as_user "$admin" "SELECT public.decide_inventory_count_lines('$org', ARRAY['$line']::uuid[], 'approve', NULL, false, 'v1-after')" >/dev/null || fail "a v1 held line could not be approved"
+# So is a v1 gain, unless its stock left Unassigned after the count.
+v1_line() { run -c "SELECT l.id FROM public.inventory_count_lines l JOIN public.inventory_items i ON i.id = l.inventory_item_id WHERE i.name = 'V1 Late $1'"; }
+v1_total() { run -c "SELECT trim_scale(quantity) FROM public.inventory_items WHERE name = 'V1 Late $1'"; }
+v1_approve() { as_user "$admin" "SELECT public.decide_inventory_count_lines('$org', ARRAY['$(v1_line "$1")']::uuid[], 'approve', NULL, false, 'v1-late-$1')"; }
+v1_approve 1 >/dev/null || fail "a v1 gain with nothing in Unassigned could not be approved"
+expect_failure "v1 gain, then put away on another shelf" "Recount V1 Shelf and V1 Kit; the new count replaces this one" v1_approve 2
+expect_failure "v1 gain, then Unassigned corrected" "Recount V1 Shelf; the new count replaces this one" v1_approve 3
+[ "$(v1_total 1)/$(v1_total 2)/$(v1_total 3)" = "8/8/5" ] || fail "v1 gains: totals $(v1_total 1)/$(v1_total 2)/$(v1_total 3)"
 # Staff: a cabinet inside a room, an item at zero, stock put away, a request.
 room="$(as_user "$staff" "SELECT public.create_inventory_location('$org', 'First Team ATR', NULL, NULL, 'room', 'n1')->>'locationId'")"
 cab="$(as_user "$staff" "SELECT public.create_inventory_location('$org', 'Cabinet A', NULL, '$room', 'cabinet', 'n2')->>'locationId'")"

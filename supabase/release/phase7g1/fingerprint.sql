@@ -38,6 +38,9 @@ SELECT section, key, value FROM (
                ('list_inventory_item_requests'), ('resolve_inventory_item_request'),
                ('approve_inventory_count_lines_as_additional'),
                ('list_inventory_additional_stock_approvals'), ('inventory_count_submit'),
+               ('list_inventory_count_gain_checks'), ('inventory_count_gain_recount'),
+               ('inventory_count_gains_moved'), ('inventory_uncounted_receivers'),
+               ('inventory_unassigned_left_at'), ('get_inventory_count_location'),
                ('preview_inventory_count'), ('inventory_count_review_evaluate'),
                ('inventory_countable_balances'), ('submit_inventory_count'),
                ('decide_inventory_count_lines'), ('get_inventory_overview')) AS fn(name)
@@ -92,6 +95,7 @@ SELECT section, key, value FROM (
   WHERE t.relnamespace = 'public'::regnamespace
     AND (t.relname LIKE 'inventory\_%' OR t.relname IN ('organizations', 'organization_memberships', 'profiles',
       'supply_request_receipts', 'financial_document_removals', 'invoices', 'invoice_items'))
+    AND con.contype <> 'n' -- NOT NULL: listed only from PostgreSQL 18 on; the table rows cover it
   UNION ALL
   SELECT 6, 'trigger', c.relname || '.' || tg.tgname, md5(pg_get_triggerdef(tg.oid)) || ' enabled=' || tg.tgenabled::text
   FROM pg_trigger tg JOIN pg_class c ON c.oid = tg.tgrelid
@@ -145,7 +149,7 @@ SELECT section, key, value FROM (
     CASE WHEN to_regclass('public.' || t.name) IS NULL THEN 'absent' ELSE
     coalesce((xpath('/row/h/text()', query_to_xml(format(
       'SELECT md5(string_agg(j, %L ORDER BY j)) AS h FROM (SELECT (to_jsonb(r) - %L::text[])::text AS j FROM public.%I r) s',
-      ',', '{parent_id,location_type,created_by,archived_at,archived_by,unassigned_quantity,additional_stock_acknowledged}', t.name), false, true, '')))[1]::text, 'empty') END
+      ',', '{parent_id,location_type,created_by,archived_at,archived_by,unassigned_quantity,additional_stock_acknowledged,last_decreased_at}', t.name), false, true, '')))[1]::text, 'empty') END
   FROM (VALUES
     ('inventory_items'), ('inventory_location_balances'), ('inventory_adjustments'), ('inventory_transfers'),
     ('inventory_locations'), ('inventory_location_labels'), ('inventory_count_sessions'), ('inventory_count_lines'),

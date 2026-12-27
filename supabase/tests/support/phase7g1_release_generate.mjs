@@ -57,6 +57,7 @@ const INTERNAL = "secdef=false authenticated=false anon=false service_role=false
 // Replaced in place: same signature, same grants.
 const CHANGED_FUNCTIONS = {
   "create_inventory_location(uuid,text,text)": CLIENT,
+  "get_inventory_count_location(uuid,uuid)": CLIENT,
   "get_inventory_overview(uuid,integer)": CLIENT,
   "issue_inventory_location_label(uuid,uuid)": CLIENT,
   "list_inventory_location_count_status(uuid)": CLIENT,
@@ -81,6 +82,7 @@ const NEW_FUNCTIONS = {
   "create_inventory_location(uuid,text,text,uuid,text,text)": CLIENT,
   "get_inventory_location_home(uuid,uuid)": CLIENT,
   "list_inventory_additional_stock_approvals(uuid,integer,timestamp with time zone)": CLIENT,
+  "list_inventory_count_gain_checks(uuid,uuid[])": CLIENT,
   "list_inventory_item_requests(uuid,text,integer,timestamp with time zone)": CLIENT,
   "list_inventory_location_events(uuid,uuid,integer,timestamp with time zone)": CLIENT,
   "list_inventory_location_tree(uuid,boolean)": CLIENT,
@@ -94,17 +96,22 @@ const NEW_FUNCTIONS = {
   "inventory_assert_admin(uuid)": null,
   "inventory_assert_member(uuid)": null,
   "inventory_assign_location_item(uuid,uuid,uuid,text,org_role)": null,
+  "inventory_count_gain_recount(uuid,integer)": null,
+  "inventory_count_gains_moved(uuid,uuid,jsonb,boolean)": null,
   "inventory_location_event(uuid,uuid,text,uuid,jsonb,org_role)": null,
   "inventory_location_path(uuid,uuid)": null,
   "inventory_lock_location_tree(uuid)": null,
   "inventory_transfer_internal(uuid,uuid,uuid,uuid,numeric,text,text,org_role)": null,
+  "inventory_unassigned_left_at(uuid,uuid)": null,
   "inventory_unassigned_quantity(uuid,uuid)": null,
+  "inventory_uncounted_receivers(uuid,uuid,uuid,timestamp with time zone)": null,
   "tg_check_inventory_count_gain_decision()": null,
   "tg_guard_inventory_count_gain()": null,
   "tg_guard_inventory_item_request()": null,
   "tg_guard_inventory_location_event()": null,
   "tg_guard_inventory_location_item()": null,
   "tg_guard_inventory_location_tree()": null,
+  "tg_stamp_inventory_balance_decrease()": null,
 };
 const NEW_TABLES = [
   "inventory_location_items",
@@ -113,7 +120,7 @@ const NEW_TABLES = [
 ];
 // Structural rows of existing tables that 7G.1 changes, adds or drops.
 const CHANGED_OBJECTS = {
-  table: ["inventory_locations", "inventory_count_line_decisions"],
+  table: ["inventory_locations", "inventory_count_line_decisions", "inventory_location_balances"],
   index: [
     "inventory_locations_org_name_uq",
     "inventory_locations_parent_idx",
@@ -138,6 +145,7 @@ const CHANGED_OBJECTS = {
   trigger: [
     "inventory_adjustments.inventory_adjustments_unassigned_gain_guard",
     "inventory_count_line_decisions.inventory_count_line_decisions_unassigned_gain",
+    "inventory_location_balances.inventory_location_balances_stamp_decrease",
     "inventory_locations.inventory_locations_tree_guard",
   ],
 };
@@ -475,6 +483,7 @@ $phase7g1_rollback$;
 DROP TRIGGER inventory_locations_tree_guard ON public.inventory_locations;
 DROP TRIGGER inventory_adjustments_unassigned_gain_guard ON public.inventory_adjustments;
 DROP TRIGGER inventory_count_line_decisions_unassigned_gain ON public.inventory_count_line_decisions;
+DROP TRIGGER inventory_location_balances_stamp_decrease ON public.inventory_location_balances;
 
 ${restore}
 
@@ -488,6 +497,7 @@ DROP INDEX public.inventory_locations_sibling_name_uq;
 ALTER TABLE public.inventory_locations
   DROP COLUMN parent_id, DROP COLUMN location_type, DROP COLUMN created_by, DROP COLUMN archived_at, DROP COLUMN archived_by;
 ${one("SELECT pg_get_indexdef('public.inventory_locations_org_name_uq'::regclass)")};
+ALTER TABLE public.inventory_location_balances DROP COLUMN last_decreased_at;
 ALTER TABLE public.inventory_count_line_decisions
   DROP COLUMN unassigned_quantity, DROP COLUMN additional_stock_acknowledged;
 ALTER TABLE public.inventory_count_line_evaluations DROP CONSTRAINT inventory_count_line_evaluations_rule_u_version_check;

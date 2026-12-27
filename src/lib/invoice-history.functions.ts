@@ -96,6 +96,10 @@ export const deleteInvoiceFn = createServerFn({ method: 'POST' }).middleware([re
     } satisfies DeleteInvoiceResult;
   });
 
+// Phase 7G.1: received stock that was put away blocks the removal. Moving it back only on paper
+// would make the locations wrong.
+const RECEIVED_STOCK_PUT_AWAY = 'Only move stock back if it is really there. Do not record a move just to remove this document; contact support to correct it.';
+
 // Phase 7E: a posted document leaves only through the audited removal. Its source PDF is kept
 // (the storage delete policy refuses it), so this never calls storage.remove.
 export const removePostedDocumentFn = createServerFn({ method: 'POST' }).middleware([requireSupabaseAuth])
@@ -106,8 +110,9 @@ export const removePostedDocumentFn = createServerFn({ method: 'POST' }).middlew
       _confirmation: data.confirmation, _reason: data.reason,
     });
     if (error) {
+      if (/back to Unassigned/i.test(error.message)) throw new Error(`${error.message} ${RECEIVED_STOCK_PUT_AWAY}`);
       if (error.code === '22023' || error.code === '55000') throw new Error(error.message);
-      if (/inventory.*negative|history.*(?:begin|become).*negative|provenance is incomplete|physically counted|back to Unassigned/i.test(error.message)) throw new Error(error.message);
+      if (/inventory.*negative|history.*(?:begin|become).*negative|provenance is incomplete|physically counted/i.test(error.message)) throw new Error(error.message);
       if (error.code === '42501' || /owner access required/i.test(error.message)) throw new Error('Only organization owners can remove posted documents.');
       throw new Error('The posted document could not be removed. No changes were made.');
     }

@@ -38,7 +38,8 @@ def swap(signature):
     return ("DO $m$ BEGIN EXECUTE replace(pg_get_functiondef('%s'::regprocedure), '''count-review-v2''', '''count-review-v1'''); END $m$;" % signature)
 T, I, E, R = 'tg_guard_inventory_location_tree', 'tg_guard_inventory_location_item', 'tg_guard_inventory_location_event', 'tg_guard_inventory_item_request'
 MEMBER, ADMIN = 'public.inventory_assert_member(_organization_id)', 'public.inventory_assert_admin(_organization_id)'
-C = 'public.inventory_count_line_decisions'
+C, G = 'public.inventory_count_line_decisions', 'inventory_count_gain_recount'
+P, O = 'inventory_uncounted_receivers', 'inventory_count_gains_moved'
 mutants = [
  ('cycle check off', fn(T, "RAISE EXCEPTION 'A location cannot be placed inside itself or one of its own sub-locations'", "EXIT; RAISE EXCEPTION 'A location cannot be placed inside itself or one of its own sub-locations'")),
  ('depth limit off', re.sub(r"RAISE EXCEPTION 'Locations can be nested at most 6 levels deep'[^;]*;", "NULL;", blocks[T][0])),
@@ -73,9 +74,36 @@ IF m = d THEN RAISE 'mutant text not found'; END IF; EXECUTE m; END $m$;"""),
  ('C3 ledger guard off', 'DROP TRIGGER inventory_adjustments_unassigned_gain_guard ON public.inventory_adjustments;'),
  ('C4 acknowledgment constraint off', f'ALTER TABLE {C} DROP CONSTRAINT inventory_count_line_decisions_additional_stock_check;'),
  ('C4 evidence constraint off', f'ALTER TABLE {C} DROP CONSTRAINT inventory_count_line_decisions_gain_evidence_check;'),
- ('C5 put-away check off', fn('tg_check_inventory_count_gain_decision', 'transfer.created_at > _evaluation.submitted_at', 'false')),
- ('C5 blocks earlier put-aways', fn('tg_check_inventory_count_gain_decision', 'transfer.created_at > _evaluation.submitted_at', 'true'), 'was put away at HB after this count'),
- ('C5 any destination blocks', fn('tg_check_inventory_count_gain_decision', 'AND transfer.to_inventory_location_id = NEW.inventory_location_id', ''), 'was put away at EARLY after this count'),
+ ('C5 changes at the counted place ignored', fn(G, 'balance.version = line.observed_version + 1 + _own_changes', 'true')),
+ ('C5 compares quantity, not version', fn(G, 'balance.version = line.observed_version + 1 + _own_changes', 'balance.quantity = line.previous_quantity + _own_changes * line.delta')),
+ ('C5 stock leaving Unassigned ignored', fn(G, 'coalesce(_left_unassigned_at < _held.submitted_at, true)', 'true')),
+ ('C5 looks only for moves out of Unassigned', fn(G, 'coalesce(_left_unassigned_at < _held.submitted_at, true)', "NOT EXISTS (SELECT 1 FROM public.inventory_transfers t JOIN public.inventory_locations l ON l.id = t.from_inventory_location_id AND l.kind = 'unassigned' WHERE t.inventory_item_id = _held.inventory_item_id AND t.created_at >= _held.submitted_at)")),
+ ('C5 earlier put-aways block', fn(G, 'coalesce(_left_unassigned_at < _held.submitted_at, true)', '_left_unassigned_at IS NULL'), 'Recount OK2; the new count'),
+ ('C5 moves between other places block', fn(G, "AND location.kind = 'unassigned';", 'ORDER BY balance.last_decreased_at DESC NULLS LAST LIMIT 1;'), 'Recount OK1'),
+ ('C5 names only the counted place', fn(P, "place.kind = 'storage' AND", 'false AND')),
+ ('C5 any move between shelves counts', fn(P, "(origin.kind = 'unassigned' OR origin.id = _counted_location_id)", 'true')),
+ ('C5 moves out of the counted shelf forgotten', fn(P, " OR origin.id = _counted_location_id", '')),
+ ('C5 onward moves not followed', fn(P, 'onward.created_at >= arrival.at', 'false')),
+ ('C5 follows stock out of a counted shelf', fn(P, 'counted.created_at <= onward.created_at', 'false')),
+ ('C5 an unsettled loss ends the trace', fn(P, 'missing.delta < 0', 'false')),
+ ('C5 corrections do not name a place', fn(P, 'adjustment.adjustment_amount > 0', 'false')),
+ ('C5 a recount that agreed does not resolve', fn(G, 'agreed.delta <= 0', 'false'), 'Recount OK8 B first'),
+ ('C9 says recount here when it is elsewhere', fn('list_inventory_count_gain_checks', "starts_with(recount.places, here.path || ' and ')", 'true')),
+ ('C5 names places that hold none', fn(P, ' AND balance.quantity > 0', '')),
+ ('C5 an approved count is taken for a delivery', fn(P, "adjustment.source_type IS DISTINCT FROM 'physical_count'", 'true'), 'Recount OK7 B first'),
+ ('C5 counted places still block', fn(P, 'counted.created_at >= last_arrival.at', 'false')),
+ ('C5 a second count forgets the first', fn(G, 'CASE WHEN _left_unassigned_at >= _since THEN _others END', 'NULL')),
+ ('C5 only the latest count is remembered', fn(G, 'coalesce(min(earlier.submitted_at), _held.submitted_at)', 'coalesce(max(earlier.submitted_at), _held.submitted_at) + interval \'1 day\'')),
+ ('C5 an approved gain does not close the chain', fn(G, "approval.decision = 'approved'", 'false'), 'Recount OK7 B first'),
+ ('C10 open pages not checked', fn(O, 'IF NOT FOUND THEN', 'IF true THEN')),
+ ('C10 losses refused too', fn(O, "::numeric > shelf.quantity", "::numeric <> shelf.quantity"), 'Inventory changed while you were counting'),
+ ('C10 a delivery makes the page stale', fn('inventory_unassigned_left_at', 'max(balance.last_decreased_at)', "max(now() + balance.version * interval '1 second')"), 'Inventory changed while you were counting'),
+ ('C5 not enforced on the ledger', fn('tg_guard_inventory_count_gain', '_recount IS NOT NULL', 'false')),
+ ('C5 skipped for additional stock', fn('tg_guard_inventory_count_gain', '_recount IS NOT NULL', "_recount IS NOT NULL AND coalesce(current_setting('medspend.count_additional_stock', true), '') <> 'on'")),
+ ('balance decreases not stamped', 'DROP TRIGGER inventory_location_balances_stamp_decrease ON public.inventory_location_balances;'),
+ ('decreases stamped at transaction start', fn('tg_stamp_inventory_balance_decrease', 'clock_timestamp()', 'now()')),
+ ('staff read gain checks', fn('list_inventory_count_gain_checks', ADMIN, MEMBER)),
+ ('gain checks cross organizations', fn('list_inventory_count_gain_checks', 'evaluation.organization_id = _organization_id AND ', '')),
  ('acknowledged without the setting', fn('tg_check_inventory_count_gain_decision', "coalesce(current_setting('medspend.count_additional_stock', true), '') = 'on' AND NEW.unassigned_quantity > 0", 'true'), 'inventory_count_line_decisions_additional_stock_check'),
  ('C6 leaves the setting on', fn('approve_inventory_count_lines_as_additional', "coalesce(_previous, '')", "'on'")),
  ('C6 short reasons', fn('approve_inventory_count_lines_as_additional', '< 10 OR', '< 0 OR')),
@@ -115,6 +143,6 @@ for k in $(seq 1 "$workers"); do (
   done > "$work/result.$k" ) & pids+=($!); done
 wait "${pids[@]}"
 sort "$work"/result.*
-killed="$(cat "$work"/result.* | grep -c '^KILLED' || true)"; expected=$(( ${#files[@]} - 1 ))
-if cat "$work"/result.* | grep -qE '^(SURVIVED|SETUP)' || [ "$killed" -ne "$expected" ] || ! cat "$work"/result.* | grep -q '^BASELINE passes'; then echo "Phase 7G.1 mutation check: FAIL ($killed of $expected killed)"; exit 1; fi
+killed="$(grep -h '^KILLED' "$work"/result.* | wc -l | tr -d ' ')"; expected=$(( ${#files[@]} - 1 ))
+if grep -qE '^(SURVIVED|SETUP)' "$work"/result.* || [ "$killed" -ne "$expected" ] || ! grep -q '^BASELINE passes' "$work"/result.*; then echo "Phase 7G.1 mutation check: FAIL ($killed of $expected killed)"; exit 1; fi
 echo "Phase 7G.1 mutation check: PASS ($killed of $expected killed)"

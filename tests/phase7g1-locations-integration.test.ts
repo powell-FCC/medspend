@@ -17,6 +17,8 @@ import type {
   StockSearchRow,
 } from "../src/inventory/staff-locations.ts";
 import { staffMessage } from "../src/inventory/staff-locations.ts";
+import { buildCountSubmission, type CountPage } from "../src/inventory/count.ts";
+import type { CountReviewQueue } from "../src/inventory/count-review.ts";
 
 const REST_URL = process.env.MEDSPEND_ITEST_REST_URL ?? "";
 const JWT_SECRET = process.env.MEDSPEND_ITEST_JWT_SECRET ?? "";
@@ -415,6 +417,136 @@ test(
     assert.equal(log[0].reason, additional.reason);
     assert.equal(log[0].locationPath, "First Team ATR › Cabinet A");
     await assert.rejects(call("listAdditionalStockApprovalsFn", staff, {}), /owner or admin/);
+  },
+);
+
+// 8 units exist: 5 listed on the counted shelf, 3 in Unassigned, all 8 really on the shelf.
+test(
+  "stock moved after a count: every indirect path needs a recount, and the total stays 8",
+  { skip },
+  async () => {
+    const paths: Record<string, (item: string, shelf: string, other: string) => Promise<unknown>> =
+      {
+        "staff remove the other shelf": (_item, shelf, other) =>
+          call("removeLocationFn", staff, {
+            locationId: other,
+            destinationId: shelf,
+            requestKey: randomUUID(),
+          }),
+        "an admin moves it on": (item, shelf, other) =>
+          call("moveInventoryStockFn", admin, {
+            inventoryItemId: item,
+            fromInventoryLocationId: other,
+            toInventoryLocationId: shelf,
+            quantity: 3,
+            requestKey: randomUUID(),
+          }),
+        "it stays on the other shelf": async () => undefined,
+      };
+    for (const [n, [label, finish]] of Object.entries(paths).entries()) {
+      const added = await owner.supabase
+        .from("inventory_items")
+        .insert({ organization_id: ORG, name: `Late ${n}`, unit: "each", quantity: 0 })
+        .select("id")
+        .single();
+      assert.equal(added.error, null, label);
+      const item = added.data!.id as string;
+      const received = await owner.supabase.rpc("adjust_inventory_quantity", {
+        _organization_id: ORG,
+        _inventory_item_id: item,
+        _adjustment_amount: 8,
+        _reason: "Correction",
+      });
+      assert.equal(received.error, null, label);
+      const shelf = (await create(staff, `Late shelf ${n}`, "shelf")).locationId;
+      const other = (await create(staff, `Late kit ${n}`, "kit")).locationId;
+      const put = (toLocationId: string, quantity: string) =>
+        call("putAwayStockFn", staff, {
+          inventoryItemId: item,
+          toLocationId,
+          quantity,
+          requestKey: randomUUID(),
+        });
+      const total = async () =>
+        (await owner.supabase.from("inventory_items").select("quantity").eq("id", item).single())
+          .data!.quantity;
+      await put(shelf, "5");
+      const open = () => call<CountPage>("getCountLocationFn", staff, { locationId: shelf });
+      const save = (page: CountPage) =>
+        call<{ heldCount: number }>("submitCountFn", staff, {
+          locationId: shelf,
+          lines: buildCountSubmission(page.items, { [item]: "8" }),
+          requestKey: randomUUID(),
+        });
+      const opened = await open();
+      assert.equal((await save(opened)).heldCount, 1, label);
+      const row = async () =>
+        (await call<CountReviewQueue>("listCountReviewQueueFn", admin, {})).rows.find(
+          (candidate) => candidate.inventoryItemId === item,
+        )!;
+      assert.deepEqual(
+        [(await row()).gainCheck?.unassignedQuantity, (await row()).gainCheck?.recountPlaces],
+        ["3", null],
+        label,
+      );
+
+      await put(other, "3");
+      await finish(item, shelf, other);
+      const stale = await row();
+      const places = n === 2 ? `Late shelf ${n} and Late kit ${n}` : `Late shelf ${n}`;
+      assert.equal(stale.gainCheck?.recountPlaces, places, label);
+      const decision = {
+        countLineIds: [stale.countLineId],
+        reason: "Really is additional stock",
+        exceptional: false,
+        expectedVersions: { [stale.countLineId]: stale.currentVersion },
+      };
+      const refused = new RegExp(`Recount ${places}; the new count replaces this one`);
+      await assert.rejects(
+        call("decideCountLinesFn", admin, {
+          ...decision,
+          decision: "approve",
+          requestKey: randomUUID(),
+        }),
+        refused,
+        label,
+      );
+      await assert.rejects(
+        call("approveAdditionalStockFn", admin, { ...decision, requestKey: randomUUID() }),
+        refused,
+        label,
+      );
+      assert.equal(await total(), 8, label);
+      assert.equal((await itemIn(shelf, item))?.quantity, n === 2 ? "5" : "8", label);
+      if (n !== 2) continue;
+
+      // Counting only this shelf again finds the same stock again: the other one comes first.
+      assert.equal((await save(await open())).heldCount, 1, label);
+      const again = await row();
+      assert.equal(again.gainCheck?.recountPlaces, `Late kit ${n}`);
+      assert.equal(again.gainCheck?.recountHere, false);
+      await assert.rejects(
+        call("decideCountLinesFn", admin, {
+          countLineIds: [again.countLineId],
+          decision: "approve",
+          expectedVersions: { [again.countLineId]: again.currentVersion },
+          requestKey: randomUUID(),
+        }),
+        new RegExp(`Recount Late kit ${n} first`),
+      );
+      // Stock put away while the count page was open: the save is refused, whatever its size.
+      const more = await owner.supabase.rpc("adjust_inventory_quantity", {
+        _organization_id: ORG,
+        _inventory_item_id: item,
+        _adjustment_amount: 1,
+        _reason: "Correction",
+      });
+      assert.equal(more.error, null);
+      const page = await open();
+      await put(other, "1");
+      await assert.rejects(save(page), /Inventory changed while you were counting/);
+      assert.equal(await total(), 9, label);
+    }
   },
 );
 

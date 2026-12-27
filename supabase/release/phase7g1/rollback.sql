@@ -44,6 +44,7 @@ $phase7g1_rollback$;
 DROP TRIGGER inventory_locations_tree_guard ON public.inventory_locations;
 DROP TRIGGER inventory_adjustments_unassigned_gain_guard ON public.inventory_adjustments;
 DROP TRIGGER inventory_count_line_decisions_unassigned_gain ON public.inventory_count_line_decisions;
+DROP TRIGGER inventory_location_balances_stamp_decrease ON public.inventory_location_balances;
 
 CREATE OR REPLACE FUNCTION public.create_inventory_location(_organization_id uuid, _name text, _description text DEFAULT NULL::text)
  RETURNS uuid
@@ -73,6 +74,64 @@ END;
 $function$
 ;
 COMMENT ON FUNCTION public.create_inventory_location(uuid,text,text) IS NULL;
+
+CREATE OR REPLACE FUNCTION public.get_inventory_count_location(_organization_id uuid, _inventory_location_id uuid)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+DECLARE
+  _location public.inventory_locations%ROWTYPE;
+BEGIN
+  IF auth.uid() IS NULL OR NOT public.is_org_member(_organization_id, auth.uid()) THEN
+    RAISE EXCEPTION 'Forbidden: organization membership required' USING ERRCODE = '42501';
+  END IF;
+  SELECT * INTO _location FROM public.inventory_locations
+  WHERE id = _inventory_location_id AND organization_id = _organization_id;
+  IF NOT FOUND OR _location.kind <> 'storage' OR NOT _location.active THEN
+    RAISE EXCEPTION 'This inventory location is not available for counting' USING ERRCODE = 'P0002';
+  END IF;
+  RETURN jsonb_build_object(
+    'location', jsonb_build_object('id', _location.id, 'name', _location.name,
+      'lastCountedAt', (SELECT max(submitted_at) FROM public.inventory_count_sessions
+                        WHERE inventory_location_id = _location.id),
+      'pendingReviewCount', (SELECT count(*) FROM public.inventory_count_line_evaluations pending
+                             WHERE pending.inventory_location_id = _location.id AND pending.outcome = 'held'
+                               AND NOT EXISTS (SELECT 1 FROM public.inventory_count_line_decisions decided
+                                               WHERE decided.evaluation_id = pending.id))),
+    'items', coalesce((
+      SELECT jsonb_agg(jsonb_build_object(
+          'inventoryItemId', countable.inventory_item_id,
+          'name', countable.item_name,
+          'sku', countable.item_sku,
+          'manufacturer', countable.item_manufacturer,
+          'unit', countable.item_unit,
+          'quantity', trim_scale(countable.quantity)::text,
+          'version', countable.version,
+          'archived', NOT countable.item_active,
+          'reviewState', review.state,
+          'underReview', coalesce(review.state = 'pending', false),
+          'reviewSince', review.since)
+        ORDER BY lower(countable.item_name), countable.inventory_item_id)
+      FROM public.inventory_countable_balances(_organization_id, _location.id) countable
+      LEFT JOIN LATERAL (
+        SELECT CASE WHEN decided.decision IS NULL THEN 'pending' ELSE 'recount_requested' END AS state,
+               coalesce(decided.decided_at, latest.created_at) AS since
+        FROM (SELECT line.id, line.created_at FROM public.inventory_count_lines line
+              WHERE line.inventory_item_id = countable.inventory_item_id
+                AND line.inventory_location_id = _location.id
+              ORDER BY line.created_at DESC, line.id DESC LIMIT 1) latest
+        JOIN public.inventory_count_line_evaluations evaluation
+          ON evaluation.count_line_id = latest.id AND evaluation.outcome = 'held'
+        LEFT JOIN public.inventory_count_line_decisions decided ON decided.count_line_id = latest.id
+        WHERE decided.decision IS NULL OR decided.decision = 'rejected'
+      ) review ON true), '[]'::jsonb)
+  );
+END;
+$function$
+;
+COMMENT ON FUNCTION public.get_inventory_count_location(uuid,uuid) IS NULL;
 
 CREATE OR REPLACE FUNCTION public.get_inventory_overview(_organization_id uuid, _attention_limit integer DEFAULT 10)
  RETURNS jsonb
@@ -1061,6 +1120,7 @@ DROP FUNCTION public.assign_inventory_location_items(uuid,uuid,uuid[]);
 DROP FUNCTION public.create_inventory_location(uuid,text,text,uuid,text,text);
 DROP FUNCTION public.get_inventory_location_home(uuid,uuid);
 DROP FUNCTION public.list_inventory_additional_stock_approvals(uuid,integer,timestamp with time zone);
+DROP FUNCTION public.list_inventory_count_gain_checks(uuid,uuid[]);
 DROP FUNCTION public.list_inventory_item_requests(uuid,text,integer,timestamp with time zone);
 DROP FUNCTION public.list_inventory_location_events(uuid,uuid,integer,timestamp with time zone);
 DROP FUNCTION public.list_inventory_location_tree(uuid,boolean);
@@ -1074,11 +1134,15 @@ DROP FUNCTION public.update_inventory_location_details(uuid,uuid,text,text,text)
 DROP FUNCTION public.inventory_assert_admin(uuid);
 DROP FUNCTION public.inventory_assert_member(uuid);
 DROP FUNCTION public.inventory_assign_location_item(uuid,uuid,uuid,text,org_role);
+DROP FUNCTION public.inventory_count_gain_recount(uuid,integer);
+DROP FUNCTION public.inventory_count_gains_moved(uuid,uuid,jsonb,boolean);
 DROP FUNCTION public.inventory_location_event(uuid,uuid,text,uuid,jsonb,org_role);
 DROP FUNCTION public.inventory_location_path(uuid,uuid);
 DROP FUNCTION public.inventory_lock_location_tree(uuid);
 DROP FUNCTION public.inventory_transfer_internal(uuid,uuid,uuid,uuid,numeric,text,text,org_role);
+DROP FUNCTION public.inventory_unassigned_left_at(uuid,uuid);
 DROP FUNCTION public.inventory_unassigned_quantity(uuid,uuid);
+DROP FUNCTION public.inventory_uncounted_receivers(uuid,uuid,uuid,timestamp with time zone);
 DROP TABLE public.inventory_item_requests;
 DROP TABLE public.inventory_location_events;
 DROP TABLE public.inventory_location_items;
@@ -1088,11 +1152,13 @@ DROP FUNCTION public.tg_guard_inventory_item_request();
 DROP FUNCTION public.tg_guard_inventory_location_event();
 DROP FUNCTION public.tg_guard_inventory_location_item();
 DROP FUNCTION public.tg_guard_inventory_location_tree();
+DROP FUNCTION public.tg_stamp_inventory_balance_decrease();
 
 DROP INDEX public.inventory_locations_sibling_name_uq;
 ALTER TABLE public.inventory_locations
   DROP COLUMN parent_id, DROP COLUMN location_type, DROP COLUMN created_by, DROP COLUMN archived_at, DROP COLUMN archived_by;
 CREATE UNIQUE INDEX inventory_locations_org_name_uq ON public.inventory_locations USING btree (organization_id, lower(btrim(name)));
+ALTER TABLE public.inventory_location_balances DROP COLUMN last_decreased_at;
 ALTER TABLE public.inventory_count_line_decisions
   DROP COLUMN unassigned_quantity, DROP COLUMN additional_stock_acknowledged;
 ALTER TABLE public.inventory_count_line_evaluations DROP CONSTRAINT inventory_count_line_evaluations_rule_u_version_check;

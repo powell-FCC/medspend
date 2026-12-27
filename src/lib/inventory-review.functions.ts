@@ -3,11 +3,13 @@ import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { assertInventoryAdmin } from "@/inventory/owner-access";
 import {
+  isGain,
   REVIEW_REASON_MAX,
   type CountDecisionResult,
   type CountReviewHistoryRow,
   type CountReviewQueue,
   type CountReviewSummary,
+  type GainCheck,
 } from "@/inventory/count-review";
 
 // Phase 7G.4 count review (owners and admins). Every call is checked here and again inside
@@ -52,7 +54,21 @@ export const listCountReviewQueueFn = createServerFn({ method: "POST" })
       _after_count_line_id: data.after?.id,
     });
     if (error) throw new Error(error.message);
-    return queue as unknown as CountReviewQueue;
+    const result = queue as unknown as CountReviewQueue;
+    const gains = result.rows.filter(isGain).map((row) => row.countLineId);
+    if (gains.length === 0) return result;
+    const { data: checks, error: checksError } = await context.supabase.rpc(
+      "list_inventory_count_gain_checks",
+      { _organization_id: data.organizationId, _count_line_ids: gains },
+    );
+    if (checksError) throw new Error(checksError.message);
+    const byLine = new Map(
+      ((checks ?? []) as unknown as GainCheck[]).map((check) => [check.countLineId, check]),
+    );
+    return {
+      ...result,
+      rows: result.rows.map((row) => ({ ...row, gainCheck: byLine.get(row.countLineId) })),
+    };
   });
 
 export const listCountReviewHistoryFn = createServerFn({ method: "POST" })

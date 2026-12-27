@@ -7,10 +7,11 @@
   - G1-D11 (Staff item request, §17.5) was approved on 2026-12-11.
   - Staff navigation was reconciled with the merged Staff Workspace v2 (§17.3).
   - Built 2026-12-26 on `feature/inventory-staff-locations-7g1`. §18 records what was built differently and the test results. Not merged, migrated to production or deployed.
+  - **Amended 2026-12-27 (G1-D9, D9-3):** the independent review of PR 36 found that a held gain could still count the same stock twice when the stock passed through another shelf. The user approved a stronger rule: any movement at the counted location, or any stock leaving Unassigned, after the count needs a recount. See §16.2, §16.3 (C3, C5, C8, C9) and §16.12.
 - **Revision:** R2 final, 2026-12-11. R1 (2026-12-10) was the read-only audit draft.
 - **Staff experience standard:** the ToteScan replacement standard (§17) governs every Staff screen in this phase.
 - **Baseline:** `powell-FCC/medspend` main `92a7784` (Admin Order Prep merge). The tree read was `2bb9e87`, which is byte-identical to `92a7784`. Production: Worker `c4200cdf`. 7G.4 (count review) and the TRUNCATE remediation are released.
-- **Authority:** `docs/inventory/phase7g0-inventory-operating-model-adr.md`, FINAL — APPROVED, R3 plus R3.1. Every departure from the ADR is listed in §0 and traced in the ADR's "Phase 7G.1 deviation record" (DV-1 to DV-12, S1–S6).
+- **Authority:** `docs/inventory/phase7g0-inventory-operating-model-adr.md`, FINAL — APPROVED, R3 plus R3.1. Every departure from the ADR is listed in §0 and traced in the ADR's "Phase 7G.1 deviation record" (DV-1 to DV-13, S1–S6).
 - **Prior art reused:**
   - 7A.1 quantity primitive and moves;
   - 7A.2 labels and counts;
@@ -40,7 +41,7 @@ The ADR's "Phase 7G.1 deviation record" (appended to `phase7g0-inventory-operati
 | **G1-D6** | **Shared routes.** Cabinet Home is `/inventory/l/$locationId`. `/inventory/l` and `/inventory/put-away` are in both route lists. QR labels: any member issues them; there is a cap of 10 active per location, checked under the location `FOR UPDATE`; issuing is non-idempotent (a token is shown once); the canonical origin is `PUBLIC_APP_ORIGIN`; status values are unchanged; revoke and replace are Admin-only. | LOCKED | Consistent (§5, §17). |
 | **G1-D7** | **No unassigning under review.** Unassign is refused while a held count line for that item and location is pending. Archive is already refused while any held line at the location is pending (the 7G.4 guard). | LOCKED | New; fills a gap. Consistent with the 7G.4 archive guard. |
 | **G1-D8** | **Legacy archive dates stay empty.** `archived_at` stays NULL for locations archived before 7G.1 and displays as "Archived (date not recorded)". | LOCKED | Minor departure from §15 step 3. |
-| **G1-D9** | **Phantom-stock guard, components C1–C6.** No count may increase stock at a storage location while the same item holds stock in Unassigned. This covers both held approvals and automatically applied small gains. The default resolution is **put away existing stock → recount → reconcile**. Approving as additional stock is the documented exception. Full design in §16; integrity verification in §16.11. | LOCKED | Amends the §10 count rules (new rule code `U`) and "Applying a held line". Consistent with §11. |
+| **G1-D9** | **Phantom-stock guard, components C1–C6.** No count may increase stock at a storage location while the same item holds stock in Unassigned. This covers both held approvals and automatically applied small gains. The default resolution is **put away existing stock → recount → reconcile**. Approving as additional stock is the documented exception. **Strengthened 2026-12-27:** once stock moved after the count (D9-3), only a recount resolves the line; no approval of any kind does. Full design in §16; integrity verification in §16.11. | LOCKED | Amends the §10 count rules (new rule code `U`) and "Applying a held line". Consistent with §11. |
 | **G1-D10** | **Rule version `count-review-v2`.** Every evaluation from the 7G.1 migration onward stores `count-review-v2`. Historical evaluations keep `count-review-v1`; they are append-only and never rewritten. The change is two string literals plus a constraint swap, proven byte-equivalent otherwise (§16.10). | LOCKED (verified safe) | Supersedes the fixed `count-review-v1` label of §10 and D-2 for new evaluations. |
 | **G1-D11** | **Staff item request.** When Staff cannot find an item, they send a "Can't find it?" request. It is scoped to the organization and linked to a location when sent from one. It creates **no** item, catalog product, stock balance, purchasing commitment or budget entry. Duplicate open requests are returned, not repeated. The original Staff text is immutable. An Admin resolves it by linking an existing item (created first, if needed, through the existing authorized flows), optionally adding it to that location, or by declining with a note. It is not a procurement path (§17.5). | LOCKED (2026-12-11) | Consistent with DV-5 (item creation stays Admin-controlled). |
 
@@ -265,7 +266,7 @@ The guard refuses UPDATE and DELETE. It makes two exceptions: org-cascade deleti
 - G1-D9/G1-D10 count-review DDL:
   - the `inventory_count_line_evaluations` CHECKs for rule codes (adds `U`) and version (`v1` or `v2`; `U` only on v2);
   - the decision columns and CHECKs (C4);
-  - two triggers (C3, C5). Full detail in §16.3 and §16.10.
+  - three triggers (C3, C4, C8) and `inventory_location_balances.last_decreased_at` (C8). Full detail in §16.3 and §16.10.
 - `inventory_item_requests` (G1-D11), as in §17.5. `inventory_location_events.event_type` gains `'item_requested'` and `'item_request_resolved'`.
 - `inventory_location_labels`:
   - **no schema change** (S6: `printed_name` is deferred);
@@ -452,7 +453,7 @@ Each writes a `product_assigned` event with `details.reason`. Re-assigning an in
 
 ### 5.7 Posted-invoice removal before 7G.R
 
-Behavior is unchanged. More put-away means more removals refused with "Move N … back to Unassigned". The Admin guidance text (UI help on the removal dialog error) says: "Don't fake moves. Wait for 7G.R, or contact support." Removals are rare. This is the accepted interim risk of ADR option B.
+Behavior is unchanged. More put-away means more removals refused with "Move N … back to Unassigned". The Admin guidance text (UI help on the removal dialog error) (added 2026-12-27 to `removePostedDocumentFn`) says: "Only move stock back if it is really there. Do not record a move just to remove this document; contact support to correct it." Removals are rare. This is the accepted interim risk of ADR option B.
 
 ---
 
@@ -861,7 +862,7 @@ Admin-role (non-owner) live smoke stays pending while production has 0 admin mem
 ### PR 7G.1c (follow-up, small)
 
 - Opening balance, idempotent Admin adjust, unit guard.
-- **G1-D9 extension:** an Admin opening balance or upward correction at a **storage** location while the item has Unassigned stock requires the same additional-stock acknowledgment (§16.7). Corrections **of Unassigned itself** are the §16.6 route B and need none.
+- **G1-D9 extension:** an Admin opening balance or upward correction at a **storage** location while the item has Unassigned stock requires the same additional-stock acknowledgment (§16.7). Corrections **of Unassigned itself** are the §16.6 route B and need none, but a correction that lowers it makes waiting gains of that item stale (D9-3).
 - Gates G1–G4 and G6–G7 for those paths, plus the double-apply regression test (same key twice → one row).
 
 ---
@@ -884,21 +885,24 @@ There are two paths to it today:
 |---|---|
 | **D9-1** | A `physical_count` adjustment with `adjustment_amount > 0` is written only if, when it is written (the item row is locked), the item's Unassigned balance is 0. The one exception is an approval recorded as additional stock: `additional_stock_acknowledged = true`, a reason of at least 10 characters, and the Unassigned quantity at decision time all stored on the decision. |
 | **D9-2** | A count line whose counted quantity exceeds the system quantity is never applied automatically while the item's Unassigned balance is > 0. It is held with rule code `U`. |
-| **D9-3** | A held gain is never approved if stock was transferred **from Unassigned** into the same item and location after that line was submitted. The counted shelf may already include that stock, so the line must be recounted. |
-| **D9-4** | Decreases and zero differences are evaluated exactly as under count-review-v1. `U` never fires for them. |
+| **D9-3** *(strengthened 2026-12-27)* | A held gain is never approved, **with or without the additional-stock acknowledgment**, if after its count was submitted (a) anything changed the item's stock at the counted location, in or out, by any means, even if the changes add up to zero; or (b) any of the item left Unassigned, by any means and to any place. The counted shelf may already include stock now recorded elsewhere, so only a recount can tell. Movements between other locations, movements of other items and deliveries into Unassigned do not make it stale. **The count begins when its page is opened:** a gain is refused at save if any of the item left Unassigned, or the counted location changed, since then. **Recounting only the counted location is not enough** when a refused gain also named other locations: the next gain held there waits until those have been counted. Limits: §16.8 item 4. |
+| **D9-4** | Decreases and zero differences are evaluated exactly as under count-review-v1. `U` and D9-3 never apply to them. |
 | **D9-5** | No G1-D9 path moves stock, writes a ledger row of its own or changes an existing row. A refusal rolls back the whole submit or decision. |
 
 ### 16.3 Components (smallest database-enforced design)
 
 | # | Component | Kind | 7G.4 impact |
 |---|---|---|---|
-| C1 | **Rule `U`** in `inventory_count_review_evaluate`: if `_gain > 0` and the item's Unassigned balance is > 0, add code `U`. Because the line then has a code, it is held (the existing `held := cardinality(codes) > 0`). The function looks the balance up itself through the org's `kind = 'unassigned'` location. | Replaces one internal function. Same signature, grants and return shape. Two added statements | `inventory_count_submit` (both submit signatures) and `preview_inventory_count` call it as before. Their logic is unchanged; only the version literal changes (§16.10) |
+| C1 | **Rule `U`** in `inventory_count_review_evaluate`: if `_gain > 0` and the item's Unassigned balance is > 0, add code `U`. Because the line then has a code, it is held (the existing `held := cardinality(codes) > 0`). The function looks the balance up itself through the org's `kind = 'unassigned'` location. | Replaces one internal function. Same signature, grants and return shape. Two added statements | `inventory_count_submit` (both submit signatures) and `preview_inventory_count` call it as before. Their count rules are unchanged; the version literal changes (§16.10) and each gains the C10 call |
 | C2 | The `inventory_count_line_evaluations.rule_codes` CHECK is swapped to allow `U`. | Constraint swap; validates existing rows (small) | Existing rows are unaffected |
-| C3 | **Ledger guard**, trigger `inventory_adjustments_unassigned_gain_guard` (function `tg_guard_inventory_count_gain`): `BEFORE INSERT ON inventory_adjustments`, only for `source_type = 'physical_count' AND adjustment_amount > 0`. If the item's Unassigned balance is > 0 and the transaction-local setting `medspend.count_additional_stock` is not `'on'`, it raises `55000`: "N <unit> of <item> are still in Unassigned. Put them away (or correct Unassigned) and recount, or approve this count as additional stock." | New trigger. Its name sorts after the existing `inventory_adjustments_default_location`, so it fires second (PostgreSQL fires same-event triggers in name order) | This is the structural backstop for D9-1, independent of C1. Normally C1 holds such lines, so the automatic path never reaches it. The approval path hits it unless acknowledged |
+| C3 | **Ledger guard**, trigger `inventory_adjustments_unassigned_gain_guard` (function `tg_guard_inventory_count_gain`): `BEFORE INSERT ON inventory_adjustments`, only for `source_type = 'physical_count' AND adjustment_amount > 0`. For an approved gain it first calls C5 and refuses with `55000` when the line is stale: "Stock of <item> moved or changed after this count, so approving it could count the same stock twice. Recount <places>; the new count replaces this one." Then, if the item's Unassigned balance is > 0 and the transaction-local setting `medspend.count_additional_stock` is not `'on'`, it raises `55000`: "N <unit> of <item> are still in Unassigned. Put them away (or correct Unassigned) and recount, or approve this count as additional stock." | New trigger. Its name sorts after the existing `inventory_adjustments_default_location`, so it fires second (PostgreSQL fires same-event triggers in name order) | This is the structural backstop for D9-1 and D9-3, for whichever function writes the row, independent of C1. Normally C1 holds such lines, so the automatic path never reaches it. The approval path hits it unless acknowledged |
 | C4 | **Decision fields:** `inventory_count_line_decisions` gains `unassigned_quantity numeric NULL` and `additional_stock_acknowledged boolean NOT NULL DEFAULT false`, plus two CHECKs: (1) `NOT additional_stock_acknowledged OR (decision = 'approved' AND applied_delta > 0 AND char_length(btrim(coalesce(reason,''))) >= 10)`; (2) `decision <> 'approved' OR applied_delta <= 0 OR unassigned_quantity IS NOT NULL`, added **`NOT VALID`**. It binds every new gain approval to record the Unassigned quantity without asserting anything about pre-7G.1 rows. | `ADD COLUMN` with a constant default: no rewrite and no UPDATE, so the append-only guard does not fire | Old rows: `NULL` / `false` |
-| C5 | **Decision trigger** `inventory_count_line_decisions_unassigned_gain` (function `tg_check_inventory_count_gain_decision`): `BEFORE INSERT ON inventory_count_line_decisions` when `decision = 'approved' AND applied_delta > 0`. (a) D9-3: refuse with `55000` "Stock was put away at <location> after this count. Reject it or let a recount replace it." if any `inventory_transfers` row for the item has `to = line location`, `from = the org's Unassigned` and `created_at > evaluation.submitted_at`. (b) Set `NEW.unassigned_quantity` to the current Unassigned balance. (c) Set `NEW.additional_stock_acknowledged = (setting = 'on' AND unassigned > 0)`. | New trigger. Its name sorts after the existing `inventory_count_line_decisions_check`, so the 7G.4 shape checks run first | `decide_inventory_count_lines` body unchanged |
+| C5 | **Recount check** `inventory_count_gain_recount(count_line_id, own_changes)`, internal. NULL while the gain is current; otherwise the places to recount. Stale when (a) the balance version at the counted location is not the one the count left (`observed_version + 1`, plus the steps the calling approval itself made), or (b) the item's Unassigned `last_decreased_at` (C8) is at or after the evaluation's `submitted_at`. The places are the counted location, then every storage location the stock can have reached since: from Unassigned, from the counted location, by a correction, or onward from such a place. Stock moved on out of a place that was counted meanwhile is not followed, unless that count found less and the loss was not approved. Places that hold none, or were counted since, are left out (`inventory_uncounted_receivers`); a move between two unrelated locations names neither. A current gain is still refused while such places remain from an earlier **unresolved** gain at this location whose stock had left Unassigned. Unresolved: in the last 30 days, not approved, and no later count here without a gain: "Stock of <item> moved after an earlier count here … Recount <places> first." | New function. It names no other function and no transfer source: only item, place, version and time | The decision trigger `inventory_count_line_decisions_unassigned_gain` (function `tg_check_inventory_count_gain_decision`) now only records the C4 fields; `decide_inventory_count_lines` body unchanged |
 | C6 | **Admin RPC** `approve_inventory_count_lines_as_additional(org, count_line_ids, reason, exceptional, request_key, expected_versions)`, `is_org_admin`, plus the Admin read `list_inventory_additional_stock_approvals(org, limit ≤ 50, before)` (item, location path, applied delta, Unassigned quantity, reason, approver, time). The 7G.4 history read stays unchanged. It requires a reason of at least 10 characters, sets `medspend.count_additional_stock = 'on'` for the transaction only, calls `decide_inventory_count_lines(org, ids, 'approve', reason, exceptional, 'additional:' || request_key, expected_versions)`, then resets the setting. | New RPC | Every 7G.4 approval rule is inherited unchanged: a different Admin must approve, the single-Admin flagged exception, expected versions, "Recount needed", all-or-nothing, idempotent replay. The `additional:` key prefix keeps its replays apart from plain approvals |
-| C7 | `inventory_transfer_internal` stamps `created_at = clock_timestamp()` (§5.2). | Part of the 7G.1 extraction | Makes C5(a)'s time comparison follow lock order |
+| C7 | `inventory_transfer_internal` stamps `created_at = clock_timestamp()` (§5.2). | Part of the 7G.1 extraction | Transfer times follow lock order. D9-3 no longer depends on them, except to name the other places to recount |
+| C8 | **When Unassigned went down.** `inventory_location_balances.last_decreased_at timestamptz NULL`, set to `clock_timestamp()` by the trigger `inventory_location_balances_stamp_decrease` whenever a balance goes down. | New column and `BEFORE UPDATE` trigger on the one table every stock change goes through | Read from the balance, not from history, because removing a posted invoice deletes its receipt rows and leaves nothing to find. For Unassigned rows of items that already have a gain waiting, the migration sets a day after `updated_at` (at most now), because the true time was not recorded and `updated_at` is a transaction's start: at worst one extra recount |
+| C9 | **Admin read** `list_inventory_count_gain_checks(org, count_line_ids ≤ 200)`: for each waiting gain, the Unassigned quantity, the places to recount, and whether this location is one of them. | New read | The review screen says before the click what the database would refuse |
+| C10 | **Check at save** `inventory_count_gains_moved(org, location, lines, refuse)`, internal. The count page returns `unassignedLeftAt` per item (C8's time for Unassigned, as text) and the count sends it back as `observedUnassignedLeftAt`. A line with a gain whose value is out of date is refused with `55000`, "Inventory changed while you were counting …", and nothing is saved. | One added field in `get_inventory_count_location`; one added call in `inventory_count_submit`, right after its version check, and in `preview_inventory_count` (reports `stale`). Each is made by an asserted single insertion into the deployed definition | A page without the field (the older application) is refused a gain only when stock left Unassigned within 24 hours, after the counted location's own last change, and not in the same transaction. Replays return the saved result before this check |
 
 **Why the setting cannot be forged:** PostgREST exposes only `public` functions, and `set_config` is not one of them. No public RPC sets `medspend.count_additional_stock` except C6. This is the same trust model as `medspend.inventory_sync` (7A.1).
 
@@ -908,15 +912,15 @@ No new lock is acquired. Every G1-D9 check reads under locks the 7G.4 and 7A.1 p
 
 | Path | Locks already held when the check runs | Check |
 |---|---|---|
-| Count submit | Every counted item `FOR UPDATE` (id order), then the location `FOR UPDATE` | C1 reads the Unassigned balance per line; C3 if a gain is applied |
-| Approval (`decide…` or C6) | Items `FOR UPDATE`, locations `FOR UPDATE`, memberships `FOR SHARE` | C3 on the adjustment insert, then C5 on the decision insert |
+| Count submit | Every counted item `FOR UPDATE` (id order), then the location `FOR UPDATE` | C10, then C1 reads the Unassigned balance per line; C3 if a gain is applied |
+| Approval (`decide…` or C6) | Items `FOR UPDATE`, locations `FOR UPDATE`, memberships `FOR SHARE` | C3 (which asks C5 first) on the adjustment insert, then the C4 fields on the decision insert |
 | Invoice posting into Unassigned | The item `FOR UPDATE` (primitive) | — |
 | Put-away / Admin move | Item `FOR UPDATE` → locations `FOR SHARE` → balances | — |
 
 Every writer that can change an item's Unassigned balance (posting, put-away, move, owner adjust, invoice removal) holds that item's row lock. So, for the same item:
 - the check and the competing write are serialized;
 - the Unassigned value read is the committed truth at that point in lock order;
-- C5's `created_at` comparison is consistent, because both timestamps are `clock_timestamp()` taken under the item lock (C7).
+- C5's comparison is consistent, because the submission time and the decrease time are both `clock_timestamp()` taken under the item lock (C8), and balance versions change only under it.
 
 No new lock edges means no new deadlock cycles.
 
@@ -930,11 +934,17 @@ No new lock edges means no new deadlock cycles.
 | Count, gain of 1–2 | > 0 | **Held, `U`** |
 | Count, gain ≥ 3 or from 0 | > 0 | Held, `G`/`O`/`CG` **plus `U`** |
 | Count, gain ≥ 3 or from 0 | 0 | Held, `G`/`O`/`CG` (unchanged) |
-| Approve a held gain, plain | 0 at decision, no put-away into here after submission | Applied (unchanged) |
+| Approve a held gain, plain | 0 at decision, nothing moved since (D9-3) | Applied (unchanged) |
 | Approve a held gain, plain | > 0 at decision | **Refused (C3)**; nothing written |
-| Approve as additional (C6) | > 0 at decision | Applied; decision records the acknowledgment, reason and Unassigned quantity |
-| Approve, either way | stock put away from Unassigned into here after submission | **Refused (C5a)**; recount |
-| Bulk approval containing one blocked line | — | Whole batch refused (7G.4 all-or-nothing); the error names the item. The review UI marks blocked lines and leaves them out of "Approve all" |
+| Approve as additional (C6) | > 0 at decision, nothing moved since (D9-3) | Applied; decision records the acknowledgment, reason and Unassigned quantity |
+| Approve, either way | any of the item left Unassigned after submission: put away here or anywhere else, moved, corrected down, or its invoice removed | **Refused (C5b)**; recount |
+| Approve, either way | the item's stock at the counted location changed after submission, in or out | **Refused (C5a)**; recount |
+| Approve a held gain | the item moved only between other locations, or another item moved | Not affected |
+| Approve a held gain | a delivery came into Unassigned after submission | Plain refused (C3); additional stock possible |
+| Bulk approval containing one blocked line | — | Whole batch refused (7G.4 all-or-nothing); the error names the item. The review UI says why each blocked line is blocked and leaves it out of "Approve selected" |
+| Save a gain | any of the item left Unassigned after the page was opened | **Refused (C10)**; reload and count again |
+| Save a loss or an unchanged count | the same | Saved |
+| Approve a second gain here | the first one's refusal also named another location, not counted since | **Refused (C5)** until that location is counted |
 | Reject a held gain | any | Unchanged: no stock change, recount requested |
 | Recount after a put-away | — | Supersedes the pending line (unchanged); evaluated afresh |
 
@@ -942,13 +952,13 @@ The **pre-7G.4 four-argument submit** refuses a whole count that would hold any 
 
 ### 16.6 Admin resolution workflow
 
-The review queue shows, for each gain line: Unassigned on hand, the `U` label "N still in Unassigned. Check that this is not the same stock", and three actions.
+The review queue shows, for each gain line: Unassigned on hand, the notice "N still in Unassigned. Check that this is not the same stock" (whichever rule held the line), and three actions. When the line is stale (D9-3) it shows the places to recount instead, and neither approval is offered.
 
 | Route | When | Steps | Ledger effect |
 |---|---|---|---|
 | **A. Put away, then recount** (default) | The counted stock is, or may be, the Unassigned stock | 1. Staff or Admin **put away** the Unassigned quantity into the cabinet (or wherever it really is). 2. Staff **recount** the cabinet; the recount supersedes the held line. No Admin decision is needed. Alternatively an Admin **rejects** the line first ("recount requested") | One `put_away` transfer (total unchanged). The recount writes the normal `physical_count` row (usually a difference of 0) |
-| **B. Correct Unassigned, then approve** | Unassigned is wrong: an invoice for goods never received, or unit residue (2 BX recorded, rolls on the shelf) | 1. Owner corrects Unassigned with the existing location adjustment (reason Correction); in 7G.1c an Admin can, idempotently. 2. Approve the held line normally (Unassigned is now 0) | One correction adjustment at Unassigned, then the approved `physical_count` row |
-| **C. Approve as additional stock** | The Unassigned stock is real and elsewhere, and this cabinet's gain is genuinely different stock | Another Admin (or the single-Admin flagged exception) uses **Approve as additional stock**, with a reason of at least 10 characters | The approved `physical_count` row. The decision stores `additional_stock_acknowledged`, the reason and the Unassigned quantity. The review history lists these approvals |
+| **B. Correct Unassigned, then recount** *(amended 2026-12-27)* | Unassigned is wrong: an invoice for goods never received, or unit residue (2 BX recorded, rolls on the shelf) | 1. Owner corrects Unassigned with the existing location adjustment (reason Correction); in 7G.1c an Admin can, idempotently. 2. **Recount.** The correction took stock out of Unassigned after the count, so the held line can no longer be approved: a correction down plus an increase elsewhere is another way to move stock. The new count is evaluated without `U` and approved as usual | One correction adjustment at Unassigned, then the `physical_count` row of the recount |
+| **C. Approve as additional stock** | The Unassigned stock is real and elsewhere, nothing moved since the count, and this cabinet's gain is genuinely different stock. It answers "is this the same stock?"; it never makes a stale count current | Another Admin (or the single-Admin flagged exception) uses **Approve as additional stock**, with a reason of at least 10 characters | The approved `physical_count` row. The decision stores `additional_stock_acknowledged`, the reason and the Unassigned quantity. The review history lists these approvals |
 
 None of the routes moves stock because of a count: a put-away is always a separate, explicit act (requirement: "no automatic movement from a count alone"). Each route writes exactly the rows its acts imply, so there are no duplicate ledger entries.
 
@@ -973,11 +983,15 @@ None of the routes moves stock because of a count: a put-away is always a separa
 1. **Rule-version label: resolved as `count-review-v2`** (G1-D10, §16.10).
 2. **More held lines while Unassigned is non-empty.** Every gain of that item is held, even +1. That is the point, but it means put-away hygiene matters, and leftover unit residue in Unassigned holds gains until corrected (route B). At FCC the only Admin is the Owner, who can correct today; 7G.1c makes Admin corrections idempotent. 7G.1c should follow 7G.1 closely.
 3. **Additional-stock approval is a deliberate override.** It is controlled by the 7G.4 different-Admin rule, a mandatory reason, the recorded Unassigned quantity and a visible history. It is not silent.
-4. **Out of scope:** mislocated stock between two storage locations. That is not Unassigned duplication, and the count rules govern it (residual: just under 3 per 30 days per item and location).
+4. **Stock recorded on the wrong shelf.** The system cannot know that stock put away on paper to shelf B is really on shelf A. D9-3 refuses the old count, names both shelves, and refuses a second gain at A until B is counted too (suite, X3 and X4). What remains:
+   - **Small gains.** +1 or +2 at A is applied without review once Unassigned is empty, as under 7G.4 (just under 3 per 30 days per item and location), also when an earlier gain here was refused.
+   - **Moved before the page was opened, or a refused save.** Stock put on paper on B before A's page was opened looks like any other gain at A: held from +3, and approved or not by an admin. The same holds after a save was refused (C10): it stores nothing, so the reloaded count is a first count.
+   - **B counted, its loss still waiting.** Once B is counted, A's gain can be approved. The total is too high until B's loss is approved as well.
+   - **Saved unchanged.** A count of A that leaves the item at the recorded number resolves the earlier gain. The form starts at that number, so someone counting other items can save it without checking this one.
 5. **Manual adjustments.** Owner/Admin manual increases at a storage location are explicit, reasoned acts, not count reconciliations. In 7G.1c they adopt the same acknowledgment when Unassigned > 0.
 6. **Preview is advisory.** A delivery posted between preview and submit can add `U` at submit. The submit result reports the held lines, as for any hold.
 
-**Was a material rewrite needed?** No. Automatic gains are covered by amending the one internal rule function (C1) that both count paths already call. Submit and preview change only their version literal (§16.10). The decision and review bodies stay as released.
+**Was a material rewrite needed?** No. Automatic gains are covered by amending the one internal rule function (C1) that both count paths already call. Submit and preview change only their version literal (§16.10) and gain the C10 call. The decision and review bodies stay as released.
 
 ### 16.9 Tests (disposable DB plus PostgREST and two-session races)
 
@@ -988,11 +1002,16 @@ None of the routes moves stock because of a count: a put-away is always a separa
   - the 4-arg submit refuses with the refresh message.
 - **Held approvals:**
   - plain approval refused while Unassigned > 0, with nothing written (balances, ledger and decisions hashes identical);
-  - approved after route A (put-away + recount supersedes) and after route B (correction);
+  - approved after route A (put-away + recount supersedes) and after route B (correction, then a recount);
   - route C records the acknowledgment, reason and Unassigned quantity;
   - C6 with reason < 10 refused; C6 by Staff refused; C6 on own line refused unless single-Admin exceptional;
   - C6 replay with the same key returns the same result; key namespaces stay separate from plain decide.
-- **D9-3:** put-away from Unassigned into the location after submission → approval refused, even with the acknowledgment; put-away before submission → not affected.
+- **D9-3 (section 13 of the suite).** After every scenario the test checks the counted shelf, the other shelf, Unassigned and the organization total; a refused approval, plain or additional, writes nothing.
+  - The three reviewed exploits: Unassigned → B → A by Staff removing B; Unassigned → B, then an admin move to A; Unassigned → B, where it stays.
+  - Also: straight to A; a longer way round with some left behind; part of Unassigned only; stock leaving A, and leaving and coming back; the same by corrections; an invoice removal, which leaves no history rows.
+  - Recounting only A: refused until B is counted, however many counts came between; an approved gain or a matching recount closes the matter, and moves between unrelated shelves do not count (X4, OK7–OK9).
+  - Stock leaving Unassigned while the page is open: +2 and +3 gains refused, also when it came back; losses, unchanged counts and replays saved; a delivery in that time only adds `U`.
+  - Not affected: put away before the count (here and elsewhere); other items; other shelves; losses; unchanged counts; genuinely additional stock with nothing moved; a later delivery.
 - **Bulk approvals:** a batch with one blocked line → whole batch refused, zero rows; the same batch without it → applied.
 - **R3.1:**
   - `U`-held gains never enter `prior_gain`;
@@ -1003,10 +1022,14 @@ None of the routes moves stock because of a count: a put-away is always a separa
 - **Races (two sessions):**
   - submit with a +1 gain vs invoice posting into Unassigned → either posting first (held `U`) or count first (auto-applied, then posting), never auto-applied after Unassigned became positive;
   - approval vs put-away into the same location → serialized, with C5 refusing when the put-away wins;
+  - approval (plain and additional) vs put-away elsewhere, an admin move to the shelf, removal of another shelf, and a correction of Unassigned → refused when the movement wins;
+  - a correction whose transaction began before the count and waited for it → still counts as later;
+  - saving a count vs a put-away elsewhere made after its page was opened → refused;
+  - the same movements by corrections, where the shelf that went up is named and must be counted first;
   - approval vs invoice posting → serialized, with C3 refusing when posting wins;
   - 20 concurrent C6 calls on one line → one decision;
   - no deadlock with counts or transfers.
-- **Mutants:** remove C1, C3, C5a or the C4 CHECK, one at a time. Each must be caught.
+- **Mutants:** remove C1, C3, each half of C5, C8 or the C4 CHECK, one at a time; search only transfers; compare quantities instead of versions; skip C5 for additional stock; forget earlier counts; skip C10, or apply it to losses or deliveries. Each must be caught.
 - **Rule version (G1-D10):**
   - every new evaluation stores `count-review-v2`;
   - a pre-migration v1 row is unchanged after the migration;
@@ -1047,15 +1070,44 @@ Security, `search_path`, owner and grants are asserted unchanged. No reconciliat
 
 | Requirement | Finding | Evidence |
 |---|---|---|
-| **Rule U and the guard cover every automatic and reviewed gain** | Only two code paths write `physical_count` adjustments: the auto path of `inventory_count_submit` (7G.4 :639) and the approval path of `decide_inventory_count_lines` (7G.4 :1721). The 7A.2 four-argument submit was replaced by a 7G.4 wrapper (:663). C1 holds automatic gains at evaluation. C3 refuses **every** positive `physical_count` insert while Unassigned > 0 without the flag, whichever function writes it, including future ones. C5 covers reviewed gains after a put-away | grep of every `INSERT INTO public.inventory_adjustments` with `physical_count` |
-| **Ordinary put-away is not blocked** | Put-away, Admin move and archive resolution write `inventory_transfers` and balances only (I2), never `inventory_adjustments`, so C3 never fires. C5 runs only on decisions. Invoice posting (`invoice`) and owner corrections (`manual`) are outside C3's filter. A put-away into a location with a pending line succeeds; that line then needs a recount (intended) | §5.2, C3 filter |
-| **The additional-stock exception cannot be forged** | (1) Only C6 sets `medspend.count_additional_stock`, and only for its own transaction (`set_config(…, true)`), so it vanishes on commit or error. (2) PostgREST exposes only `public` functions; `pg_catalog.set_config` is not callable. Every existing `set_config` call in the migrations uses a literal name, so none sets a caller-chosen setting. (3) Direct writes are impossible: `INSERT` on `inventory_adjustments` is revoked from `anon` and `authenticated` (7A.1 :177); evaluations and decisions have no client grants (7G.4 :245–247); balances and transfers are `SELECT`-only (7A.1 :160–164); TRUNCATE is revoked (20261210). (4) C6 requires `is_org_admin`; Staff and old clients cannot reach it. (5) The decision's acknowledgment is **computed by C5** from the flag and the live Unassigned balance, never taken from client input | grants and `set_config` audit |
+| **Rule U and the guard cover every automatic and reviewed gain** | Only two code paths write `physical_count` adjustments: the auto path of `inventory_count_submit` (7G.4 :639) and the approval path of `decide_inventory_count_lines` (7G.4 :1721). The 7A.2 four-argument submit was replaced by a 7G.4 wrapper (:663). C1 holds automatic gains at evaluation. C3 refuses **every** positive `physical_count` insert while Unassigned > 0 without the flag, whichever function writes it, including future ones. C3 also asks C5, so no positive `physical_count` row is written from a stale line, whichever function writes it | grep of every `INSERT INTO public.inventory_adjustments` with `physical_count` |
+| **Ordinary put-away is not blocked** | Put-away, Admin move and archive resolution write `inventory_transfers` and balances only (I2), never `inventory_adjustments`, so C3 never fires. C5 runs only when a held gain is approved. Invoice posting (`invoice`) and owner corrections (`manual`) are outside C3's filter. A put-away into a location with a pending line succeeds; that line then needs a recount (intended) | §5.2, C3 filter |
+| **The additional-stock exception cannot be forged** | (1) Only C6 sets `medspend.count_additional_stock`, and only for its own transaction (`set_config(…, true)`), so it vanishes on commit or error. (2) PostgREST exposes only `public` functions; `pg_catalog.set_config` is not callable. Every existing `set_config` call in the migrations uses a literal name, so none sets a caller-chosen setting. (3) Direct writes are impossible: `INSERT` on `inventory_adjustments` is revoked from `anon` and `authenticated` (7A.1 :177); evaluations and decisions have no client grants (7G.4 :245–247); balances and transfers are `SELECT`-only (7A.1 :160–164); TRUNCATE is revoked (20261210). (4) C6 requires `is_org_admin`; Staff and old clients cannot reach it. (5) The decision's acknowledgment is **computed by the decision trigger** from the flag and the live Unassigned balance, never taken from client input | grants and `set_config` audit |
 | **Evidence is durable and auditable** | `reason`, `unassigned_quantity` and `additional_stock_acknowledged` are stored on `inventory_count_line_decisions`, which is append-only (7G.4 guard refuses UPDATE/DELETE). The C4 CHECKs bind acknowledgment to an approval with a positive delta and a reason of at least 10 characters, and require the quantity on every new gain approval. The C6 read lists these approvals | C4, 7G.4 guard |
-| **Bulk approvals cannot bypass blocked lines** | `decide…` runs one transaction over the whole id list. Any C3 or C5 refusal raises and rolls back every line (the 7G.4 batch-atomicity behavior, section 12 of its suite). C6 passes the same list, so the acknowledgment applies only to lines blocked by Unassigned and never overrides C5 | 7G.4 batch test |
-| **No duplication under concurrency** | Every writer of an item's Unassigned balance (posting, put-away, move, owner adjust, invoice removal) and both count paths take the item row lock first. Under READ COMMITTED each later statement sees what committed before the lock was granted, so C1, C3 and C5 read the true Unassigned balance and transfer history. Example: a delivery posted while a +5 gain waits for review makes the approval refuse, because the counted units may be that delivery | §16.4 |
+| **Bulk approvals cannot bypass blocked lines** | `decide…` runs one transaction over the whole id list. Any C3 refusal (C5 included) raises and rolls back every line (the 7G.4 batch-atomicity behavior, section 12 of its suite). C6 passes the same list, so the acknowledgment applies only to lines blocked by Unassigned and never overrides C5 | 7G.4 batch test |
+| **No duplication under concurrency** | Every writer of an item's Unassigned balance (posting, put-away, move, owner adjust, invoice removal) and both count paths take the item row lock first. Under READ COMMITTED each later statement sees what committed before the lock was granted, so C1, C3 and C5 read the true balances, versions and decrease times. Example: a delivery posted while a +5 gain waits for review makes the approval refuse, because the counted units may be that delivery | §16.4 |
 | **Atomic failures** | Every check raises inside the calling function's transaction; no G1-D9 path commits partially. Tests compare full state hashes before and after each refusal | §16.9 |
 | **Old clients** | The pre-7G.4 four-argument submit refuses counts that would be held, as today. The deployed 7G.4 app shows `U` as the raw code and the old rule-set sentence. No old RPC can express or set an acknowledgment | §11, §16.7 |
 | **7G.4/R3.1 cumulative protections** | Unchanged. `U`-held lines never enter sums; approvals restart only their own direction; rejection and supersession restart nothing; sums ignore the version | §16.7, §16.10 |
+
+### 16.12 Amendment of 2026-12-27: indirect movements
+
+**Finding (independent review of PR 36, F1).** C5 looked for one thing: a transfer from Unassigned straight to the counted shelf. With 8 real units (5 recorded on A, 3 in Unassigned, all on A, counted 8 and held), each of these got past it, and the old +3 was added to a balance that already had it:
+
+| Path after the count | Before | After |
+|---|---|---|
+| Unassigned → B, then Staff remove B into A | approved; total 11 | refused; total 8 |
+| Unassigned → B, then an admin moves B → A | approved; total 11 | refused; total 8 |
+| Unassigned → B, where it stays | approved; total 11 | refused; total 8 |
+
+**Cause.** The check followed one route in the history instead of asking whether the count was still current, while the approval adds the counted difference to today's balance.
+
+**Rule approved by the user:** D9-3 as now written. Every stock change goes through `inventory_apply_balance_delta`, which locks the item and raises the balance version by one, so the version answers (a) and the decrease time answers (b) for every present and future path. Rule `U`, `count-review-v2`, the 7G.4 rules and R3.1 are unchanged: an approved gain still adds the counted difference, but only to the balance the count itself left.
+
+**Second review (same day).** An independent review of this amendment confirmed the three paths closed and found four gaps, all fixed here:
+
+| Finding | Fix |
+|---|---|
+| Stock that left Unassigned after the count page was opened but before the save was not noticed. Total 11 again, and a +2 needed no approval at all | C10: checked at save |
+| After "Recount A and B", counting only A gave a new gain that could be approved | C5 remembers the earlier gain and waits for B |
+| The migration's backfill used a transaction's start time and could miss a move that overlapped a waiting count | A one-day margin (C8) |
+| The message did not name a shelf that went up by a correction | Corrections count as arrivals (C5) |
+
+Its confirmation of those fixes approved them and found that C5's memory was too wide: moves between unrelated shelves, or a gain already resolved by a matching recount, could block a legitimate gain. C5 now follows only stock that can have come from Unassigned or the counted shelf, and forgets a gain once a later count resolved it. The last confirmation found that this stopped too early at a shelf counted as empty whose loss was still open; that is fixed and tested (X10). It also measured one check at 10 ms for 200 moves of one item since the count and 2 s for 3,000, far above real use.
+
+The random concurrent test also showed a deadlock between saving a keep at least / fill up to setting and turning one on. It dates from 7D: `set_inventory_replenishment_rule_enabled` locked the rule before the item. PostgreSQL cancels one of the two, so no data was at risk. 7G.1 opens this function to Staff, so it now locks the item first.
+
+**Cost.** More recounts: any put-away of an item, anywhere, makes its waiting gains stale and its open count pages out of date for a gain. Route B ends in a recount.
 
 ## 17. Staff experience: the ToteScan replacement standard
 
@@ -1265,7 +1317,7 @@ The migration is `20261214120000_phase7g1_staff_locations.sql`; the release proc
 | Confirmations | Shown in the page, not as a toast | A toast covered the action bar on small phones |
 | Cabinet Home, for admins | "Open admin details" in the ⋯ menu | Shortest way to replace labels or move stock |
 | Removing an item that has keep at least / fill up to on | Staff are told to turn the setting off first | The database message says to ask an admin, but Staff may turn it off themselves (§4.1) |
-| Held gain that may be a delivery | "Request recount" is the main button; "Approve" is secondary | A plain approval is refused while the stock is in Unassigned |
+| Held gain that may be a delivery, or whose stock moved | "Request recount" is the main button; "Approve" is disabled | The database refuses it |
 
 ### 18.2 Known limits
 
@@ -1274,7 +1326,8 @@ The migration is `20261214120000_phase7g1_staff_locations.sql`; the release proc
   - Showing it unmarked is a minor usability defect: an admin cannot tell "kept here, none left" from "no longer kept here". `list_inventory_workspace_location_stock` (7B.1) does not return the assignment.
   - Recommended follow-up: return the assignment and hide or label those rows. It is not part of this migration.
 - Staff Home, which this phase did not restyle, has two small grey texts and one link below the AA contrast target.
-- UA-11 (speed on a real phone) and UA-12 (first use without help) can only be checked live. Camera scanning was not exercised in the harness; the label route behind it was.
+- UA-11 (speed on a real phone) and UA-12 (first use without help) can only be checked live. Camera scanning and printing labels from a phone were not exercised; the label route and the print sheet behind them were.
+- A Cloudflare preview of a branch uses the production database, and its address is public. The database still checks every caller, and until the migration runs the new screens cannot load there. Changing this is a setting of the hosting project, not of this branch.
 
 ### 18.3 Staff standard, measured (gate G5)
 
@@ -1294,34 +1347,41 @@ UA-7 (vocabulary and no commercial data) and UA-8 (quantity, unit and place on e
 
 ### 18.4 Test results
 
-Run on 2026-12-26 on disposable local databases. "Main" is `4ebd998`.
+Run on 2026-12-27 after the amendment in §16.12, on disposable local databases. "Main" is `4ebd998`.
+
+**Environment.** Docker did not respond, so these runs used a local PostgreSQL 18 with a small stand-in for PostgREST. Production is PostgreSQL 17. The generated release files do not change between the two: every row this amendment did not touch came out as it had on PostgreSQL 17. The suites should be repeated once on the PostgreSQL 17 image and the real PostgREST before the production migration.
 
 | Check | Result |
 |---|---|
-| 7G.1 behavior suite | pass |
-| 7G.1 concurrency, including the deadlock scenario | 21 of 21 scenarios |
-| 7G.1 mutation check | 50 of 50 caught |
-| 7G.1 release check: precheck, induced failure, migration, postcheck, rollback to a byte-identical precheck, re-apply, the deployed application's calls | pass |
-| Release files regenerated from the two schemas | identical |
-| 7G.1 PostgREST integration (owner, admin, staff, other organization, removed member, non-member, anon) | 11 of 11 |
-| 7G.4 concurrency on the 7G.1 schema | 9 scenarios, 13 cases, pass |
-| 7G.4 mutation check on the 7G.1 definitions | 57 of 60 caught by assertions, 3 by constraints, as at its release |
-| 7A.1 old-application compatibility (schemas up to 7A.2; it does not apply 7G.1) | 7 of 7 on each of 3 schemas |
-| All SQL suites | 44 of 46. The two failures, `phase5a5_…` and `phase5a8b_…`, fail identically on main (43 of 45) |
-| `npm test` | 1151 tests: 975 pass, 16 fail, 160 skipped. Main: 1104 tests, the same 16 fail |
+| 7G.1 behavior suite, with the three exploits, their variants and the controls (§16.9) | pass; it fails on the migration as first reviewed |
+| 7G.1 concurrency | 31 of 31 scenarios (10 new) |
+| 7G.1 mutation check | 77 of 77 caught |
+| Random concurrent use (8 connections, all roles, about 103,000 transactions, with count pages left open while stock moves), then stock, ledger, count and approval checks | 0 violations, no deadlock. A similar run on the migration as first reviewed approved 187 gains after stock had left Unassigned |
+| 7G.1 release check: precheck, induced failure, migration, postcheck, rollback to a byte-identical precheck, re-apply, the deployed application's calls, gains already waiting | pass |
+| 7G.4 behavior, concurrency and mutation check on the 7G.1 schema | pass; 13 cases; 57 of 60 caught by assertions, 3 by constraints, as at its release |
+| All SQL suites | 41 of 46. `phase5a5_…` and `phase5a8b_…` fail identically on main. `admin_order_prep…`, `phase7b5_…` and `phase7f1a_…` fail only on PostgreSQL 18 (its wording of foreign-key errors and its listing of NOT NULL constraints) |
+| `npm test` | 1156 tests: 979 pass, 16 fail, 161 skipped. Main fails the same 16 |
 | Type check, build | pass |
-| Lint | no new errors in hand-written files; 6 new `react-refresh` warnings; the generated `types.ts` has more formatting errors because it is longer |
 
-The 16 failures are all Henry Schein catalog tests that read untracked files in `inputs/` and `outputs/`. With those files present, all 47 Henry Schein tests pass, on main and on this branch. Without them, 31 of the 47 never run.
+The 16 failures are all Henry Schein catalog tests that read untracked files in `inputs/` and `outputs/`. With those files present they pass, on main and on this branch.
 
-### 18.5 Earlier integration suites: not finished
+### 18.5 Integration suites
 
-`npm test` skips the integration suites; each has its own script. The earlier phases' suites were being run against the 7G.1 schema when the machine ran out of disk space.
+`npm test` skips these; each has its own script. All were run against the 7G.1 schema.
 
-- Passed: invoice review (14), 5A.10 (6), 6C.3 (13), 7B.4 (5), 7B.5 (8), 7C receiving (5).
-- **7B.1: 14 pass, 1 fails.** "admins cannot change inventory through any path the workspace reaches" expects an admin's `create_inventory_location` to be refused. 7G.1 allows it on purpose; the test must be updated.
-- **6C.4: 14 pass, 1 fails.** It deletes a posted invoice directly, which the 7E migration refuses ("Posted documents must be removed with a recorded reason"). This looks older than 7G.1, but has not been confirmed on main.
-- Interrupted, no result: 6B.1, 7B.2, 7B.3, 7C.0, 7E.
-- Not started: 7A.2, 7D, 7G.4.
+| Suite | Result |
+|---|---|
+| 7G.1, including the three exploits through the application's own server functions | 12 of 12 |
+| 7G.4; 7A.2; 7B.1; 7D | 7 of 7; 7 of 7; 15 of 15; 6 of 6 |
+| Invoice review; 5A.10; 6B.1; 6C.3 | 14 of 14; 6 of 6; 4 of 4; 13 of 13 |
+| 7B.2; 7B.3; 7B.4; 7B.5; 7C.0; 7C receiving | 9 of 9; 8 of 8; 5 of 5; 8 of 8; 9 of 9; 5 of 5 |
+| 6C.4 | 14 of 15. It deletes a posted invoice directly, which the 7E migration refuses. Main fails it too |
+| 7E | 3 of 4. The summary at 250,000 lines misses its 500 ms budget on this stand-in. Main misses it too; the figures reconcile |
 
-These must be finished before the release.
+Expectations changed because 7G.1 changed the rule, not to obtain a pass:
+
+- **7A.2 (SQL suite):** the exact list of fields on the count page gains `unassignedLeftAt` (C10).
+- **7A.2:** any member may issue a label, so the refusals are now checked with an outsider and another organization's owner. A scanned label also returns the location's path.
+- **7B.1:** an admin may now manage locations, labels and moves. The test keeps what is still refused: adjusting quantities, and items and categories. It still checks that nothing changed.
+- **7D:** an admin may now set keep at least / fill up to, and move stock. The refusals are checked with another organization's owner and with Staff. The fixture lists its items at their locations, as the migration does. The timestamp check accepts fewer than six decimals.
+

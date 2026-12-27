@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import {
   additionalStockPlan,
+  approvalBlock,
   mayBeUnassignedStock,
   reviewErrorKind,
   staffCountReason,
@@ -192,7 +193,7 @@ writeFileSync(
   export * from "@/components/cabinets/item-forms";
   export * from "@/components/cabinets/location-forms";
   export { ItemRequestsView, ResolveRequestForm } from "@/components/inventory/workspace/ItemRequestsTab";
-  export { QueueCard, UnassignedNotice } from "@/components/inventory/workspace/CountReviewTab";
+  export { GainNotice, QueueCard } from "@/components/inventory/workspace/CountReviewTab";
 `,
 );
 const bundlePath = join(cacheDir, "bundle.cjs");
@@ -685,6 +686,16 @@ test("taking an item off the list is refused while there is stock or a keep-at-l
 
 // ---- Admin ---------------------------------------------------------------------------------
 
+const check = (
+  unassignedQuantity: string,
+  recountPlaces: string | null = null,
+  recountHere = recountPlaces !== null,
+) => ({
+  countLineId: "line",
+  unassignedQuantity,
+  recountPlaces,
+  recountHere,
+});
 const queueRow = (overrides: Partial<CountReviewQueueRow> = {}) =>
   ({
     countLineId: "line",
@@ -716,13 +727,19 @@ const queueRow = (overrides: Partial<CountReviewQueueRow> = {}) =>
     projectedQuantity: "3",
     wouldGoBelowZero: false,
     recentMovements: [],
+    gainCheck: check("10"),
     ...overrides,
   }) as CountReviewQueueRow;
 
-test("only a gain with stock in Unassigned may be approved as additional, never one's own", () => {
+test("a gain with stock in Unassigned may be approved as additional, never one's own", () => {
   assert.ok(mayBeUnassignedStock(queueRow()));
   assert.deepEqual(additionalStockPlan(queueRow()), { allowed: true, exceptional: false });
-  assert.deepEqual(additionalStockPlan(queueRow({ ruleCodes: ["G"] })), { allowed: false });
+  // Whatever rule held it: the warning follows the stock, not the rule code.
+  assert.deepEqual(additionalStockPlan(queueRow({ ruleCodes: ["G"] })), {
+    allowed: true,
+    exceptional: false,
+  });
+  assert.deepEqual(additionalStockPlan(queueRow({ gainCheck: check("0") })), { allowed: false });
   assert.deepEqual(additionalStockPlan(queueRow({ isOwnSubmission: true })), { allowed: false });
   assert.deepEqual(
     additionalStockPlan(queueRow({ isOwnSubmission: true, exceptionEligible: true })),
@@ -733,11 +750,45 @@ test("only a gain with stock in Unassigned may be approved as additional, never 
   assert.doesNotMatch(staffCountReason("U"), /Unassigned/);
 });
 
+test("a gain whose stock moved after the count is never approvable, not even as additional", () => {
+  const stale = { gainCheck: check("10", "Room › Cabinet A and Kit") };
+  for (const row of [
+    queueRow(stale),
+    queueRow({ ...stale, isOwnSubmission: true, exceptionEligible: true }),
+  ]) {
+    assert.deepEqual(additionalStockPlan(row), { allowed: false });
+    assert.match(approvalBlock(row) ?? "", /Recount it/);
+  }
+  // The count stands, but another place has to be counted first: nothing to recount here.
+  const elsewhere = queueRow({ gainCheck: check("0", "Kit", false) });
+  assert.match(approvalBlock(elsewhere) ?? "", /Count the other place first/);
+  assert.deepEqual(additionalStockPlan(elsewhere), { allowed: false });
+  assert.match(render(ui.GainNotice, { row: elsewhere }), /Count Kit first, then approve this/);
+  assert.equal(
+    reviewErrorKind(
+      "Stock of X moved or changed after this count, so approving it could count the same stock twice. Recount Kit; the new count replaces this one.",
+    ),
+    "recount_needed",
+  );
+});
+
+test("what Approve selected leaves out", () => {
+  assert.equal(approvalBlock(queueRow({ gainCheck: check("0") })), null);
+  assert.equal(approvalBlock(queueRow({ difference: "-3", gainCheck: undefined })), null);
+  assert.ok(approvalBlock(queueRow()));
+  assert.ok(approvalBlock(queueRow({ gainCheck: check("0"), isOwnSubmission: true })));
+  assert.ok(
+    approvalBlock(queueRow({ difference: "-3", gainCheck: undefined, wouldGoBelowZero: true })),
+  );
+  const tab = read("src/components/inventory/workspace/CountReviewTab.tsx");
+  assert.match(tab, /ready = chosen\.filter\(\(row\) => approvalBlock\(row\) === null\)/);
+  assert.match(tab, /onClick=\{\(\) => approveRows\(ready\)\}/);
+});
+
 test("a held gain that may be a delivery leads with a recount", () => {
   const card = (row: CountReviewQueueRow, onApproveAdditional?: () => void) =>
     render(ui.QueueCard, {
       row,
-      unassigned: 10,
       selected: false,
       busy: false,
       onSelect: noop,
@@ -745,17 +796,30 @@ test("a held gain that may be a delivery leads with a recount", () => {
       onReject: noop,
       onApproveAdditional,
     });
-  const held = card(queueRow(), noop);
-  assert.match(textOf(held), /Request recount Approve as additional stock…/);
   const solid = (html: string, text: string) =>
     new RegExp(`<button[^>]*class="[^"]*\\bbg-primary\\b[^"]*"[^>]*>${text}<`).test(html);
-  assert.ok(solid(held, "Request recount") && !solid(held, "Approve"));
-  const ordinary = card(queueRow({ ruleCodes: ["G"] }), noop);
-  assert.ok(solid(ordinary, "Approve") && !solid(ordinary, "Request recount"));
-  assert.doesNotMatch(textOf(ordinary), /additional stock/);
+  const disabled = (html: string, text: string) =>
+    new RegExp(`<button[^>]*disabled=""[^>]*>${text}<`).test(html);
+  for (const ruleCodes of [["G", "U"], ["G"]] as CountReviewQueueRow["ruleCodes"][]) {
+    const held = card(queueRow({ ruleCodes }), noop);
+    assert.match(textOf(held), /10 rolls still in Unassigned\./);
+    assert.match(textOf(held), /Request recount Approve as additional stock…/);
+    assert.ok(solid(held, "Request recount") && disabled(held, "Approve"));
+  }
+  const stale = card(queueRow({ gainCheck: check("10", "Room › Cabinet A and Kit") }), undefined);
+  assert.match(textOf(stale), /Recount Room › Cabinet A and Kit\./);
+  assert.match(textOf(stale), /Cannot be approved: recount needed/);
+  assert.doesNotMatch(textOf(stale), /Approve as additional|still in Unassigned/);
+  assert.ok(solid(stale, "Request recount") && disabled(stale, "Approve"));
+  const ordinary = card(queueRow({ gainCheck: check("0") }));
+  assert.ok(solid(ordinary, "Approve") && !disabled(ordinary, "Approve"));
+  assert.doesNotMatch(textOf(ordinary), /additional stock|still in Unassigned|Recount /);
+});
+
+test("a blocked invoice removal says not to record a move that did not happen", () => {
   assert.match(
-    textOf(render(ui.UnassignedNotice, { quantity: 10, unit: "box", locationId: "Cabinet" })),
-    /^10 boxes still in Unassigned\..*Open this location$/,
+    read("src/lib/invoice-history.functions.ts"),
+    /back to Unassigned\/i\.test\(error\.message\)\) throw new Error\(`\$\{error\.message\} \$\{RECEIVED_STOCK_PUT_AWAY\}`\)/,
   );
 });
 

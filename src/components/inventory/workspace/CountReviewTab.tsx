@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
@@ -20,6 +20,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import {
   additionalStockPlan,
+  approvalBlock,
   approvalPlan,
   COUNT_REVIEW_RULE_VERSION,
   countReviewRuleLabel,
@@ -27,8 +28,10 @@ import {
   EXCEPTIONAL_REASON_MIN,
   exceptionalReasonError,
   expectedVersions,
+  countElsewhereFirst,
   mayBeUnassignedStock,
   newReviewRequestKey,
+  recountPlaces,
   REVIEW_REASON_MAX,
   reviewErrorKind,
   type CountReviewQueueRow,
@@ -42,7 +45,6 @@ import {
   approveAdditionalStockFn,
   listAdditionalStockApprovalsFn,
 } from "@/lib/inventory-locations.functions";
-import { getWorkspaceItemBalancesFn } from "@/lib/inventory-workspace.functions";
 import {
   decideCountLinesFn,
   getCountReviewSummaryFn,
@@ -107,6 +109,8 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
     () => rows.filter((row) => selected.has(row.countLineId)),
     [rows, selected],
   );
+  // The database refuses a whole batch for one blocked line, so blocked lines are left out.
+  const ready = chosen.filter((row) => approvalBlock(row) === null);
 
   const run = async (
     decision: "approve" | "reject" | "additional",
@@ -199,8 +203,9 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
           Large differences from a count wait here before they change stock. Approve applies the
           counted difference to the stock as it is now; Request recount leaves stock unchanged and
           tells the counter to count again. If some of the item is still in Unassigned, put it away
-          and count again first: it may be the same stock. Your own counts need another
-          administrator. Rule set: {COUNT_REVIEW_RULE_VERSION}.
+          and count again first: it may be the same stock. If stock moved after a count found extra,
+          only a recount can settle it. Your own counts need another administrator. Rule set:{" "}
+          {COUNT_REVIEW_RULE_VERSION}.
         </p>
         {summary.data && (
           <p className="text-sm" data-testid="review-summary">
@@ -230,8 +235,14 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
           data-testid="review-bulk-bar"
         >
           <span className="text-sm font-medium">{chosen.length} selected</span>
-          <Button size="sm" disabled={busy} onClick={() => approveRows(chosen)}>
-            Approve selected
+          <Button
+            size="sm"
+            disabled={busy || ready.length === 0}
+            onClick={() => approveRows(ready)}
+          >
+            {ready.length === chosen.length
+              ? "Approve selected"
+              : `Approve ${ready.length} of ${chosen.length}`}
           </Button>
           <Button
             size="sm"
@@ -247,6 +258,12 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
           <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>
             Clear
           </Button>
+          {ready.length < chosen.length && (
+            <p className="basis-full text-sm text-muted-foreground">
+              {chosen.length - ready.length} selected cannot be approved here. Each says why, and
+              stays in the list.
+            </p>
+          )}
         </div>
       )}
 
@@ -266,11 +283,6 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
             <QueueCard
               key={row.countLineId}
               row={row}
-              unassigned={
-                mayBeUnassignedStock(row) ? (
-                  <UnassignedNow organizationId={organizationId} row={row} />
-                ) : null
-              }
               onApproveAdditional={() => {
                 const plan = additionalStockPlan(row);
                 if (!plan.allowed) return;
@@ -473,54 +485,23 @@ export function CountReviewTab({ organizationId }: { organizationId: string }) {
   );
 }
 
-// What is in Unassigned now, not when the count was saved: it may have been put away since.
-function UnassignedNow({
-  organizationId,
-  row,
-}: {
-  organizationId: string;
-  row: CountReviewQueueRow;
-}) {
-  const get = useServerFn(getWorkspaceItemBalancesFn);
-  const { nodes } = useLocationPaths(organizationId);
-  const balances = useQuery({
-    queryKey: [...workspaceQueryKey(organizationId), "item-balances", row.inventoryItemId],
-    queryFn: () => get({ data: { organizationId, inventoryItemId: row.inventoryItemId } }),
-  });
-  const unassignedId = nodes.find((node) => node.kind === "unassigned")?.id;
-  if (!balances.data || !unassignedId) return null;
-  return (
-    <UnassignedNotice
-      quantity={
-        balances.data.balances.find((balance) => balance.inventoryLocationId === unassignedId)
-          ?.quantity ?? 0
-      }
-      unit={row.unit}
-      locationId={row.inventoryLocationId}
-    />
-  );
-}
-
-export function UnassignedNotice({
-  quantity,
-  unit,
-  locationId,
-}: {
-  quantity: number;
-  unit: string;
-  locationId: string;
-}) {
+// Why a gain is not simply approved: it may be stock the system already has somewhere else.
+export function GainNotice({ row }: { row: CountReviewQueueRow }) {
+  const places = recountPlaces(row);
+  if (places === null && !mayBeUnassignedStock(row)) return null;
   return (
     <div
-      className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-950"
-      data-testid="unassigned-notice"
+      className="break-words rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-950"
+      data-testid="gain-notice"
     >
-      {quantity > 0
-        ? `${quantityWithUnit(formatQuantity(quantity), unit)} still in Unassigned. Check that this is not the same stock. If it is, put it away and count again.`
-        : "Nothing is left in Unassigned now. If it was put away here, ask for a recount."}{" "}
+      {places !== null
+        ? countElsewhereFirst(row)
+          ? `This item moved after an earlier count here, so approving could count the same stock twice. Count ${places} first, then approve this.`
+          : `This item moved or its stock changed after it was counted here, so approving could count the same stock twice. Recount ${places}.`
+        : `${quantityWithUnit(formatQuantity(Number(row.gainCheck?.unassignedQuantity)), row.unit)} still in Unassigned. Check that this is not the same stock. If it is, put it away and count again.`}{" "}
       <Link
         to="/inventory/l/$locationId"
-        params={{ locationId }}
+        params={{ locationId: row.inventoryLocationId }}
         className="whitespace-nowrap font-medium underline"
       >
         Open this location
@@ -564,7 +545,6 @@ export function AdditionalStockApprovals({
 
 export function QueueCard({
   row,
-  unassigned = null,
   onApproveAdditional,
   selected,
   busy,
@@ -573,7 +553,6 @@ export function QueueCard({
   onReject,
 }: {
   row: CountReviewQueueRow;
-  unassigned?: ReactNode;
   onApproveAdditional?: () => void;
   selected: boolean;
   busy: boolean;
@@ -583,8 +562,9 @@ export function QueueCard({
 }) {
   const ownBlocked = row.isOwnSubmission && !row.exceptionEligible;
   const loss = row.difference.startsWith("-");
-  // Stock that may still be in Unassigned: counting again is the safe default.
-  const recountFirst = mayBeUnassignedStock(row);
+  // Stock that moved, or may still be in Unassigned: counting again is the safe default.
+  const recountFirst =
+    !countElsewhereFirst(row) && (recountPlaces(row) !== null || mayBeUnassignedStock(row));
   return (
     <li
       className="space-y-3 rounded-xl border bg-card p-4"
@@ -630,7 +610,9 @@ export function QueueCard({
         <div className="col-span-3">
           <dt className="text-xs text-muted-foreground">If approved now</dt>
           <dd className="tabular-nums">
-            Stock here {row.currentQuantity} → {row.projectedQuantity}
+            {recountPlaces(row) !== null
+              ? `Cannot be approved: ${countElsewhereFirst(row) ? "count the other place first" : "recount needed"}`
+              : `Stock here ${row.currentQuantity} → ${row.projectedQuantity}`}
             {row.wouldGoBelowZero && (
               <span className="ml-2 font-medium text-destructive">
                 Would go below zero: request a recount
@@ -639,7 +621,7 @@ export function QueueCard({
           </dd>
         </div>
       </dl>
-      {unassigned}
+      <GainNotice row={row} />
       <ul className="flex flex-wrap gap-1.5" aria-label="Why this needs review">
         {row.ruleCodes.map((code) => (
           <li key={code}>
@@ -681,7 +663,7 @@ export function QueueCard({
           <Button
             size="sm"
             variant={recountFirst ? "outline" : "default"}
-            disabled={busy || row.wouldGoBelowZero}
+            disabled={busy || approvalBlock(row) !== null}
             onClick={onApprove}
           >
             {row.isOwnSubmission ? "Approve as only administrator" : "Approve"}

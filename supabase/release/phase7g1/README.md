@@ -8,22 +8,24 @@ The specification is `docs/inventory/phase7g1-staff-locations-implementation-spe
 
 ## What the migration does
 
-It changes **no quantity, no item total, no existing balance row or version, and writes no adjustment, transfer, count or event**. A check inside the migration compares all of these before and after and rolls everything back if any differs.
+It changes **no quantity, no item total, no existing balance quantity or version, and writes no adjustment, transfer, count or event**. A check inside the migration compares all of these before and after and rolls everything back if any differs.
 
 - **Locations** can sit inside each other (at most 6 levels) and have a type. Names must be unique among siblings, no longer across the whole organization. `inventory_locations` gains `parent_id`, `location_type`, `created_by`, `archived_at` and `archived_by`. Every existing location stays at the top level with type `other`.
 - **3 new tables**, each with RLS enabled, no policies, and only `SELECT` for `service_role`:
   - `inventory_location_items`: which items belong at which location;
   - `inventory_location_events`: append-only setup history;
   - `inventory_item_requests`: Staff "Can't find it?" requests. They never create an item, stock or a purchase.
-- **30 new functions:** 16 for signed-in members (each checks the caller's role first), 8 internal and 6 trigger functions, none of which a client can call.
-- **16 replaced functions**, same signature and same grants (listed under "Expected differences").
-- **Count rule U.** A count that finds *more* of an item than expected, while some of that item is still in Unassigned, is held for an admin: it may be the same stock counted twice. Two triggers enforce this for every writer. An admin can approve genuinely extra stock with a recorded reason.
+- **36 new functions:** 17 for signed-in members (each checks the caller's role first), 12 internal and 7 trigger functions, none of which a client can call.
+- **17 replaced functions**, same signature and same grants (listed under "Expected differences").
+- **Count rule U.** A count that finds *more* of an item than expected, while some of that item is still in Unassigned, is held for an admin: it may be the same stock counted twice. A trigger on the ledger enforces this for every writer. An admin can approve genuinely extra stock with a recorded reason.
+- **Stale counts.** A held gain cannot be approved, not even as extra stock, once the item's stock at that location changed after the count, or any of it left Unassigned, whatever moved it. The message names the places to recount, and a second count here cannot be approved until the other places named have been counted too. A gain is refused when it is saved if the item left Unassigned after the count page was opened. For this, `inventory_location_balances` gains `last_decreased_at`, set by a trigger whenever a balance goes down.
 
 **The backfill** writes only these rows:
 - One `inventory_location_items` row (`source = backfill`) for every item a count page lists today. Count pages therefore list the same items after the migration.
-- For each Minimum/Target rule whose item has no balance row at that location: one assignment (`source = rule`) and one balance row of quantity 0. Those items appear on that count page for the first time. If production has none, the balances table is unchanged.
+- For each Minimum/Target rule whose item has no balance row at that location: one assignment (`source = rule`) and one balance row of quantity 0. Those items appear on that count page for the first time. If production has none, no balance row is added.
+- `last_decreased_at` on the Unassigned balance of items that have a gain waiting for review, set to a day after `updated_at`, or to now if that is earlier. **Such gains may need a recount after the migration**: any whose Unassigned stock changed after the count or in the day before it. Losses waiting for review are not affected.
 
-`inventory_locations`, `inventory_transfers`, `inventory_count_line_evaluations` and `inventory_count_line_decisions` are altered, which locks each briefly. They are small tables; no large table is rewritten.
+`inventory_locations`, `inventory_location_balances`, `inventory_transfers`, `inventory_count_line_evaluations` and `inventory_count_line_decisions` are altered, which locks each briefly. They are small tables; no large table is rewritten.
 
 ### Who can do what after 7G.1
 
@@ -40,6 +42,9 @@ Every function signature the deployed application calls is kept, with the same a
 What people could notice before the new application is live:
 - A count gain on an item that still has stock in Unassigned is held. Its rule shows as the code `U`, without an explanation.
 - Approving such a line in the old application is refused while the stock is still in Unassigned. The message says to put it away and recount. "Approve as additional stock" exists only in the new application.
+- Approving a gain whose stock moved after the count is refused too, with a message naming the places to recount.
+- Its count page cannot tell the database when stock left Unassigned. A count that finds *more* of an item is therefore refused for a day after some of that item left Unassigned for another location, unless this location changed later. The message says to refresh the page. Losses, unchanged counts and gains after a put-away to the same location are saved as before. Until the new application is live, refreshing does not help, so keep the time between the migration and the deploy short.
+- A count page opened before the migration and saved after it cannot be checked for stock moved before the migration. Run the migration when nobody is counting.
 - The review page still says "Rule set: count-review-v1".
 - The database already lets Staff manage locations, but the old application has no screens for it.
 
@@ -56,6 +61,7 @@ Run each file as its own query: paste the whole file, run it once, and read the 
      - `differs from the reviewed state`: production is not what was reviewed (main `4ebd998`).
      - `stock integrity`: a negative balance, or an item total that disagrees with its balances. Investigate first.
 2. **`20261214120000_phase7g1_staff_locations.sql`**
+   - SHA-256 `af6494deeecb504198bfb60900b7be2a00c68a9287f6d45306f1099caf6a510d` (`shasum -a 256` on the file you paste). A repository test keeps this line equal to the file.
    - One transaction. Any error rolls the whole file back.
    - The Editor may show its "destructive operations" prompt, because the migration drops one index and replaces three check constraints. That is expected.
    - It must **not** offer "Run and enable RLS". If it does, stop.
@@ -73,19 +79,19 @@ Run each file as its own query: paste the whole file, run it once, and read the 
 ## Expected differences (precheck → postcheck)
 
 - **Counts:**
-  - functions 267 → 297
+  - functions 267 → 303
   - tables 67 → 70
   - indexes 260 → 275 (16 new, `inventory_locations_org_name_uq` gone)
   - policies 66 (unchanged)
-  - triggers 104 → 110
+  - triggers 104 → 111
 - **Replaced functions (new hash, same access):**
   - `create_inventory_location` (3 arguments), `update_inventory_location`, `set_inventory_location_active`
   - `move_inventory_stock`
   - `issue_inventory_location_label`, `replace_inventory_location_labels`, `revoke_inventory_location_labels`, `resolve_inventory_count_label`
   - `set_inventory_replenishment_rule`, `set_inventory_replenishment_rule_enabled`
-  - `list_inventory_location_count_status`, `get_inventory_overview`
+  - `list_inventory_location_count_status`, `get_inventory_overview`, `get_inventory_count_location`
   - `inventory_countable_balances`, `inventory_count_review_evaluate`, `inventory_count_submit`, `preview_inventory_count`
-- **Tables:** `inventory_locations` and `inventory_count_line_decisions` have new columns; the three new tables appear.
+- **Tables:** `inventory_locations`, `inventory_location_balances` and `inventory_count_line_decisions` have new columns; the three new tables appear.
 - **Constraints:** new ones on those tables; new definitions for the transfer source, rule code and rule version checks.
 - **Stock entry points:** 11 → 18 (next section).
 - **Rows:** the three new tables `absent` → a hash or `empty`; new hashes for `inventory_locations` and `inventory_count_line_decisions` because of the new columns. `inventory_location_balances` changes only if the backfill added zero rows for rules. Everything else is identical.
@@ -133,8 +139,8 @@ The first real cabinet setup is the acceptance test for writes. Run `postcheck.s
 | Command | What it covers |
 |---|---|
 | `supabase/tests/phase7g1_staff_locations_behavior.sql` | behavior, roles, invariants, the phantom-stock guard and item requests (21 sections, disposable database) |
-| `supabase/tests/phase7g1_race_check.sh` | concurrent put-aways, moves, archives, counts and approvals |
-| `supabase/tests/phase7g1_mutation_check.sh` | 50 deliberate faults, each caught by the behavior suite |
+| `supabase/tests/phase7g1_race_check.sh` | 31 concurrent scenarios: put-aways, moves, archives, corrections, counts and approvals |
+| `supabase/tests/phase7g1_mutation_check.sh` | 77 deliberate faults, each caught by the behavior suite |
 | `supabase/tests/phase7g1_release_check.sh` | this whole procedure on a seeded copy, as the SQL Editor sends it, including the refused runs, rollback and re-application |
 | `supabase/tests/run_phase7g1_locations_integration.sh` | the application's own server functions through PostgREST as each role |
 | `tests/phase7g1-staff-locations.test.ts`, `tests/phase7g1-release-files.test.ts` | screens, Staff wording, these files |
@@ -147,4 +153,4 @@ The first real cabinet setup is the acceptance test for writes. Run `postcheck.s
 node supabase/tests/support/phase7g1_release_generate.mjs --pre <port>/<database> --post <port>/<database>
 ```
 
-`--check` compares without writing. Production was not read for this phase.
+`--check` compares without writing. Production was not read for this phase. The files are the same whether generated on PostgreSQL 17 or 18.

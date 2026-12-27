@@ -1,5 +1,6 @@
 // Phase 7G.1: static checks of the migration, its release files and the stock-entry-point audit.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
 
@@ -131,7 +132,7 @@ test("precheck and postcheck are generated and end with the exact fingerprint SE
       expected(sql, "count").get(`public ${name}`),
     );
   assert.deepEqual(counts(release("precheck.sql")), ["267", "67", "260", "66", "104"]);
-  assert.deepEqual(counts(release("postcheck.sql")), ["297", "70", "275", "66", "110"]);
+  assert.deepEqual(counts(release("postcheck.sql")), ["303", "70", "275", "66", "111"]);
 });
 
 test("nothing outside inventory setup and count review changes between the checks", () => {
@@ -139,9 +140,10 @@ test("nothing outside inventory setup and count review changes between the check
   const post = expected(release("postcheck.sql"), "function");
   const added = [...post.keys()].filter((key) => !pre.has(key));
   const changed = [...pre.keys()].filter((key) => pre.get(key) !== post.get(key));
-  assert.equal(added.length, 30);
+  assert.equal(added.length, 36);
   assert.deepEqual(changed.map((key) => key.replace(/\(.*/, "")).sort(), [
     "create_inventory_location",
+    "get_inventory_count_location",
     "get_inventory_overview",
     "inventory_count_review_evaluate",
     "inventory_count_submit",
@@ -220,6 +222,27 @@ test("the database itself refuses a count gain while the item has stock in Unass
   assert.match(functionBody(migration, "inventory_count_review_evaluate"), /'U'/);
 });
 
+test("the database itself refuses a held gain once its stock moved, whatever moved it", () => {
+  // The ledger guard asks first, before "additional stock" can be considered.
+  const guard = functionBody(migration, "tg_guard_inventory_count_gain");
+  const recount = guard.indexOf("inventory_count_gain_recount(NEW.inventory_count_line_id, 1)");
+  assert.ok(recount > 0 && recount < guard.indexOf("medspend.count_additional_stock"));
+  // Decided by item, place and time; never by which function made the change.
+  const rule = functionBody(migration, "inventory_count_gain_recount");
+  assert.match(rule, /balance\.version = line\.observed_version \+ 1 \+ _own_changes/);
+  assert.match(rule, /coalesce\(_left_unassigned_at < _held\.submitted_at, true\)/);
+  // And before that, when the count is saved: right after the version check, under its locks.
+  assert.match(
+    migration,
+    /PERFORM public\.inventory_count_gains_moved\(_organization_id, _location\.id, _lines, true\);/,
+  );
+  assert.doesNotMatch(rule, /put_away|archive|move_inventory_stock|\.source\b/);
+  assert.match(
+    migration,
+    /CREATE TRIGGER inventory_location_balances_stamp_decrease\s+BEFORE UPDATE ON public\.inventory_location_balances\s+FOR EACH ROW\s+WHEN \(NEW\.quantity < OLD\.quantity\)/,
+  );
+});
+
 test("rollback refuses once 7G.1 is used, then restores before it drops", () => {
   const text = release("rollback.sql");
   assert.equal((text.match(/^BEGIN;$/gm) ?? []).length, 1);
@@ -229,9 +252,9 @@ test("rollback refuses once 7G.1 is used, then restores before it drops", () => 
   assert.ok(guard > 0);
   const restored = [...text.matchAll(/^CREATE OR REPLACE FUNCTION public\.(\w+)\(/gm)];
   const firstDrop = text.search(/^DROP FUNCTION /m);
-  assert.equal(restored.length, 16);
+  assert.equal(restored.length, 17);
   for (const match of restored) assert.ok(match.index > guard && match.index < firstDrop, match[1]);
-  assert.equal((text.match(/^DROP FUNCTION /gm) ?? []).length, 30);
+  assert.equal((text.match(/^DROP FUNCTION /gm) ?? []).length, 36);
   assert.deepEqual(
     [...text.matchAll(/^DROP TABLE public\.(\w+);/gm)].map((match) => match[1]).sort(),
     [...NEW_TABLES].sort(),
@@ -250,7 +273,12 @@ test("the README covers order, expected differences, the old application and rol
     "Rollback",
   ])
     assert.match(text, new RegExp(`^## ${heading.replace(/[()]/g, "\\$&")}`, "m"), heading);
-  assert.match(text, /267 → 297/);
+  assert.match(text, /267 → 303/);
+  // The migration that was reviewed, byte for byte.
+  assert.ok(
+    text.includes(createHash("sha256").update(migration).digest("hex")),
+    "migration SHA-256",
+  );
   assert.match(text, /phase7g4\/postcheck\.sql/);
   for (const signature of Object.keys(NEW_ENTRY_POINTS))
     assert.ok(text.includes(`\`${signature.replace(/\(.*/, "")}\``), signature);

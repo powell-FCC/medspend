@@ -320,7 +320,7 @@ export function CountStale({ onReload }: { onReload: () => void }) {
     >
       <p className="flex items-center gap-2 font-semibold text-[#8a3b00]">
         <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
-        This cabinet changed
+        Stock changed
       </p>
       <p className="mt-1 text-sm text-[#6b4a33]">{COUNT_STALE_MESSAGE}</p>
       <button

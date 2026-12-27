@@ -24,6 +24,7 @@ const token = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const countLine = z.object({
   inventoryItemId: uuid,
   observedVersion: z.number().int().positive(),
+  observedUnassignedLeftAt: z.string().max(40).nullish(),
   countedQuantity: z
     .string()
     .trim()

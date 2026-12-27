@@ -76,7 +76,7 @@ loc() { as "$owner" "SELECT public.create_inventory_location('$org', '$1', NULL,
 move() { as "$owner" "SELECT public.move_inventory_stock('$org', '$1', '$2', '$3', $4, '$5')" >/dev/null; }
 put() { echo "SELECT public.put_away_inventory_stock('$org', '$1', '$2', $3, '$4')"; }
 receive() { echo "SELECT * FROM public.receive_invoice_inventory_item('$org', NULL, '$1', 'V', $2, 'each', NULL, 1)"; }
-lines() { as "$1" "SELECT jsonb_agg(jsonb_build_object('inventoryItemId', i->>'inventoryItemId', 'observedVersion', (i->>'version')::bigint,
+lines() { as "$1" "SELECT jsonb_agg(jsonb_build_object('inventoryItemId', i->>'inventoryItemId', 'observedVersion', (i->>'version')::bigint, 'observedUnassignedLeftAt', i->'unassignedLeftAt',
       'countedQuantity', '$3')) FROM jsonb_array_elements(public.get_inventory_count_location('$org', '$2')->'items') i"; }
 submit() { echo "SELECT public.submit_inventory_count('$org', '$1', '$2'::jsonb, '$3', '{}'::jsonb)"; }
 ev() { sql "SELECT e.$2::text FROM public.inventory_count_line_evaluations e JOIN public.inventory_count_sessions s ON s.id = e.count_session_id
@@ -137,7 +137,7 @@ s14_gain_then_receive() { neworg 214; i="$(item 'Recv 14' 5)"; a="$(loc A)"; mov
   expect "received" "$code" 0; expect "applied" "$(ev c outcome)" auto_applied; expect "total" "$(total "$i")" 10; }
 s15_put_then_approve() { neworg 215; i="$(item X 8)"; a="$(loc A)"; move "$i" "$un" "$a" 5 m; l="$(held_count "$a" 8 c)"
   hold "$staff" "$(put "$i" "$a" 3 p)"; then_try "$admin" "$(approve "$l" ap)"
-  refused "approval" "$out" "was put away at A after this count"; expect "total" "$(total "$i")" 8; expect "shelf" "$(qty "$i" "$a")" 8; }
+  refused "approval" "$out" "Recount A; the new count"; expect "total" "$(total "$i")" 8; expect "shelf" "$(qty "$i" "$a")" 8; }
 s16_additional_then_put() { neworg 216; i="$(item X 8)"; a="$(loc A)"; move "$i" "$un" "$a" 5 m; l="$(held_count "$a" 6 c)"
   hold "$admin" "$(additional "$l" ad)"; then_try "$staff" "$(put "$i" "$a" 3 p)"
   expect "put-away accepted" "$code" 0; expect "shelf" "$(qty "$i" "$a")" 9; expect "total" "$(total "$i")" 9; }
@@ -154,6 +154,50 @@ s20_same_item_request() { neworg 220; a="$(loc A)"; pids=()
   for n in $(seq 1 10); do as "$staff" "SELECT public.request_inventory_item('$org', '$a', 'Leukotape', NULL, 'k$n')" >/dev/null & pids+=($!); done
   for p in "${pids[@]}"; do wait "$p" || fail "a duplicate errored instead of returning the open request"; done
   expect "one request" "$(sql "SELECT count(*) FROM public.inventory_item_requests WHERE organization_id = '$org'")" 1; }
+# A held gain (5 on A, 3 in Unassigned, 8 counted) against stock moving at the same moment.
+gain() { neworg "$1"; i="$(item X 8)"; a="$(loc A)"; b="$(loc B)"; move "$i" "$un" "$a" 5 m; l="$(held_count "$a" 8 c)"; }
+spread() { echo "$(qty "$i" "$a")/$(qty "$i" "$b")/$(qty "$i" "$un")/$(total "$i")"; }
+s22_put_elsewhere_then_approve() { gain 222
+  hold "$staff" "$(put "$i" "$b" 3 p)"; then_try "$admin" "$(approve "$l" ap)"
+  refused "approval" "$out" "Recount A and B; the new count"; expect "stock" "$(spread)" "5/3/0/8"; }
+s23_put_elsewhere_then_additional() { gain 223
+  hold "$staff" "$(put "$i" "$b" 1 p)"; then_try "$admin" "$(additional "$l" ad)"
+  refused "additional approval" "$out" "Recount A and B; the new count"; expect "stock" "$(spread)" "5/1/2/8"; }
+s24_move_here_then_approve() { gain 224; as "$staff" "$(put "$i" "$b" 3 p)" >/dev/null
+  hold "$owner" "SELECT public.move_inventory_stock('$org', '$i', '$b', '$a', 3, 'mv')"; then_try "$admin" "$(approve "$l" ap)"
+  refused "approval" "$out" "Recount A; the new count"; expect "stock" "$(spread)" "8/0/0/8"; }
+s25_remove_shelf_then_approve() { gain 225; as "$staff" "$(put "$i" "$b" 3 p)" >/dev/null
+  hold "$staff" "$(archive "$b" "'$a'" ar)"; then_try "$admin" "$(approve "$l" ap)"
+  refused "approval" "$out" "Recount A; the new count"; expect "stock" "$(spread)" "8/0/0/8"; }
+s26_correct_then_approve() { gain 226
+  hold "$owner" "SELECT public.adjust_inventory_location_quantity('$org', '$i', '$un', -3, 'Correction')"; then_try "$admin" "$(approve "$l" ap)"
+  refused "approval" "$out" "Recount A; the new count"; expect "total" "$(total "$i")" 5; }
+# The approval wins: 11 is what the administrator acknowledged, and the put-away then only moves.
+s27_additional_then_put_elsewhere() { gain 227
+  hold "$admin" "$(additional "$l" ad)"; then_try "$staff" "$(put "$i" "$b" 3 p)"
+  expect "put-away accepted" "$code" 0; expect "stock" "$(spread)" "8/3/0/11"; }
+# The correction's transaction begins before the count and waits for it: it still counts as later.
+s28_correction_begun_before_the_count() { neworg 228; i="$(item X 8)"; a="$(loc A)"; b="$(loc B)"; move "$i" "$un" "$a" 5 m; p="$(lines "$staff" "$a" 8)"
+  hold "$staff" "$(submit "$a" "$p" c)"; then_try "$owner" "SELECT public.adjust_inventory_location_quantity('$org', '$i', '$un', -3, 'Correction')"
+  expect "corrected" "$code" 0; l="$(ev c count_line_id)"
+  out="$(as "$admin" "$(approve "$l" ap)" 2>&1 || true)"; refused "approval" "$out" "Recount A; the new count"; expect "total" "$(total "$i")" 5; }
+# The page was open while the stock left Unassigned; the save waits for that move, then refuses.
+s29_put_elsewhere_then_save() { neworg 229; i="$(item X 8)"; a="$(loc A)"; b="$(loc B)"; move "$i" "$un" "$a" 5 m; p="$(lines "$staff" "$a" 8)"
+  hold "$staff2" "$(put "$i" "$b" 3 p)"; then_try "$staff" "$(submit "$a" "$p" c)"
+  refused "save" "$out" "Inventory changed while you were counting"; expect "stock" "$(spread)" "5/3/0/8"; }
+# Corrections instead of moves: the shelf that went up is named, and must be counted before a
+# second count of A can be approved.
+s30_corrections_name_the_shelf() { gain 230
+  as "$owner" "SELECT public.adjust_inventory_location_quantity('$org', '$i', '$un', -3, 'Correction')" >/dev/null
+  as "$owner" "SELECT public.adjust_inventory_location_quantity('$org', '$i', '$b', 3, 'Correction')" >/dev/null
+  out="$(as "$admin" "$(approve "$l" ap)" 2>&1 || true)"; refused "approval" "$out" "Recount A and B; the new count"
+  l="$(held_count "$a" 8 c2)"; out="$(as "$admin" "$(approve "$l" ap2)" 2>&1 || true)"; refused "second approval" "$out" "Recount B first"
+  expect "stock" "$(spread)" "5/3/0/8"; }
+# The correction's transaction began before the count and waited for it: its shelf is named too.
+s31_overlapping_correction_names_the_shelf() { neworg 231; i="$(item X 8)"; a="$(loc A)"; b="$(loc B)"; move "$i" "$un" "$a" 5 m; p="$(lines "$staff" "$a" 8)"
+  hold "$staff" "$(submit "$a" "$p" c)"; then_try "$owner" "SELECT public.adjust_inventory_location_quantity('$org', '$i', '$un', -3, 'Correction'); SELECT public.adjust_inventory_location_quantity('$org', '$i', '$b', 3, 'Correction')"
+  expect "corrected" "$code" 0; l="$(held_count "$a" 8 c2)"
+  out="$(as "$admin" "$(approve "$l" ap)" 2>&1 || true)"; refused "second approval" "$out" "Recount B first"; expect "stock" "$(spread)" "5/3/0/8"; }
 # Sustained mixed traffic on the same two items and shelves. Business refusals are fine; a
 # deadlock is not.
 s21_no_deadlock() { neworg 221; i="$(item X 500)"; j="$(item Y 500)"; a="$(loc A)"; b="$(loc B)"; c="$(loc C)"
@@ -183,11 +227,11 @@ sql "INSERT INTO auth.users (id, aud, role, email, encrypted_password, email_con
      FROM generate_series(1, 4) n" >/dev/null
 
 names=($(declare -F | awk '{print $3}' | grep -E '^s[0-9][0-9]_')); jobs=()
-[ "${#names[@]}" -eq 21 ] || { echo "expected 21 scenarios, found ${#names[@]}" >&2; exit 1; }
+[ "${#names[@]}" -eq 31 ] || { echo "expected 31 scenarios, found ${#names[@]}" >&2; exit 1; }
 for scenario in "${names[@]}"; do ( "$scenario"; echo "PASS $scenario" ) >"$work/$scenario.out" 2>&1 & jobs+=($!); done
 bad=0; for n in "${!jobs[@]}"; do wait "${jobs[$n]}" || bad=1; cat "$work/${names[$n]}.out"; done
 scenario=end
 expect "quantity invariant" "$(sql "SELECT count(*) FROM public.inventory_items i WHERE i.quantity <> coalesce((SELECT sum(quantity) FROM public.inventory_location_balances b WHERE b.inventory_item_id = i.id), -1)
   OR EXISTS (SELECT 1 FROM public.inventory_location_balances b JOIN public.inventory_locations l ON l.id = b.inventory_location_id WHERE b.inventory_item_id = i.id AND (b.quantity < 0 OR (NOT l.active AND b.quantity > 0)))")" 0
 [ "$bad" = 0 ] || exit 1
-echo "Phase 7G.1 race check: PASS (21 scenarios)"
+echo "Phase 7G.1 race check: PASS (31 scenarios)"

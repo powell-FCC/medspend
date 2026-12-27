@@ -249,6 +249,16 @@ test("a count review separates changed, unchanged and invalid lines; submission 
     { inventoryItemId: archived.inventoryItemId, observedVersion: 3, countedQuantity: "5" },
   ]);
 
+  // 7G.1: the page's marker for stock that left Unassigned goes back as it came (null: never).
+  const markers = [null, "2026-12-27T10:00:00.123456Z"];
+  assert.deepEqual(
+    buildCountSubmission(
+      markers.map((unassignedLeftAt) => ({ ...tape, unassignedLeftAt })),
+      entries,
+    ).map((line) => line.observedUnassignedLeftAt),
+    markers,
+  );
+
   entries[archived.inventoryItemId] = "";
   const incomplete = reviewCount(items, entries);
   assert.equal(incomplete.complete, false);
@@ -757,7 +767,7 @@ test("count form: changed lines summarized; blank fields are errors, not zero", 
 
 test("count form: stale, empty and saved states", () => {
   const stale = render(ui.InventoryCountForm, { ...formProps, initialPhase: "stale" });
-  assert.match(stale, /Someone changed this cabinet\. Check the numbers and save again\./);
+  assert.match(stale, /Stock moved while you were counting\. Reload, count again, then save\./);
   assert.match(stale, /Reload this location/);
   assert.doesNotMatch(stale, /Review &amp; save/, "a stale count cannot be saved");
   const nothing = render(ui.InventoryCountForm, { ...formProps, page: { ...page, items: [] } });

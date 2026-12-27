@@ -14,6 +14,9 @@ export interface CountItem {
   // Phase 7G.4: the review state of this item's latest count here. "pending" while an
   // administrator has not decided; "recount_requested" once they rejected it.
   reviewState?: CountReviewState | null;
+  // Phase 7G.1: when stock of this item last left Unassigned (null: never). Sent back with the
+  // count, so a gain counted before that is refused instead of counted twice.
+  unassignedLeftAt?: string | null;
   underReview?: boolean;
   reviewSince?: string | null;
 }
@@ -35,6 +38,7 @@ export interface CountPage {
 export interface CountSubmissionLine {
   inventoryItemId: string;
   observedVersion: number;
+  observedUnassignedLeftAt?: string | null;
   countedQuantity: string;
 }
 
@@ -152,7 +156,7 @@ export function removedLocation(
 export const MAX_COUNT_QUANTITY = 1_000_000_000;
 export const MAX_COUNT_DECIMALS = 6;
 export const COUNT_STALE_MESSAGE =
-  "Someone changed this cabinet. Check the numbers and save again.";
+  "Stock moved while you were counting. Reload, count again, then save.";
 
 // Canonical decimal text: no leading zeros, no trailing fractional zeros ("3.000" -> "3").
 export function canonicalQuantity(value: string | number): string {
@@ -263,6 +267,10 @@ export function buildCountSubmission(
     return {
       inventoryItemId: item.inventoryItemId,
       observedVersion: item.version,
+      // Sent only when the page had it, so the database can tell an older page apart.
+      ...(item.unassignedLeftAt === undefined
+        ? {}
+        : { observedUnassignedLeftAt: item.unassignedLeftAt }),
       countedQuantity: parsed.value,
     };
   });

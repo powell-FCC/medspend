@@ -13,7 +13,7 @@ export const COUNT_REVIEW_RULES: Record<CountReviewRuleCode, string> = {
   O: "Stock found where the system had none",
   CL: "Losses of 3 or more here in 30 days",
   CG: "Gains of 3 or more here in 30 days",
-  U: "Some of this item is still in Unassigned",
+  U: "Some of this item was in Unassigned when it was counted",
 };
 
 export function countReviewRuleLabel(code: string): string {
@@ -71,6 +71,17 @@ export interface CountReviewQueueRow {
   projectedQuantity: string;
   wouldGoBelowZero: boolean;
   recentMovements: CountReviewMovement[];
+  // Gains only (Phase 7G.1): what the database would say to an approval right now.
+  gainCheck?: GainCheck;
+}
+
+export interface GainCheck {
+  countLineId: string;
+  unassignedQuantity: string;
+  // Where to count again when the gain is out of date; null while it can still be approved.
+  recountPlaces: string | null;
+  // False when this count is current and only other places must be counted first.
+  recountHere: boolean;
 }
 
 export interface CountReviewQueue {
@@ -164,12 +175,38 @@ export function approvalPlan(rows: CountReviewQueueRow[]): ApprovalPlan {
   return { kind: "exceptional" };
 }
 
-// Phase 7G.1 (G1-D9): the gain may be stock that is still in Unassigned. The default is to put
-// it away and recount; only stock that is genuinely extra is approved as additional, with a
-// reason. Someone else must do it, except for the only administrator (flagged as an exception).
-export const mayBeUnassignedStock = (row: Pick<CountReviewQueueRow, "ruleCodes">) =>
-  row.ruleCodes.includes("U");
+// Phase 7G.1 (G1-D9): a gain may be stock the system already has somewhere else. The database
+// refuses these approvals; the screen says so first.
+export const isGain = (row: Pick<CountReviewQueueRow, "difference">) => Number(row.difference) > 0;
 
+// Stock moved after the count, or after an earlier count it replaced: only counting the named
+// places can tell. Nobody can approve it, not even as
+// additional stock.
+export const recountPlaces = (row: CountReviewQueueRow) => row.gainCheck?.recountPlaces ?? null;
+
+// This count stands, but stock it may include is recorded at another place not counted since.
+export const countElsewhereFirst = (row: CountReviewQueueRow) =>
+  recountPlaces(row) !== null && row.gainCheck?.recountHere === false;
+
+// Some of the item is still in Unassigned. The default is to put it away and recount; only stock
+// that is genuinely extra is approved as additional, with a reason.
+export const mayBeUnassignedStock = (row: CountReviewQueueRow) =>
+  recountPlaces(row) === null && Number(row.gainCheck?.unassignedQuantity ?? 0) > 0;
+
+// Why this line cannot simply be approved, or null.
+export function approvalBlock(row: CountReviewQueueRow): string | null {
+  if (row.isOwnSubmission && !row.exceptionEligible)
+    return "Another administrator must approve your own count.";
+  if (countElsewhereFirst(row))
+    return "Stock moved after an earlier count. Count the other place first.";
+  if (recountPlaces(row) !== null) return "Stock moved after this count. Recount it.";
+  if (mayBeUnassignedStock(row)) return "Some of this item is still in Unassigned.";
+  if (row.wouldGoBelowZero) return "Approving it would go below zero. Recount it.";
+  return null;
+}
+
+// Someone else must approve additional stock, except for the only administrator (flagged as an
+// exception).
 export type AdditionalStockPlan = { allowed: true; exceptional: boolean } | { allowed: false };
 export function additionalStockPlan(row: CountReviewQueueRow): AdditionalStockPlan {
   if (!mayBeUnassignedStock(row)) return { allowed: false };
@@ -201,7 +238,11 @@ export function reviewErrorKind(message: string): ReviewErrorKind {
   if (message.includes("no longer awaiting review") || message.includes("not awaiting review"))
     return "already_decided";
   if (message.includes("changed since you opened the review")) return "stock_changed";
-  if (message.includes("Recount needed") || message.includes("still in Unassigned"))
+  if (
+    message.includes("Recount needed") ||
+    message.includes("still in Unassigned") ||
+    message.includes("count the same stock twice")
+  )
     return "recount_needed";
   if (message.includes("Forbidden")) return "forbidden";
   return "other";

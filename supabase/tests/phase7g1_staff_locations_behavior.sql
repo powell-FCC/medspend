@@ -8,7 +8,7 @@
 -- Sections: 1 hierarchy, 2 create idempotency and rate limit, 3 the I1 invariant,
 -- 4 assignment, 5 the expected count set, 6 put-away, 7 archive resolution, 8 labels,
 -- 9 rules, 10 count interplay, 11 phantom-stock guard (automatic gains), 12 held approvals
--- and additional stock, 13 put-away after submission (D9-3), 14 batches, 15 R3.1 windows,
+-- and additional stock, 13 stale gains: stock moved after the count (D9-3), 14 batches, 15 R3.1 windows,
 -- 16 ledger backstop, 17 rule version, 18 events, 19 item requests, 20 reads,
 -- 21 grants and isolation.
 
@@ -147,7 +147,7 @@ END $$;
 CREATE FUNCTION pg_temp.lines(_org integer, _location uuid, _counts jsonb DEFAULT '{}')
 RETURNS jsonb LANGUAGE sql AS $$
   SELECT jsonb_agg(jsonb_build_object('inventoryItemId', page_item->>'inventoryItemId',
-      'observedVersion', (page_item->>'version')::bigint,
+      'observedVersion', (page_item->>'version')::bigint, 'observedUnassignedLeftAt', page_item->'unassignedLeftAt',
       'countedQuantity', coalesce(_counts->>(page_item->>'inventoryItemId'), page_item->>'quantity')))
   FROM jsonb_array_elements(public.get_inventory_count_location(pg_temp.u(_org), _location)->'items') page_item $$;
 -- Count a location as _user, setting the given items (by code) to the given quantities.
@@ -213,7 +213,8 @@ RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$
 DECLARE _owner integer := CASE _org WHEN 101 THEN 1 WHEN 102 THEN 5 ELSE 8 END;
 BEGIN
   PERFORM pg_temp.mkitem(_code, _on_shelf + _in_unassigned, _org);
-  PERFORM pg_temp.mk(_owner, _code, NULL, 'shelf', _org);
+  -- Another admin adds the OPEN shelves: one person may add 50 locations an hour.
+  PERFORM pg_temp.mk(CASE WHEN _code LIKE 'OPEN%' THEN 2 ELSE _owner END, _code, NULL, 'shelf', _org);
   IF _on_shelf > 0 THEN
     PERFORM pg_temp.move(_code, pg_temp.unassigned(pg_temp.u(_org)), pg_temp.loc(_code), _on_shelf, 'shelf-in-' || _code, _owner, _org);
   END IF;
@@ -813,13 +814,17 @@ SELECT pg_temp.assert(pg_temp.ledger() = pg_temp.val('ha_ledger') AND to_jsonb(p
 SELECT pg_temp.put_away(3, 'HA', 'HA', 3, 'ha-pa');
 SELECT pg_temp.assert(pg_temp.ev(pg_temp.c(3, 'HA', '8', 'ha-2'))->>'outcome' IS DISTINCT FROM 'held' AND pg_temp.dec(pg_temp.id('line:ha'))->>'decision' = 'superseded'
   AND pg_temp.here('HA') = 8 AND pg_temp.total(pg_temp.item('HA')) = 8, 'route A: recount supersedes, total still 8');
--- Route B: Unassigned was wrong; correct it, then the plain approval applies.
+-- Route B: Unassigned was wrong; correct it, then recount. The correction took stock out of
+-- Unassigned after the count, so the old line is not approved (section 13).
 SELECT pg_temp.shelf('HB', 5, 2);
-SELECT pg_temp.put('line:hb', to_jsonb(pg_temp.c(3, 'HB', '6', 'hb-1')));
+SELECT pg_temp.put('line:hb', to_jsonb(pg_temp.c(3, 'HB', '9', 'hb-1')));
 SELECT pg_temp.fix_unassigned('HB', -2);
-SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:hb')], 'approve', 'hb-ap');
-SELECT pg_temp.assert(pg_temp.here('HB') = 6 AND (pg_temp.dec(pg_temp.id('line:hb'))->>'unassigned_quantity')::numeric = 0
-  AND NOT (pg_temp.dec(pg_temp.id('line:hb'))->>'additional_stock_acknowledged')::boolean, 'route B: approved against an empty Unassigned');
+SELECT pg_temp.expect_error($$SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:hb')], 'approve', 'hb-ap')$$, 'Recount HB; the new count replaces this one', '55000');
+SELECT pg_temp.put('line:hb2', to_jsonb(pg_temp.c(3, 'HB', '9', 'hb-2')));
+SELECT pg_temp.assert(pg_temp.codes(pg_temp.id('line:hb2')) = '{G,CG}' AND pg_temp.dec(pg_temp.id('line:hb'))->>'decision' = 'superseded', 'route B: the recount replaces the line, without U');
+SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:hb2')], 'approve', 'hb-ap2');
+SELECT pg_temp.assert(pg_temp.here('HB') = 9 AND pg_temp.total(pg_temp.item('HB')) = 9 AND (pg_temp.dec(pg_temp.id('line:hb2'))->>'unassigned_quantity')::numeric = 0
+  AND NOT (pg_temp.dec(pg_temp.id('line:hb2'))->>'additional_stock_acknowledged')::boolean, 'route B: the recount is approved against an empty Unassigned');
 -- Route C: additional stock, acknowledged by an administrator.
 SELECT pg_temp.shelf('HC', 5, 3);
 SELECT pg_temp.put('line:hc', to_jsonb(pg_temp.c(7, 'HC', '6', 'hc-1')));
@@ -861,27 +866,286 @@ SELECT pg_temp.as_user(3);
 SELECT pg_temp.expect_error($$SELECT public.list_inventory_additional_stock_approvals(pg_temp.u(101))$$, 'Forbidden: owner or admin access required', '42501');
 
 -- ---------------------------------------------------------------------------------------
--- 13. Put away after the count was submitted: only a recount can tell (D9-3).
+-- 13. Stale gains (D9-3). After a count, any change of the item at the counted place, or any of
+--     it leaving Unassigned by any path to any place, means only a recount can tell. In every
+--     scenario 8 units exist: 5 recorded on the counted shelf, 3 delivered and still in
+--     Unassigned, and all 8 physically on the shelf. The total must never pass 8.
 -- ---------------------------------------------------------------------------------------
-SELECT pg_temp.shelf('LATE', 5, 3);
-SELECT pg_temp.put('line:late', to_jsonb(pg_temp.c(3, 'LATE', '8', 'late-1')));
+-- '<counted shelf>/<other shelf>/<Unassigned>/<total>' for an item.
+CREATE FUNCTION pg_temp.spread(_code text, _other text)
+RETURNS text LANGUAGE sql AS $$
+  SELECT concat_ws('/', trim_scale(pg_temp.here(_code)), trim_scale(coalesce(pg_temp.qty(pg_temp.item(_code), pg_temp.loc(_other)), 0)),
+    trim_scale(pg_temp.qty(pg_temp.item(_code), pg_temp.unassigned(pg_temp.u(101)))), trim_scale(pg_temp.total(pg_temp.item(_code)))) $$;
+CREATE FUNCTION pg_temp.checks(_line uuid)
+RETURNS jsonb LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_temp.as_user(2);
+  RETURN (SELECT r FROM public.list_inventory_count_gain_checks(pg_temp.u(101), ARRAY[_line]) r);
+END $$;
+-- Neither approval applies the line, nothing is written, and the review screen says the same.
+CREATE FUNCTION pg_temp.stale(_code text, _places text, _other text, _spread text)
+RETURNS void LANGUAGE plpgsql AS $$
+DECLARE _line uuid := pg_temp.id('line:' || _code); _ledger jsonb := pg_temp.ledger(); _decisions bigint := pg_temp.decisions(); _call text;
+BEGIN
+  FOREACH _call IN ARRAY ARRAY[
+    format('SELECT pg_temp.decide(2, ARRAY[%L]::uuid[], ''approve'', %L)', _line, _code || '-plain'),
+    format('SELECT pg_temp.additional(2, ARRAY[%L]::uuid[], ''Really is additional'', %L)', _line, _code || '-add')] LOOP
+    PERFORM pg_temp.expect_error(_call, 'Recount ' || _places || '; the new count replaces this one.', '55000');
+  END LOOP;
+  PERFORM pg_temp.assert(pg_temp.ledger() = _ledger AND pg_temp.decisions() = _decisions, _code || ': the refusals wrote nothing');
+  PERFORM pg_temp.assert(pg_temp.spread(_code, _other) = _spread, _code || ': expected ' || _spread || ', got ' || pg_temp.spread(_code, _other));
+  PERFORM pg_temp.assert(pg_temp.checks(_line) @> jsonb_build_object('recountPlaces', _places, 'recountHere', true), _code || ': the review screen names the same places');
+END $$;
+-- A scenario: 5 on the shelf <code>, 3 in Unassigned, a second shelf '<code> B', counted 8 and held.
+CREATE FUNCTION pg_temp.scenario(_code text, _counted text DEFAULT '8')
+RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_temp.shelf(_code, 5, 3);
+  PERFORM pg_temp.mk(7, _code || ' B', NULL, 'shelf', 101);
+  PERFORM pg_temp.put('line:' || _code, to_jsonb(pg_temp.c(3, _code, _counted, _code || '-count')));
+  PERFORM pg_temp.assert(pg_temp.ev(pg_temp.id('line:' || _code))->>'outcome' = 'held', _code || ': held');
+END $$;
+
+-- Straight to the counted shelf, by Staff or by an admin.
+SELECT pg_temp.scenario('LATE');
 SELECT pg_temp.put_away(3, 'LATE', 'LATE', 3, 'late-pa');
-SELECT pg_temp.put('late_ledger', pg_temp.ledger());
-SELECT pg_temp.expect_error($$SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:late')], 'approve', 'late-ap')$$, 'was put away at LATE after this count', '55000');
-SELECT pg_temp.expect_error($$SELECT pg_temp.additional(2, ARRAY[pg_temp.id('line:late')], 'Really is additional', 'late-add')$$, 'was put away at LATE after this count', '55000');
-SELECT pg_temp.assert(pg_temp.ledger() = pg_temp.val('late_ledger') AND pg_temp.total(pg_temp.item('LATE')) = 8, 'the shelf stays 8, not 11');
--- An admin move out of Unassigned counts the same way.
-SELECT pg_temp.shelf('LATE2', 5, 3);
-SELECT pg_temp.put('line:late2', to_jsonb(pg_temp.c(3, 'LATE2', '6', 'late2-1')));
+SELECT pg_temp.stale('LATE', 'LATE', 'LATE B', '8/0/0/8');
+SELECT pg_temp.scenario('LATE2', '6');
 SELECT pg_temp.move('LATE2', pg_temp.unassigned(pg_temp.u(101)), pg_temp.loc('LATE2'), 1, 'late2-mv', 2);
-SELECT pg_temp.expect_error($$SELECT pg_temp.additional(2, ARRAY[pg_temp.id('line:late2')], 'Really is additional', 'late2-add')$$, 'was put away at LATE2 after this count', '55000');
--- Put away before the count, or to another shelf, does not block.
-SELECT pg_temp.shelf('EARLY', 5, 3);
-SELECT pg_temp.put_away(3, 'EARLY', 'EARLY', 1, 'early-pa');
-SELECT pg_temp.put('line:early', to_jsonb(pg_temp.c(3, 'EARLY', '7', 'early-1')));
-SELECT pg_temp.put_away(3, 'EARLY', 'Away Cart', 1, 'early-pa2');
-SELECT pg_temp.additional(2, ARRAY[pg_temp.id('line:early')], 'Extra from the away kit', 'early-add');
-SELECT pg_temp.assert(pg_temp.here('EARLY') = 7, 'earlier or elsewhere put-aways do not block');
+SELECT pg_temp.stale('LATE2', 'LATE2', 'LATE2 B', '6/0/2/8');
+-- Exploit 1: Unassigned -> B, then Staff remove B into the counted shelf.
+SELECT pg_temp.scenario('X1');
+SELECT pg_temp.put_away(3, 'X1', 'X1 B', 3, 'x1-pa');
+SELECT pg_temp.as_user(3);
+SELECT public.archive_inventory_location(pg_temp.u(101), pg_temp.loc('X1 B'), pg_temp.loc('X1'), 'x1-ar');
+SELECT pg_temp.stale('X1', 'X1', 'X1 B', '8/0/0/8');
+SELECT pg_temp.assert(pg_temp.ev(pg_temp.c(3, 'X1', '8', 'x1-again'))->>'outcome' = 'auto_applied' AND pg_temp.spread('X1', 'X1 B') = '8/0/0/8', 'X1: the recount agrees at 8');
+-- Exploit 2: Unassigned -> B, then an admin moves it to the counted shelf.
+SELECT pg_temp.scenario('X2');
+SELECT pg_temp.put_away(3, 'X2', 'X2 B', 3, 'x2-pa');
+SELECT pg_temp.move('X2', pg_temp.loc('X2 B'), pg_temp.loc('X2'), 3, 'x2-mv', 2);
+SELECT pg_temp.stale('X2', 'X2', 'X2 B', '8/0/0/8');
+SELECT pg_temp.assert(pg_temp.ev(pg_temp.c(3, 'X2', '8', 'x2-again'))->>'outcome' = 'auto_applied' AND pg_temp.spread('X2', 'X2 B') = '8/0/0/8', 'X2: the recount agrees at 8');
+-- Exploit 3: Unassigned -> B, where it stays although it is really on the counted shelf. Both
+-- shelves are named; recounting both brings each to the truth.
+SELECT pg_temp.scenario('X3');
+SELECT pg_temp.put_away(3, 'X3', 'X3 B', 3, 'x3-pa');
+SELECT pg_temp.stale('X3', 'X3 and X3 B', 'X3 B', '5/3/0/8');
+SELECT pg_temp.count(3, 'X3 B', '{"X3": "0"}', 'x3-b');
+SELECT pg_temp.decide(2, ARRAY[pg_temp.line('x3-b', 'X3')], 'approve', 'x3-b-ap');
+SELECT pg_temp.put('line:x3-again', to_jsonb(pg_temp.c(3, 'X3', '8', 'x3-again')));
+SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:x3-again')], 'approve', 'x3-ap');
+SELECT pg_temp.assert(pg_temp.spread('X3', 'X3 B') = '8/0/0/8', 'X3: recounting both shelves ends at 8');
+-- Recounting only the counted shelf finds the same 3 again. That gain waits, plain or as
+-- additional stock, until the other shelf is counted too, however many counts came between.
+SELECT pg_temp.scenario('X4');
+SELECT pg_temp.put_away(3, 'X4', 'X4 B', 3, 'x4-pa');
+SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:X4')], 'reject', 'x4-rj');
+SELECT pg_temp.c(3, 'X4', '8', 'x4-second');
+SELECT pg_temp.put('line:x4-third', to_jsonb(pg_temp.c(3, 'X4', '8', 'x4-third')));
+SELECT pg_temp.expect_error($$SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:x4-third')], 'approve', 'x4-ap')$$, 'moved after an earlier count here, so approving this count could count the same stock twice. Recount X4 B first.', '55000');
+SELECT pg_temp.expect_error($$SELECT pg_temp.additional(2, ARRAY[pg_temp.id('line:x4-third')], 'Really is additional', 'x4-add')$$, 'Recount X4 B first', '55000');
+SELECT pg_temp.assert(pg_temp.checks(pg_temp.id('line:x4-third')) @> '{"recountPlaces": "X4 B", "recountHere": false}' AND pg_temp.spread('X4', 'X4 B') = '5/3/0/8', 'X4: the review screen names the other shelf');
+SELECT pg_temp.count(3, 'X4 B', '{"X4": "0"}', 'x4-b');
+SELECT pg_temp.assert(pg_temp.checks(pg_temp.id('line:x4-third'))->>'recountPlaces' IS NULL, 'X4: once the other shelf is counted, the gain can be approved');
+SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:x4-third')], 'approve', 'x4-ap2');
+SELECT pg_temp.decide(2, ARRAY[pg_temp.line('x4-b', 'X4')], 'approve', 'x4-b-ap');
+SELECT pg_temp.assert(pg_temp.spread('X4', 'X4 B') = '8/0/0/8', 'X4: ends at 8');
+-- The other shelf was counted empty, but its loss is not settled: its stock on paper, moved on,
+-- is still what the counted shelf holds. Refused until the next shelf is counted; then 8.
+SELECT pg_temp.scenario('X10'); SELECT pg_temp.mk(2, 'X10 C', NULL, 'shelf', 101);
+SELECT pg_temp.put_away(3, 'X10', 'X10 B', 3, 'x10-pa');
+SELECT pg_temp.put('line:x10-2', to_jsonb(pg_temp.c(3, 'X10', '8', 'x10-second')));
+SELECT pg_temp.count(3, 'X10 B', '{"X10": "0"}', 'x10-b');
+SELECT pg_temp.move('X10', pg_temp.loc('X10 B'), pg_temp.loc('X10 C'), 3, 'x10-bc', 2);
+SELECT pg_temp.expect_error($$SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:x10-2')], 'approve', 'x10-ap')$$, 'Recount X10 C first', '55000');
+SELECT pg_temp.assert(pg_temp.spread('X10', 'X10 C') = '5/3/0/8', 'X10: nothing applied');
+SELECT pg_temp.count(3, 'X10 C', '{"X10": "0"}', 'x10-c');
+SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:x10-2')], 'approve', 'x10-ap2');
+SELECT pg_temp.decide(2, ARRAY[pg_temp.line('x10-c', 'X10')], 'approve', 'x10-c-ap');
+SELECT pg_temp.assert(pg_temp.spread('X10', 'X10 C') = '8/0/0/8', 'X10: ends at 8');
+-- Stock that leaves Unassigned while the count page is open. The page is stale for a gain, of
+-- any size and by any path; a loss, an unchanged count or another item is still saved.
+CREATE FUNCTION pg_temp.open_page(_code text, _unassigned integer) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_temp.shelf(_code, 5, _unassigned);
+  PERFORM pg_temp.mk(7, _code || ' B', NULL, 'shelf', 101);
+  PERFORM pg_temp.as_user(3);
+  PERFORM pg_temp.put('page:' || _code, public.get_inventory_count_location(pg_temp.u(101), pg_temp.loc(_code)));
+END $$;
+CREATE FUNCTION pg_temp.save_page(_code text, _counted text, _key text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_temp.as_user(3);
+  RETURN public.submit_inventory_count(pg_temp.u(101), pg_temp.loc(_code), (
+    SELECT jsonb_agg(jsonb_build_object('inventoryItemId', i->>'inventoryItemId', 'observedVersion', (i->>'version')::bigint,
+      'observedUnassignedLeftAt', i->'unassignedLeftAt', 'countedQuantity', _counted))
+    FROM jsonb_array_elements(pg_temp.val('page:' || _code)->'items') i), _key, '{}'::jsonb)->>'heldCount';
+END $$;
+SELECT pg_temp.open_page('OPEN1', 3); SELECT pg_temp.open_page('OPEN2', 2); SELECT pg_temp.open_page('OPEN3', 3);
+SELECT pg_temp.open_page('OPEN4', 3); SELECT pg_temp.open_page('OPEN5', 3); SELECT pg_temp.open_page('OPEN6', 0);
+SELECT pg_temp.put_away(3, 'OPEN1', 'OPEN1 B', 3, 'w1-pa'); SELECT pg_temp.put_away(3, 'OPEN2', 'OPEN2 B', 2, 'w2-pa');
+SELECT pg_temp.fix_unassigned('OPEN3', -3); SELECT pg_temp.fix_unassigned('OPEN3', 3);
+SELECT pg_temp.put_away(3, 'OPEN4', 'OPEN4 B', 3, 'w4-pa'); SELECT pg_temp.put_away(3, 'OPEN5', 'OPEN5 B', 3, 'w5-pa');
+SELECT pg_temp.fix_unassigned('OPEN6', 3);
+SELECT pg_temp.put('w_ledger', pg_temp.ledger());
+SELECT pg_temp.expect_error($$SELECT pg_temp.save_page('OPEN1', '8', 'w1')$$, 'Inventory changed while you were counting. Some P7G1 OPEN1 left Unassigned after you opened this location', '55000');
+SELECT pg_temp.expect_error($$SELECT pg_temp.save_page('OPEN2', '7', 'w2')$$, 'Inventory changed while you were counting', '55000');
+SELECT pg_temp.expect_error($$SELECT pg_temp.save_page('OPEN3', '8', 'w3')$$, 'Inventory changed while you were counting', '55000');
+SELECT pg_temp.assert(pg_temp.ledger() = pg_temp.val('w_ledger') AND pg_temp.spread('OPEN1', 'OPEN1 B') = '5/3/0/8'
+  AND pg_temp.spread('OPEN2', 'OPEN2 B') = '5/2/0/7' AND pg_temp.spread('OPEN3', 'OPEN3 B') = '5/0/3/8', 'a refused page writes nothing');
+SELECT pg_temp.assert((public.preview_inventory_count(pg_temp.u(101), pg_temp.loc('OPEN1'), (
+    SELECT jsonb_agg(jsonb_build_object('inventoryItemId', i->>'inventoryItemId', 'observedVersion', (i->>'version')::bigint,
+      'observedUnassignedLeftAt', i->'unassignedLeftAt', 'countedQuantity', '8')) FROM jsonb_array_elements(pg_temp.val('page:OPEN1')->'items') i))->>'stale')::boolean, 'the preview says the page is stale');
+SELECT pg_temp.assert(pg_temp.save_page('OPEN4', '5', 'w4') = '0' AND pg_temp.spread('OPEN4', 'OPEN4 B') = '5/3/0/8', 'an unchanged count from the open page is saved');
+SELECT pg_temp.assert(pg_temp.save_page('OPEN5', '4', 'w5') = '0' AND pg_temp.spread('OPEN5', 'OPEN5 B') = '4/3/0/7', 'a loss from the open page is saved');
+SELECT pg_temp.assert(pg_temp.save_page('OPEN6', '8', 'w6') = '1', 'a delivery while the page is open does not make it stale; rule U holds the gain');
+SELECT pg_temp.assert(pg_temp.ev(pg_temp.c(3, 'OPEN2', '7', 'w2-again'))->>'outcome' = 'auto_applied', 'a reloaded page is current');
+-- A save that already went through answers the same again, whatever moved since.
+SELECT pg_temp.open_page('OPEN7', 3); SELECT pg_temp.save_page('OPEN7', '8', 'w7'); SELECT pg_temp.put_away(3, 'OPEN7', 'OPEN7 B', 3, 'w7-pa');
+SELECT pg_temp.assert(pg_temp.save_page('OPEN7', '8', 'w7') = '1', 'a repeated request is a replay, not a new count');
+-- A longer way round, part of it left on the way: every place that still holds some is named.
+SELECT pg_temp.scenario('X5');
+SELECT pg_temp.mk(7, 'X5 C', NULL, 'shelf', 101);
+SELECT pg_temp.put_away(3, 'X5', 'X5 B', 3, 'x5-pa');
+SELECT pg_temp.move('X5', pg_temp.loc('X5 B'), pg_temp.loc('X5 C'), 2, 'x5-mv', 2);
+SELECT pg_temp.stale('X5', 'X5 and X5 B and X5 C', 'X5 C', '5/2/0/8');
+-- Some still waits in Unassigned: the answer is still a recount, not "approve as additional".
+SELECT pg_temp.scenario('X6');
+SELECT pg_temp.put_away(3, 'X6', 'X6 B', 1, 'x6-pa');
+SELECT pg_temp.stale('X6', 'X6 and X6 B', 'X6 B', '5/1/2/8');
+-- The counted shelf gave stock away, or gave it away and got it back.
+SELECT pg_temp.shelf('X7', 5, 0); SELECT pg_temp.mk(7, 'X7 B', NULL, 'shelf', 101);
+SELECT pg_temp.put('line:X7', to_jsonb(pg_temp.c(3, 'X7', '8', 'x7-count')));
+SELECT pg_temp.move('X7', pg_temp.loc('X7'), pg_temp.loc('X7 B'), 2, 'x7-out', 2);
+SELECT pg_temp.stale('X7', 'X7 and X7 B', 'X7 B', '3/2/0/5');
+SELECT pg_temp.move('X7', pg_temp.loc('X7 B'), pg_temp.loc('X7'), 2, 'x7-back', 2);
+SELECT pg_temp.stale('X7', 'X7', 'X7 B', '5/0/0/5');
+-- The same moves made with corrections instead: Unassigned down and B up, or the shelf itself up.
+SELECT pg_temp.scenario('X8');
+SELECT pg_temp.fix_unassigned('X8', -3);
+SELECT public.adjust_inventory_location_quantity(pg_temp.u(101), pg_temp.item('X8'), pg_temp.loc('X8 B'), 3, 'Correction');
+SELECT pg_temp.stale('X8', 'X8 and X8 B', 'X8 B', '5/3/0/8');
+SELECT pg_temp.shelf('X9', 5, 0); SELECT pg_temp.mk(7, 'X9 B', NULL, 'shelf', 101);
+SELECT pg_temp.put('line:X9', to_jsonb(pg_temp.c(3, 'X9', '8', 'x9-count')));
+SELECT pg_temp.as_user(1);
+SELECT public.adjust_inventory_location_quantity(pg_temp.u(101), pg_temp.item('X9'), pg_temp.loc('X9'), 3, 'Correction');
+SELECT pg_temp.stale('X9', 'X9', 'X9 B', '8/0/0/8');
+-- An invoice removal lowers Unassigned and deletes its receipt rows: no transfer or adjustment
+-- is left to find, and the gain is stale all the same.
+RESET ROLE;
+INSERT INTO public.vendors (id, organization_id, name, normalized_name) VALUES (pg_temp.u(301), pg_temp.u(101), 'Phase 7G.1 Vendor', 'phase 7g.1 vendor');
+INSERT INTO public.products (id, organization_id, name, normalized_name, unit_of_measure, approved, active, staff_requestable)
+  VALUES (pg_temp.u(401), pg_temp.u(101), 'Phase 7G.1 Received', 'phase 7g.1 received', 'each', true, true, false);
+INSERT INTO public.vendor_invoices (id, organization_id, uploaded_by, storage_path, original_filename, file_size, mime_type)
+  VALUES (pg_temp.u(601), pg_temp.u(101), pg_temp.u(1), pg_temp.u(101) || '/phase7g1-1.pdf', '1.pdf', 1, 'application/pdf');
+INSERT INTO public.invoices (id, organization_id, source_file_id, vendor_id, vendor_name, invoice_number, processing_status, invoice_date)
+  VALUES (pg_temp.u(701), pg_temp.u(101), pg_temp.u(601), pg_temp.u(301), 'Phase 7G.1 Vendor', '7G1-1', 'review_required', '2026-12-01');
+INSERT INTO public.invoice_items (id, invoice_id, organization_id, line_number, sku, description, quantity, unit_of_measure, unit_price, total_price, product_id)
+  VALUES (pg_temp.u(801), pg_temp.u(701), pg_temp.u(101), 1, 'RCV-7G1', 'Phase 7G.1 Received', 3, 'each', 2, 6, pg_temp.u(401));
+SELECT pg_temp.shelf('INV', 5, 0); SELECT pg_temp.mk(7, 'INV B', NULL, 'shelf', 101);
+UPDATE public.inventory_items SET product_id = pg_temp.u(401) WHERE id = pg_temp.item('INV');
+CREATE FUNCTION pg_temp.remove_posted() RETURNS jsonb LANGUAGE sql SECURITY DEFINER AS $$
+  SELECT public.remove_posted_financial_document(organization_id, source_file_id, posted_at, invoice_number, 'Behaviour test removal of a posted document')
+  FROM public.invoices WHERE id = pg_temp.u(701) $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(1);
+SELECT public.post_reviewed_invoice(pg_temp.u(101), pg_temp.u(601));
+SELECT pg_temp.assert(pg_temp.spread('INV', 'INV B') = '5/0/3/8', 'the delivery is in Unassigned');
+SELECT pg_temp.put('line:INV', to_jsonb(pg_temp.c(3, 'INV', '8', 'inv-count')));
+SELECT pg_temp.as_user(1);
+SELECT pg_temp.remove_posted();
+SELECT pg_temp.stale('INV', 'INV', 'INV B', '5/0/0/5');
+-- A stale line can always be rejected; that changes no stock.
+SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:INV')], 'reject', 'inv-rj');
+SELECT pg_temp.assert(pg_temp.spread('INV', 'INV B') = '5/0/0/5' AND pg_temp.checks(pg_temp.id('line:INV')) IS NULL, 'rejected: no stock change, no longer listed');
+
+-- Controls: none of these makes a gain stale.
+SELECT pg_temp.shelf('OK1', 5, 0); SELECT pg_temp.shelf('OK1X', 4, 4);
+SELECT pg_temp.mk(7, 'OK1 B', NULL, 'shelf', 101); SELECT pg_temp.mk(7, 'OK1 C', NULL, 'shelf', 101);
+SELECT pg_temp.as_user(1);
+SELECT public.adjust_inventory_location_quantity(pg_temp.u(101), pg_temp.item('OK1'), pg_temp.loc('OK1 B'), 4, 'Correction');
+SELECT pg_temp.put('line:OK1', to_jsonb(pg_temp.c(3, 'OK1', '9', 'ok1-count')));
+-- another item leaves Unassigned and passes through the counted shelf;
+SELECT pg_temp.put_away(3, 'OK1X', 'OK1', 2, 'ok1-other'); SELECT pg_temp.move('OK1X', pg_temp.loc('OK1'), pg_temp.loc('OK1 B'), 2, 'ok1-other2', 2);
+-- the same item moves between two other shelves.
+SELECT pg_temp.move('OK1', pg_temp.loc('OK1 B'), pg_temp.loc('OK1 C'), 2, 'ok1-elsewhere', 2);
+SELECT pg_temp.assert(pg_temp.checks(pg_temp.id('line:OK1')) @> '{"recountPlaces": null, "unassignedQuantity": "0"}', 'OK1: still approvable');
+SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:OK1')], 'approve', 'ok1-ap');
+SELECT pg_temp.assert(pg_temp.spread('OK1', 'OK1 C') = '9/2/0/13' AND pg_temp.qty(pg_temp.item('OK1'), pg_temp.loc('OK1 B')) = 2
+  AND pg_temp.total(pg_temp.item('OK1X')) = 8, 'other items and other shelves do not block');
+-- Everything put away before the count, here and elsewhere.
+SELECT pg_temp.shelf('OK2', 5, 3); SELECT pg_temp.mk(7, 'OK2 B', NULL, 'shelf', 101);
+SELECT pg_temp.put_away(3, 'OK2', 'OK2', 1, 'ok2-pa'); SELECT pg_temp.put_away(3, 'OK2', 'OK2 B', 2, 'ok2-pb');
+SELECT pg_temp.put('line:OK2', to_jsonb(pg_temp.c(3, 'OK2', '9', 'ok2-count')));
+SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:OK2')], 'approve', 'ok2-ap');
+SELECT pg_temp.assert(pg_temp.spread('OK2', 'OK2 B') = '9/2/0/11', 'put away before the count: the gain applies');
+-- Genuinely additional stock, nothing moved since: only the acknowledged approval, with evidence.
+SELECT pg_temp.scenario('OK3', '7'); SELECT pg_temp.put('ok3', pg_temp.checks(pg_temp.id('line:OK3')));
+SELECT pg_temp.assert(pg_temp.val('ok3') @> '{"recountPlaces": null, "unassignedQuantity": "3"}', 'OK3: current, with 3 in Unassigned');
+SELECT pg_temp.expect_error($$SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:OK3')], 'approve', 'ok3-plain')$$, 'still in Unassigned', '55000');
+SELECT pg_temp.additional(2, ARRAY[pg_temp.id('line:OK3')], 'Extra from the away kit', 'ok3-add');
+SELECT pg_temp.assert(pg_temp.spread('OK3', 'OK3 B') = '7/0/3/10' AND pg_temp.dec(pg_temp.id('line:OK3')) @>
+  '{"additional_stock_acknowledged": true, "unassigned_quantity": 3, "reason": "Extra from the away kit"}', 'additional stock: applied once, with its evidence');
+-- A delivery arriving after the count is not a move: the same acknowledgment is asked for.
+SELECT pg_temp.shelf('OK4', 5, 0); SELECT pg_temp.mk(7, 'OK4 B', NULL, 'shelf', 101);
+SELECT pg_temp.put('line:OK4', to_jsonb(pg_temp.c(3, 'OK4', '8', 'ok4-count')));
+SELECT pg_temp.fix_unassigned('OK4', 3);
+SELECT pg_temp.expect_error($$SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:OK4')], 'approve', 'ok4-plain')$$, 'still in Unassigned', '55000');
+SELECT pg_temp.additional(2, ARRAY[pg_temp.id('line:OK4')], 'Checked: not the new box', 'ok4-add');
+SELECT pg_temp.assert(pg_temp.spread('OK4', 'OK4 B') = '8/0/3/11', 'a later delivery: approved as additional');
+-- Losses and unchanged counts keep the 7G.4 rules, whatever moved since.
+SELECT pg_temp.shelf('OK5', 10, 3); SELECT pg_temp.mk(7, 'OK5 B', NULL, 'shelf', 101);
+SELECT pg_temp.put('line:OK5', to_jsonb(pg_temp.c(3, 'OK5', '6', 'ok5-count')));
+SELECT pg_temp.put_away(3, 'OK5', 'OK5', 3, 'ok5-pa');
+SELECT pg_temp.assert(pg_temp.checks(pg_temp.id('line:OK5')) IS NULL, 'OK5: losses are not gain checks');
+SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:OK5')], 'approve', 'ok5-ap');
+SELECT pg_temp.assert(pg_temp.spread('OK5', 'OK5 B') = '9/0/0/9', 'a held loss still applies to the stock as it is now');
+SELECT pg_temp.shelf('OK6', 5, 3); SELECT pg_temp.mk(7, 'OK6 B', NULL, 'shelf', 101);
+SELECT pg_temp.assert(pg_temp.ev(pg_temp.c(3, 'OK6', '5', 'ok6-count'))->>'outcome' = 'auto_applied' AND pg_temp.spread('OK6', 'OK6 B') = '5/0/3/8', 'an unchanged count applies');
+-- An approved gain closes the matter: what other shelves receive later is not held against the next.
+SELECT pg_temp.scenario('OK7'); SELECT pg_temp.mk(7, 'OK7 C', NULL, 'shelf', 101);
+SELECT pg_temp.as_user(1);
+SELECT public.adjust_inventory_location_quantity(pg_temp.u(101), pg_temp.item('OK7'), pg_temp.loc('OK7 C'), 2, 'Correction');
+SELECT pg_temp.put_away(3, 'OK7', 'OK7 B', 3, 'ok7-pa');
+SELECT pg_temp.count(3, 'OK7 B', '{"OK7": "6"}', 'ok7-b'); SELECT pg_temp.count(3, 'OK7 C', '{"OK7": "2"}', 'ok7-c');
+SELECT pg_temp.decide(2, ARRAY[pg_temp.line('ok7-b', 'OK7')], 'approve', 'ok7-b-ap');
+SELECT pg_temp.put('line:ok7-2', to_jsonb(pg_temp.c(3, 'OK7', '8', 'ok7-second')));
+SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:ok7-2')], 'approve', 'ok7-ap');
+SELECT pg_temp.fix_unassigned('OK7', 2); SELECT pg_temp.put_away(3, 'OK7', 'OK7 B', 2, 'ok7-later');
+SELECT pg_temp.put('line:ok7-3', to_jsonb(pg_temp.c(3, 'OK7', '12', 'ok7-third')));
+SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:ok7-3')], 'approve', 'ok7-ap2');
+SELECT pg_temp.assert(pg_temp.spread('OK7', 'OK7 B') = '12/8/0/22', 'OK7: both shelves were counted, so these are real gains');
+-- A recount that agreed resolved the old gain: later moves to other shelves are not held against a new one.
+SELECT pg_temp.scenario('OK8'); 
+SELECT pg_temp.put_away(3, 'OK8', 'OK8', 3, 'ok8-pa');
+SELECT pg_temp.assert(pg_temp.ev(pg_temp.c(3, 'OK8', '8', 'ok8-second'))->>'outcome' = 'auto_applied', 'OK8: the recount agrees');
+SELECT pg_temp.fix_unassigned('OK8', 4); SELECT pg_temp.put_away(3, 'OK8', 'OK8 B', 4, 'ok8-pb');
+SELECT pg_temp.put('line:ok8-3', to_jsonb(pg_temp.c(3, 'OK8', '12', 'ok8-third')));
+SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:ok8-3')], 'approve', 'ok8-ap');
+SELECT pg_temp.assert(pg_temp.spread('OK8', 'OK8 B') = '12/4/0/16', 'OK8: a separate, later gain is approved');
+-- An unresolved earlier gain waits only for shelves its stock can have reached. A move between
+-- two others does not matter, nor one out of a shelf that has been counted.
+SELECT pg_temp.shelf('OK9', 5, 7);
+SELECT pg_temp.mk(2, 'OK9 B', NULL, 'shelf', 101); SELECT pg_temp.mk(2, 'OK9 C', NULL, 'shelf', 101); SELECT pg_temp.mk(2, 'OK9 D', NULL, 'shelf', 101);
+SELECT pg_temp.put_away(3, 'OK9', 'OK9 C', 4, 'ok9-pc');
+SELECT pg_temp.c(3, 'OK9', '8', 'ok9-first');
+SELECT pg_temp.put_away(3, 'OK9', 'OK9 B', 3, 'ok9-pb');
+SELECT pg_temp.move('OK9', pg_temp.loc('OK9 C'), pg_temp.loc('OK9 D'), 1, 'ok9-cd', 2);
+SELECT pg_temp.put('line:ok9-2', to_jsonb(pg_temp.c(3, 'OK9', '8', 'ok9-second')));
+SELECT pg_temp.assert(pg_temp.checks(pg_temp.id('line:ok9-2'))->>'recountPlaces' = 'OK9 B', 'OK9: only the shelf that received the delivery');
+SELECT pg_temp.count(3, 'OK9 B', '{"OK9": "3"}', 'ok9-b');
+SELECT pg_temp.move('OK9', pg_temp.loc('OK9 B'), pg_temp.loc('OK9 C'), 1, 'ok9-bc', 2);
+SELECT pg_temp.assert(pg_temp.checks(pg_temp.id('line:ok9-2'))->>'recountPlaces' IS NULL, 'OK9: moved on after it was counted');
+SELECT pg_temp.decide(2, ARRAY[pg_temp.id('line:ok9-2')], 'approve', 'ok9-ap');
+SELECT pg_temp.assert(pg_temp.spread('OK9', 'OK9 B') = '8/2/0/15', 'OK9: all shelves together 15');
+-- The check read: administrators of this organization only.
+SELECT pg_temp.as_user(3);
+SELECT pg_temp.expect_error($$SELECT public.list_inventory_count_gain_checks(pg_temp.u(101), ARRAY[pg_temp.id('line:LATE')])$$, 'Forbidden: owner or admin access required', '42501');
+SELECT pg_temp.as_user(5);
+SELECT pg_temp.expect_error($$SELECT public.list_inventory_count_gain_checks(pg_temp.u(101), ARRAY[pg_temp.id('line:LATE')])$$, 'Forbidden: owner or admin access required', '42501');
+SELECT pg_temp.assert(NOT EXISTS (SELECT 1 FROM public.list_inventory_count_gain_checks(pg_temp.u(102), ARRAY[pg_temp.id('line:LATE')])), 'another organization''s lines are not listed');
+SELECT pg_temp.as_user(2);
+SELECT pg_temp.expect_error($$SELECT public.list_inventory_count_gain_checks(pg_temp.u(101), array_fill(pg_temp.id('line:LATE'), ARRAY[201]))$$, 'at most 200', '22023');
 
 -- ---------------------------------------------------------------------------------------
 -- 14. Batches: one blocked line refuses the whole batch.
@@ -923,11 +1187,15 @@ SELECT pg_temp.assert(pg_temp.codes(pg_temp.c(3, 'W3', '23', 'w3-3')) = '{CG}', 
 -- ---------------------------------------------------------------------------------------
 -- 16. The ledger backstop holds for any writer, and only the acknowledged approval opens it.
 -- ---------------------------------------------------------------------------------------
+SELECT pg_temp.shelf('RAW', 10, 2);
+SELECT pg_temp.put('line:raw', to_jsonb(pg_temp.c(3, 'RAW', '5', 'raw-1')));
 RESET ROLE;
-SELECT pg_temp.expect_error($$INSERT INTO public.inventory_adjustments (organization_id, inventory_item_id, inventory_location_id, adjustment_amount,
-  previous_quantity, new_quantity, reason, created_by, source_type, inventory_count_line_id)
-  VALUES (pg_temp.u(101), pg_temp.item('G_U'), pg_temp.loc('G_U'), 1, 10, 11, 'Physical count', pg_temp.u(2), 'physical_count', pg_temp.id('line:gu'))$$,
-  '2 each of P7G1 G_U are still in Unassigned', '55000');
+CREATE FUNCTION pg_temp.raw_gain(_code text, _line uuid) RETURNS void LANGUAGE sql AS $$
+  INSERT INTO public.inventory_adjustments (organization_id, inventory_item_id, inventory_location_id, adjustment_amount,
+    previous_quantity, new_quantity, reason, created_by, source_type, inventory_count_line_id)
+  VALUES (pg_temp.u(101), pg_temp.item(_code), pg_temp.loc(_code), 1, 10, 11, 'Physical count', pg_temp.u(2), 'physical_count', _line) $$;
+SELECT pg_temp.expect_error($$SELECT pg_temp.raw_gain('RAW', pg_temp.id('line:raw'))$$, '2 each of P7G1 RAW are still in Unassigned', '55000');
+SELECT pg_temp.expect_error($$SELECT pg_temp.raw_gain('X3', pg_temp.id('line:X3'))$$, 'Recount X3', '55000');
 SELECT pg_temp.assert((SELECT array_agg(p.proname::text ORDER BY p.proname::text) FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace
     AND position('medspend.count_additional_stock' IN p.prosrc) > 0)
   = ARRAY['approve_inventory_count_lines_as_additional', 'tg_check_inventory_count_gain_decision', 'tg_guard_inventory_count_gain'],
@@ -959,7 +1227,7 @@ ALTER TABLE public.inventory_count_line_evaluations ENABLE TRIGGER USER;
 ALTER TABLE public.inventory_count_line_decisions DISABLE TRIGGER USER;
 SELECT pg_temp.expect_error($$UPDATE public.inventory_count_line_decisions SET reason = 'short' WHERE count_line_id = pg_temp.id('line:hc')$$,
   'additional_stock_check', '23514');
-SELECT pg_temp.expect_error($$UPDATE public.inventory_count_line_decisions SET unassigned_quantity = NULL WHERE count_line_id = pg_temp.id('line:hb')$$,
+SELECT pg_temp.expect_error($$UPDATE public.inventory_count_line_decisions SET unassigned_quantity = NULL WHERE count_line_id = pg_temp.id('line:hb2')$$,
   'gain_evidence_check', '23514');
 ALTER TABLE public.inventory_count_line_decisions ENABLE TRIGGER USER;
 SET LOCAL ROLE authenticated;

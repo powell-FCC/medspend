@@ -889,6 +889,7 @@ export type Database = {
           created_at: string
           inventory_item_id: string
           inventory_location_id: string
+          last_decreased_at: string | null
           organization_id: string
           quantity: number
           updated_at: string
@@ -898,6 +899,7 @@ export type Database = {
           created_at?: string
           inventory_item_id: string
           inventory_location_id: string
+          last_decreased_at?: string | null
           organization_id: string
           quantity?: number
           updated_at?: string
@@ -907,6 +909,7 @@ export type Database = {
           created_at?: string
           inventory_item_id?: string
           inventory_location_id?: string
+          last_decreased_at?: string | null
           organization_id?: string
           quantity?: number
           updated_at?: string
@@ -3666,6 +3669,10 @@ export type Database = {
       get_inventory_count_review_summaries: {
         Args: { _count_session_ids: string[]; _organization_id: string }
         Returns: Json
+      }
+      list_inventory_count_gain_checks: {
+        Args: { _count_line_ids: string[]; _organization_id: string }
+        Returns: Json[]
       }
       list_inventory_count_review_history: {
         Args: {
